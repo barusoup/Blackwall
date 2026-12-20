@@ -1,0 +1,68 @@
+The Blackwall Source License, Version 1.0
+
+Copyright (c) 2026 barusoup
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to use,
+copy, modify, merge, and publish the Software, and to create forks of the
+Software and publish those forks in your own repositories, subject to the
+conditions below. "Fork" means any modified version of the Software.
+
+1. Credit
+
+Any public repository, distribution, or user-facing presentation of the
+Software or a fork of it must give explicit and prominent credit to the
+original project: Blackwall by barusoup, https://github.com/barusoup/Blackwall
+
+Credit must appear in the fork's README or equivalent front page, and in any
+user interface or listing through which the Software or the fork is offered.
+All copyright and license notices in the Software must be retained.
+
+2. Source available, no proprietary forks
+
+Any fork that is published or distributed must be made available publicly, in
+source form, under this License or under terms that preserve at least the
+same permissions and conditions. No part of the Software or of a fork may be
+published or distributed under proprietary or closed-source terms.
+
+3. No commercial distribution
+
+You may not sell, rent, lease, license for a fee, or otherwise distribute the
+Software or any fork of it for money or other consideration. You may not
+offer the Software or a fork as a paid product, or as a paid hosted or remote
+service.
+
+Using the Software or a fork internally, including within a business, is not
+distribution under this section.
+
+4. No endorsement
+
+The name "Blackwall", its logo, and the project's identity may not be used to
+endorse or sell any product or service, or to imply that a fork is the
+official project or is endorsed by it. Nothing in this License transfers any
+trademark rights.
+
+5. Patent license
+
+Each contributor grants you a royalty-free patent license under the patent
+claims they own or control that are necessarily infringed by their
+contributions as included in the Software. This patent license terminates if
+you bring patent litigation alleging that the Software infringes your patent
+or contributory patent rights.
+
+6. Termination
+
+If you do not comply with this License, your rights under it terminate
+automatically. Rights are reinstated if the breach is cured within 30 days
+of notice of the breach. Termination does not affect licenses already
+received by downstream recipients while they remain in compliance.
+
+7. Disclaimer
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE, AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES, OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT, OR OTHERWISE, ARISING
+FROM, OUT OF, OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.

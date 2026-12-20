@@ -44,3 +44,9 @@ Attachment copies live under the same directory in `threads/`.
 ```sh
 cargo run --release
 ```
+
+## License
+
+Source-available under the Blackwall Source License. See [LICENSE](LICENSE) for the full terms.
+
+Short version: you can fork Blackwall, edit it, and publish your own version. Public forks must credit Blackwall by barusoup (https://github.com/barusoup/Blackwall), stay open under the same license, and cannot be sold or offered for money.

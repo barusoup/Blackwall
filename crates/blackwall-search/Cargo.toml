@@ -3,6 +3,7 @@ name = "blackwall-search"
 version = "0.1.0"
 edition = "2021"
 publish = false
+license-file = "../../LICENSE"
 description = "In-process native metasearch and page fetch engine for Blackwall agents"
 
 [features]
