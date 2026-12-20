@@ -267,6 +267,7 @@ impl BlackwallApp {
         // Silent updates: background checker stages newer releases; the
         // frame loop applies them via handoff (see maybe_apply_update).
         let update_state = Arc::new(Mutex::new(crate::updater::SharedUpdate::default()));
+        crate::updater::cleanup_stale_staging();
         if crate::updater::updates_enabled() {
             crate::updater::spawn_background_checker(Arc::clone(&update_state));
         }

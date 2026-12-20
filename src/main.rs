@@ -33,6 +33,10 @@ fn blackwall_theme() -> Theme {
 }
 
 fn main() -> Result<(), RunError> {
+    #[cfg(windows)]
+    if let Some(code) = updater::run_apply_helper_if_requested() {
+        std::process::exit(code);
+    }
     // Installed layouts get their Start Menu shortcut back if it went
     // missing (portable updates and the old setup could leave none).
     shortcut::ensure_installed_shortcut();

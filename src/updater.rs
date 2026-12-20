@@ -243,11 +243,10 @@ pub fn download_staged(info: &UpdateInfo) -> Result<PathBuf, String> {
     Ok(staged)
 }
 
-/// Background loop: check shortly after start, then hourly. Silent: results
+/// Background loop: check immediately at startup, then hourly. Silent: results
 /// land in `shared` and the UI applies a staged update on its next frame.
 pub fn spawn_background_checker(shared: Arc<Mutex<SharedUpdate>>) {
     std::thread::spawn(move || loop {
-        std::thread::sleep(Duration::from_secs(15));
         if let Some(info) = check_latest() {
             let already = shared
                 .lock()
@@ -261,6 +260,45 @@ pub fn spawn_background_checker(shared: Arc<Mutex<SharedUpdate>>) {
         }
         std::thread::sleep(Duration::from_secs(3600));
     });
+}
+
+/// Remove the previous update's staging files once this build is at least as
+/// new as the staged binary. Called before the checker starts, so it can never
+/// race a fresh download; the short retry only covers the swap helper releasing
+/// its image as it exits.
+pub fn cleanup_stale_staging() {
+    let dir = updates_dir();
+    let staged_version = fs::read_to_string(dir.join("staged.json"))
+        .ok()
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+        .and_then(|value| {
+            value
+                .get("version")
+                .and_then(serde_json::Value::as_str)
+                .and_then(Version::parse)
+        });
+    let Some(staged_version) = staged_version else {
+        return;
+    };
+    if staged_version > current_version() {
+        return;
+    }
+    let staged = dir.join("blackwall-new.exe");
+    for attempt in 0..20 {
+        let _ = fs::remove_file(&staged);
+        if !staged.exists() {
+            break;
+        }
+        if attempt < 19 {
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    }
+    if !staged.exists() {
+        let _ = fs::remove_file(dir.join("staged.json"));
+        let _ = fs::remove_file(dir.join("blackwall-new.exe.part"));
+    }
+    let _ = fs::remove_file(dir.join("apply.ps1"));
+    let _ = fs::remove_file(dir.join("apply.sh"));
 }
 
 // ---------------------------------------------------------------------------
@@ -333,33 +371,20 @@ pub fn apply_staged_update() -> Result<(), String> {
         return Err("no staged update".into());
     }
     let target_exe = std::env::current_exe().map_err(|e| format!("current exe: {e}"))?;
+    #[cfg(not(windows))]
     let dir = updates_dir();
 
     #[cfg(windows)]
     {
-        let script = dir.join("apply.ps1");
-        let ps = format!(
-            "$ErrorActionPreference='SilentlyContinue'\n\
-             Wait-Process -Id {pid} -Timeout 30\n\
-             for ($i=0; $i -lt 100; $i++) {{\n\
-               try {{ Copy-Item -Force -LiteralPath '{staged}' -Destination '{target}'; break }} catch {{ Start-Sleep -Milliseconds 200 }}\n\
-             }}\n\
-             Start-Process -LiteralPath '{target}'\n",
-            pid = std::process::id(),
-            staged = staged.to_string_lossy().replace('\'', "''"),
-            target = target_exe.to_string_lossy().replace('\'', "''"),
-        );
-        fs::write(&script, ps).map_err(|e| format!("write apply script: {e}"))?;
-        hidden(Command::new("powershell"))
-            .args([
-                "-NoProfile",
-                "-ExecutionPolicy",
-                "Bypass",
-                "-WindowStyle",
-                "Hidden",
-                "-File",
-                &script.to_string_lossy(),
-            ])
+        // The freshly staged binary is the swap helper. It runs in its native
+        // helper mode (milliseconds, no PowerShell startup), waits for this
+        // process to exit, copies itself over the installed binary, and
+        // relaunches it. It is safe to overwrite the installed binary while
+        // the helper is running from the staged copy.
+        hidden(Command::new(&staged))
+            .arg("--apply-update")
+            .arg(std::process::id().to_string())
+            .arg(&target_exe)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
@@ -388,6 +413,95 @@ pub fn apply_staged_update() -> Result<(), String> {
             .spawn()
             .map_err(|e| format!("spawn update helper: {e}"))?;
     }
+    Ok(())
+}
+
+/// Handle the hidden swap-helper invocation used on Windows during a silent
+/// update. Returns `None` for a normal app launch.
+#[cfg(windows)]
+pub fn run_apply_helper_if_requested() -> Option<i32> {
+    let mut args = std::env::args_os().skip(1);
+    if args.next()?.to_str()? != "--apply-update" {
+        return None;
+    }
+    let pid = match args
+        .next()
+        .and_then(|s| s.to_str().and_then(|t| t.parse::<u32>().ok()))
+    {
+        Some(pid) => pid,
+        None => return Some(2),
+    };
+    let target = match args.next() {
+        Some(target) => PathBuf::from(target),
+        None => return Some(2),
+    };
+    Some(match run_apply_helper(pid, &target) {
+        Ok(()) => 0,
+        Err(_) => 1,
+    })
+}
+
+#[cfg(not(windows))]
+pub fn run_apply_helper_if_requested() -> Option<i32> {
+    None
+}
+
+/// Wait for a process to exit. Returns immediately if it is already gone.
+#[cfg(windows)]
+fn wait_for_process_exit(pid: u32, timeout: Duration) -> bool {
+    use std::ffi::c_void;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn OpenProcess(desired_access: u32, inherit: i32, pid: u32) -> *mut c_void;
+        fn WaitForSingleObject(handle: *mut c_void, milliseconds: u32) -> u32;
+        fn CloseHandle(handle: *mut c_void) -> i32;
+    }
+    const SYNCHRONIZE: u32 = 0x0010_0000;
+    const WAIT_OBJECT_0: u32 = 0;
+    unsafe {
+        let handle = OpenProcess(SYNCHRONIZE, 0, pid);
+        if handle.is_null() {
+            return false;
+        }
+        let ms = timeout.as_millis().min(u32::MAX as u128) as u32;
+        let result = WaitForSingleObject(handle, ms);
+        CloseHandle(handle);
+        result == WAIT_OBJECT_0
+    }
+}
+
+/// Native swap helper: exits with the old process, replaces the installed
+/// binary with this staged copy, then launches the installed binary.
+#[cfg(windows)]
+fn run_apply_helper(old_pid: u32, target: &std::path::Path) -> Result<(), String> {
+    let staged = std::env::current_exe().map_err(|e| format!("helper exe: {e}"))?;
+    // The old process exits right after spawning us; the timeout only guards
+    // against a wedged shutdown.
+    wait_for_process_exit(old_pid, Duration::from_secs(30));
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        match fs::copy(&staged, target) {
+            Ok(_) => break,
+            Err(err) => {
+                if std::time::Instant::now() >= deadline {
+                    return Err(format!("replace installed binary: {err}"));
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+    }
+
+    let mut cmd = Command::new(target);
+    if let Some(parent) = target.parent() {
+        cmd.current_dir(parent);
+    }
+    hidden(cmd)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map_err(|e| format!("relaunch installed binary: {e}"))?;
     Ok(())
 }
 
@@ -581,4 +695,5 @@ mod tests {
         assert!(Version::parse("not-a-version").is_none());
         assert!(Version::parse("1.2.x").is_none());
     }
+
 }

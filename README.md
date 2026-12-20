@@ -28,7 +28,7 @@ Local servers can use lifecycle hooks (`start_cmd`, `health_url`, `load_url`, `u
 
 ## Updates
 
-Updates are silent. The app checks GitHub releases in the background, downloads a newer build, verifies its checksum, and swaps to it. Your place is kept: active thread, composer draft, and model selection carry over, and a thread that was mid-reply resumes on its own.
+Updates are silent. The app checks GitHub releases as soon as it starts (then hourly), downloads a newer build, verifies its checksum, and swaps to it with a native helper that waits only as long as the old process takes to exit. Your place is kept: active thread, composer draft, and model selection carry over, and a thread that was mid-reply resumes on its own.
 
 Set `BLACKWALL_NO_UPDATE=1` to turn updates off. Debug builds never update.
 
