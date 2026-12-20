@@ -1,6 +1,31 @@
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
+use std::sync::{Mutex, MutexGuard};
+
+static CONFIG_FILE_LOCK: Mutex<()> = Mutex::new(());
+
+/// Serializes read-modify-write updates to the user config between the UI and
+/// live MCP management.
+pub(crate) fn lock_config_file() -> MutexGuard<'static, ()> {
+    CONFIG_FILE_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Write config text atomically via temp file + rename. Caller holds the
+/// config lock.
+pub(crate) fn write_config_text(path: &std::path::Path, text: &str) -> Result<(), String> {
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir).map_err(|e| format!("create config dir: {e}"))?;
+    }
+    let mut tmp = path.as_os_str().to_os_string();
+    tmp.push(".tmp");
+    let tmp = PathBuf::from(tmp);
+    fs::write(&tmp, text).map_err(|e| format!("write config: {e}"))?;
+    fs::rename(&tmp, path).map_err(|e| format!("commit config: {e}"))
+}
 
 /// Returns the per-user configuration directory (`%APPDATA%\Blackwall` on Windows).
 pub fn data_dir() -> PathBuf {
@@ -397,7 +422,7 @@ pub struct ServerLifecycle {
     pub auto_shutdown: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct McpServerConfig {
     pub name: String,
     pub command: String,
@@ -405,6 +430,10 @@ pub struct McpServerConfig {
     pub args: Vec<String>,
     #[serde(default = "default_true")]
     pub enabled: bool,
+    /// Extra environment variables for the server process (inherits the
+    /// parent environment plus these). Usually holds API tokens or roots.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env: BTreeMap<String, String>,
 }
 
 fn default_true() -> bool {
@@ -414,18 +443,20 @@ fn default_true() -> bool {
 impl AppConfig {
     pub fn load() -> Self {
         let p = config_path();
-        if let Ok(text) = fs::read_to_string(&p)
-            && let Ok(cfg) = serde_json::from_str::<AppConfig>(&text) {
-                return cfg;
-            }
-        Self::default()
+        Self::load_from(&p).unwrap_or_default()
     }
 
-    pub fn save(&self) -> Result<(), String> {
-        let dir = data_dir();
-        fs::create_dir_all(&dir).map_err(|e| format!("create config dir: {e}"))?;
+    pub fn load_from(path: &std::path::Path) -> Result<Self, String> {
+        let text = fs::read_to_string(path).map_err(|e| format!("read config: {e}"))?;
+        serde_json::from_str::<AppConfig>(&text).map_err(|e| format!("parse config: {e}"))
+    }
+
+    /// Serialize to `path` atomically. Caller holds the config lock. Returns
+    /// the text written so live-reloaders can recognize their own write.
+    pub(crate) fn write_locked(&self, path: &std::path::Path) -> Result<String, String> {
         let text = serde_json::to_string_pretty(self).map_err(|e| format!("serialize config: {e}"))?;
-        fs::write(config_path(), text).map_err(|e| format!("write config: {e}"))
+        write_config_text(path, &text)?;
+        Ok(text)
     }
 }
 

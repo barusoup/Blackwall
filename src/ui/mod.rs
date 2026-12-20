@@ -213,6 +213,7 @@ pub struct BlackwallApp {
     cancel: Arc<AtomicBool>,
     last_frame: Instant,
     pulse_phase: f32,
+    mcp_manager: Arc<crate::mcp::McpManager>,
     update_state: Arc<Mutex<crate::updater::SharedUpdate>>,
     update_apply_tried: bool,
     handoff_applied: bool,
@@ -271,6 +272,11 @@ impl BlackwallApp {
         if crate::updater::updates_enabled() {
             crate::updater::spawn_background_checker(Arc::clone(&update_state));
         }
+        // One persistent live registry for Blackwall's own MCP servers. The
+        // watcher picks up external config edits; agent edits go through the
+        // same reconcile path immediately.
+        let mcp_manager = Arc::new(crate::mcp::McpManager::new(config.mcp_servers.clone()));
+        mcp_manager.spawn_config_watcher();
         Self {
             config,
             store,
@@ -347,6 +353,7 @@ impl BlackwallApp {
             cancel: Arc::new(AtomicBool::new(false)),
             last_frame: Instant::now(),
             pulse_phase: 0.0,
+            mcp_manager: Arc::clone(&mcp_manager),
             update_state: update_state.clone(),
             update_apply_tried: false,
             handoff_applied: false,
@@ -842,7 +849,7 @@ impl BlackwallApp {
         let cancel = Arc::clone(&self.cancel);
         let waker = cx.waker();
         let skills_dirs = self.config.skills_dirs.clone();
-        let mcp_servers = self.config.mcp_servers.clone();
+        let mcp_manager = Arc::clone(&self.mcp_manager);
 
         std::thread::spawn(move || {
             harness::run_turn(
@@ -854,7 +861,7 @@ impl BlackwallApp {
                     project_dir,
                     history,
                     skills_dirs,
-                    mcp_servers,
+                    mcp_manager,
                     cancel,
                 },
                 |ev| {
@@ -1057,6 +1064,14 @@ impl BlackwallApp {
         st.text_inset = 4.0;
         st
     }
+
+    /// Save settings while preserving any MCP servers the agent added or
+    /// changed live in the background registry.
+    fn save_config(&mut self) {
+        let _config_guard = crate::config::lock_config_file();
+        self.config.mcp_servers = self.mcp_manager.servers();
+        let _ = self.config.write_locked(&crate::config::config_path());
+    }
 }
 
 impl Drop for BlackwallApp {
@@ -1083,6 +1098,10 @@ impl UiApp for BlackwallApp {
         let now = Instant::now();
         let dt = ui.input().dt.clamp(0.001, 0.025);
         self.last_frame = now;
+        let live_mcp = self.mcp_manager.servers();
+        if self.config.mcp_servers != live_mcp {
+            self.config.mcp_servers = live_mcp;
+        }
 
         let mut animating = false;
         const SIDEBAR_ANIM_SECS: f32 = 0.24;
@@ -1219,29 +1238,31 @@ impl UiApp for BlackwallApp {
             self.builtin_dl_frac = 0.0;
         }
         if crate::builtin::sync_provider(&mut self.config) {
-            let _ = self.config.save();
+            self.save_config();
         }
 
         // Drain auto-detected provider models from background /models fetch
-        if let Ok(mut pm) = self.pending_models.lock()
-            && !pm.is_empty() {
-                let updates: Vec<(String, Vec<ModelSpec>)> = std::mem::take(&mut *pm);
-                let mut saved = false;
-                for (url, detected) in updates {
-                    if let Some(p) = self
-                        .config
-                        .providers
-                        .iter_mut()
-                        .find(|p| p.base_url.trim_end_matches('/') == url.trim_end_matches('/'))
-                        && p.models.is_empty() && !detected.is_empty() {
-                            p.models = detected;
-                            saved = true;
-                        }
+        let mut detected_models_saved = false;
+        {
+            if let Ok(mut pm) = self.pending_models.lock()
+                && !pm.is_empty() {
+                    let updates: Vec<(String, Vec<ModelSpec>)> = std::mem::take(&mut *pm);
+                    for (url, detected) in updates {
+                        if let Some(p) = self
+                            .config
+                            .providers
+                            .iter_mut()
+                            .find(|p| p.base_url.trim_end_matches('/') == url.trim_end_matches('/'))
+                            && p.models.is_empty() && !detected.is_empty() {
+                                p.models = detected;
+                                detected_models_saved = true;
+                            }
+                    }
                 }
-                if saved {
-                    let _ = self.config.save();
-                }
-            }
+        }
+        if detected_models_saved {
+            self.save_config();
+        }
         // Pending attachments must remain attachable to the selected model.
         // One-time session restore after an update relaunch (also resumes
         // a thread that was streaming), then silently apply any staged
@@ -4431,7 +4452,7 @@ impl UiApp for BlackwallApp {
                                                 self.selected_provider = 0;
                                                 self.selected_model = 0;
                                             }
-                                            let _ = self.config.save();
+                                            self.save_config();
                                         }
                                         animating = true;
                                     }
@@ -4506,7 +4527,7 @@ impl UiApp for BlackwallApp {
                                                 self.selected_provider = 0;
                                                 self.selected_model = 0;
                                             }
-                                            let _ = self.config.save();
+                                            self.save_config();
                                         }
                                         animating = true;
                                     }
@@ -4601,7 +4622,7 @@ impl UiApp for BlackwallApp {
                                 bare_url_style,
                             );
                             if self.config.providers[sel].base_url != p_url_before {
-                                let _ = self.config.save();
+                                self.save_config();
                             }
 
                             // Model search + bulk enable/disable. The search
@@ -4897,7 +4918,7 @@ impl UiApp for BlackwallApp {
                             if let Some(mi) = toggle_model
                                 && let Some(m) = self.config.providers[sel].models.get_mut(mi) {
                                     m.enabled = !m.enabled;
-                                    let _ = self.config.save();
+                                    self.save_config();
                                 }
                             if let Some(en) = set_all_enabled {
                                 // With a search active this applies to the
@@ -4909,7 +4930,7 @@ impl UiApp for BlackwallApp {
                                         m.enabled = en;
                                     }
                                 }
-                                let _ = self.config.save();
+                                self.save_config();
                             }
                             if do_remove {
                                 self.config.providers.remove(sel);
@@ -4923,7 +4944,7 @@ impl UiApp for BlackwallApp {
                                     .enumerate()
                                     .find(|(_, p)| p.display_name != crate::builtin::BUILTIN_PROVIDER_NAME)
                                     .map(|(i, _)| i);
-                                let _ = self.config.save();
+                                self.save_config();
                             }
                         } else {
                             ui.layout_root(det_rect, Style::column().fill().align(Align::Center).justify(Justify::Center), |ui| {
@@ -5179,7 +5200,7 @@ impl UiApp for BlackwallApp {
                         self.draft_prov_key.clear();
                         self.draft_model_id.clear();
                         self.settings_note.clear();
-                        let _ = self.config.save();
+                        self.save_config();
                         self.show_add_provider = false;
                     }
                 }

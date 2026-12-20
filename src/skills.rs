@@ -4,6 +4,13 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 const MAX_SKILL_BYTES: usize = 6000;
 
+/// Skills shipped with Blackwall itself. Always first (and stable) so the
+/// static prompt prefix stays cache-friendly; user/project skills follow.
+const BUILTIN_SKILLS: &[(&str, &str)] = &[(
+    "builtin/mcp-servers",
+    include_str!("../assets/skills/mcp-servers/SKILL.md"),
+)];
+
 #[derive(Debug, Clone)]
 pub struct Skill {
     pub name: String,
@@ -62,7 +69,14 @@ fn os_label() -> &'static str {
 /// Discovers `AGENTS.md` and `SKILL.md` files inside the project root and configured
 /// skills directories, keeping ordering deterministic for prompt cache stability.
 pub fn discover_skills(skills_dirs: &[String], project_dir: &str) -> Vec<Skill> {
-    let mut found = Vec::new();
+    let mut found: Vec<Skill> = BUILTIN_SKILLS
+        .iter()
+        .map(|(name, content)| Skill {
+            name: (*name).to_string(),
+            path: format!("builtin:{name}"),
+            content: (*content).to_string(),
+        })
+        .collect();
     let project_root = Path::new(project_dir);
 
     for name in ["AGENTS.md", "SKILL.md"] {
@@ -217,8 +231,16 @@ mod tests {
         let names: Vec<&str> = skills.iter().map(|s| s.name.as_str()).collect();
         assert_eq!(
             names,
-            vec!["project/AGENTS.md", "project/SKILL.md", "alpha", "beta", "zeta"]
+            vec![
+                "builtin/mcp-servers",
+                "project/AGENTS.md",
+                "project/SKILL.md",
+                "alpha",
+                "beta",
+                "zeta"
+            ]
         );
+        assert!(skills[0].content.contains("manage_mcp"));
 
         let _ = fs::remove_dir_all(proj);
         let _ = fs::remove_dir_all(sdir);

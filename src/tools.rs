@@ -32,8 +32,8 @@ const IGNORED_DIRS: &[&str] = &[
     ".vscode",
 ];
 
-/// Canonical 8-tool schema kept compact to minimize per-turn input tokens and
-/// preserve KV prefix caching.
+/// Canonical built-in tool schema kept compact to minimize per-turn input
+/// tokens and preserve KV prefix caching.
 pub fn builtin_tools() -> Vec<Value> {
     vec![
         json!({
@@ -173,6 +173,25 @@ pub fn builtin_tools() -> Vec<Value> {
         json!({
             "type": "function",
             "function": {
+                "name": "manage_mcp",
+                "description": "Manage Blackwall's own MCP servers live, with no restart. list; add/update (name, command, args, enabled); remove; enable/disable; reload (name optional, force-restarts a server to pick up changes). Changes persist to Blackwall's config and the registry reloads immediately, so newly added mcp__server__tool tools are callable on your next step.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "action": { "type": "string", "enum": ["list", "add", "update", "remove", "enable", "disable", "reload"] },
+                        "name": { "type": "string", "description": "Server name: 1-48 letters/digits/_/-/. (no __)" },
+                        "command": { "type": "string", "description": "Executable only, e.g. npx.cmd, uvx, node, python (not a full shell command line)" },
+                        "args": { "type": "array", "items": { "type": "string" }, "description": "One argument per element, e.g. [\"-y\", \"@playwright/mcp@latest\"]" },
+                        "env": { "type": "object", "additionalProperties": { "type": "string" }, "description": "Extra environment variables for the server process, e.g. {\"GITHUB_TOKEN\":\"...\"}. On update this replaces the server's env map." },
+                        "enabled": { "type": "boolean", "description": "Whether the server runs (default true on add)" }
+                    },
+                    "required": ["action"]
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
                 "name": "model3d",
                 "description": "Native 3D modeling/rendering/animation engine. action=spec (topic?) returns the compact DSL spec; eval (source or path, vars, out, render, preview, last, frames, fps) builds parts, returns per-part checks (WT=watertight, vol, bbox) and writes GLB/STL/OBJ/PNG/GIF; batch (scripts{name:source}, sets[vars], out_dir, ext) builds many variants in one call; inspect (path) reports a mesh file; texture (kind, out, size, seed) bakes color+normal+roughness PNGs. Call spec first if unsure of the DSL.",
                 "parameters": {
@@ -291,6 +310,13 @@ pub fn format_tool_event(name: &str, args: &Value) -> String {
                 .or_else(|| u.strip_prefix("http://"))
                 .unwrap_or(u);
             format!("Fetched: {}", clip_label(trimmed, 42))
+        }
+        "manage_mcp" => {
+            let act = args.get("action").and_then(Value::as_str).unwrap_or("list");
+            match args.get("name").and_then(Value::as_str) {
+                Some(n) if !n.trim().is_empty() => format!("MCP {act}: {}", clip_label(n, 32)),
+                _ => format!("MCP {act}"),
+            }
         }
         "model3d" => {
             let act = args.get("action").and_then(Value::as_str).unwrap_or("spec");

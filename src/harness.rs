@@ -1,10 +1,10 @@
 use crate::builtin;
 use crate::config::{
-    detect_modalities_from_api, McpServerConfig, ModelModalities, ModelSpec, ProviderConfig,
+    detect_modalities_from_api, ModelModalities, ModelSpec, ProviderConfig,
 };
 use crate::media;
 use crate::lifecycle;
-use crate::mcp::McpClient;
+use crate::mcp::McpManager;
 use crate::skills::{build_system_prompt, discover_skills, truncate_utf8};
 use crate::store::StoredMessage;
 use crate::tools::{self, ExecOutcome, ToolSession};
@@ -42,7 +42,7 @@ pub struct RunRequest {
     pub project_dir: String,
     pub history: Vec<StoredMessage>,
     pub skills_dirs: Vec<String>,
-    pub mcp_servers: Vec<McpServerConfig>,
+    pub mcp_manager: Arc<McpManager>,
     pub cancel: Arc<AtomicBool>,
 }
 
@@ -268,7 +268,7 @@ fn execute_calls(
     calls: &[PreparedCall],
     project_dir: &str,
     cancel: &AtomicBool,
-    mcp_clients: &mut [McpClient],
+    mcp_manager: &McpManager,
     session: &mut ToolSession,
     on_event: &mut impl FnMut(StreamEvent),
 ) -> Vec<(String, String, Vec<tools::MediaImage>)> {
@@ -345,15 +345,15 @@ fn execute_calls(
         let mut images: Vec<tools::MediaImage> = Vec::new();
         let output = match &call.parsed {
             Ok(parsed_args) => {
-                if let Some(rest) = call.name.strip_prefix("mcp__") {
+                if call.name == "manage_mcp" {
+                    mcp_manager
+                        .manage(parsed_args)
+                        .unwrap_or_else(|e| format!("error: {e}"))
+                } else if let Some(rest) = call.name.strip_prefix("mcp__") {
                     if let Some((srv, tool)) = rest.split_once("__") {
-                        if let Some(client) = mcp_clients.iter_mut().find(|c| c.name == srv) {
-                            client
-                                .call_tool(tool, parsed_args.clone())
-                                .unwrap_or_else(|e| format!("error: {e}"))
-                        } else {
-                            format!("error: mcp server not found: {srv}")
-                        }
+                        mcp_manager
+                            .call_tool(srv, tool, parsed_args.clone())
+                            .unwrap_or_else(|e| format!("error: {e}"))
                     } else {
                         format!("error: invalid mcp tool name: {}", call.name)
                     }
@@ -615,33 +615,15 @@ pub fn run_turn_with_metrics(req: RunRequest, mut on_event: impl FnMut(StreamEve
     let skills = discover_skills(&req.skills_dirs, &req.project_dir);
     let system_prompt = build_system_prompt(&skills, &req.project_dir);
 
-    let mut mcp_clients = Vec::new();
+    let mcp_manager = Arc::clone(&req.mcp_manager);
+    mcp_manager.sync_from_disk();
     let mut tool_defs = tools::builtin_tools();
     // Image-capable models without native video get the frames tool so they
     // can still view videos/GIFs efficiently, frame by frame.
     if modalities.image && !modalities.video {
         tool_defs.push(tools::view_frames_tool());
     }
-    let mut mcp_tools = Vec::new();
-    for sc in req.mcp_servers.iter().filter(|s| s.enabled) {
-        if let Ok(mut client) = McpClient::spawn(sc) {
-            if let Ok(listed) = client.list_tools() {
-                mcp_tools.extend(listed);
-            }
-            mcp_clients.push(client);
-        }
-    }
-    mcp_tools.sort_by(|a, b| a.server_name.cmp(&b.server_name).then_with(|| a.name.cmp(&b.name)));
-    for t in mcp_tools {
-        tool_defs.push(json!({
-            "type": "function",
-            "function": {
-                "name": format!("mcp__{}__{}", t.server_name, t.name),
-                "description": t.description,
-                "parameters": t.input_schema,
-            }
-        }));
-    }
+    let base_tool_count = tool_defs.len();
 
     let mut messages = vec![json!({ "role": "system", "content": system_prompt })];
     messages.extend(build_history_messages(&req.history, &modalities));
@@ -666,6 +648,10 @@ pub fn run_turn_with_metrics(req: RunRequest, mut on_event: impl FnMut(StreamEve
             on_event(StreamEvent::Done);
             return metrics;
         }
+        // MCP modules reload live (including by `manage_mcp` earlier in this
+        // turn), so rebuild their tool definitions before every model step.
+        tool_defs.truncate(base_tool_count);
+        tool_defs.extend(mcp_manager.tool_definitions());
         compact_old_tool_outputs(&mut messages, metrics.last_prompt_tokens, compact_threshold);
 
         let mut body = json!({
@@ -827,7 +813,7 @@ pub fn run_turn_with_metrics(req: RunRequest, mut on_event: impl FnMut(StreamEve
             &prepared,
             &req.project_dir,
             &req.cancel,
-            &mut mcp_clients,
+            &mcp_manager,
             &mut session,
             &mut on_event,
         );
@@ -1020,7 +1006,7 @@ mod tests {
             &prepared,
             &dir.to_string_lossy(),
             &cancel,
-            &mut [],
+            &McpManager::in_memory(Vec::new()),
             &mut session,
             &mut |ev| events.push(ev),
         );
@@ -1194,7 +1180,7 @@ mod tests {
             project_dir: dir.to_string_lossy().into_owned(),
             history,
             skills_dirs: Vec::new(),
-            mcp_servers: Vec::new(),
+            mcp_manager: Arc::new(McpManager::in_memory(Vec::new())),
             cancel: Arc::new(AtomicBool::new(false)),
         };
         run_turn_with_metrics(req, |_| {})
