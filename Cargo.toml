@@ -1,10 +1,9 @@
 [workspace]
-members = [".", "crates/blackwall-search", "crates/blackwall-installer"]
-default-members = [".", "crates/blackwall-search"]
+members = [".", "crates/blackwall-search"]
 
 [package]
 name = "blackwall"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 description = "Native Rust agent harness and Dream UI desktop app with user-managed providers, skills, and MCP."
 license-file = "LICENSE"
