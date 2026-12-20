@@ -521,6 +521,23 @@ impl BlackwallApp {
                     self.status_text = info;
                     self.reasoning_reset_after_tool = true;
                 }
+                StreamEvent::ContextCompacted {
+                    summary,
+                    covered_history,
+                    ..
+                } => {
+                    if let Some((spid, stid)) = self.streaming_thread.clone()
+                        && self.store.set_context_summary(
+                            &spid,
+                            &stid,
+                            summary,
+                            covered_history,
+                        )
+                    {
+                        dirty = true;
+                    }
+                    self.status_text = "Context compacted".into();
+                }
                 StreamEvent::Done => {
                     self.status_text.clear();
                     force_flush = true;
@@ -803,11 +820,15 @@ impl BlackwallApp {
 
     /// History sent to the API for a thread: user turns, finished assistant
     /// turns, and a synthesis line for turns that stopped after tool calls.
-    fn thread_history(t: Option<&crate::store::Thread>) -> Vec<StoredMessage> {
+    /// Returns (uncovered history, rolling checkpoint, messages it covers).
+    fn thread_context(
+        t: Option<&crate::store::Thread>,
+    ) -> (Vec<StoredMessage>, Option<String>, usize) {
         let Some(t) = t else {
-            return Vec::new();
+            return (Vec::new(), None, 0);
         };
-        t.messages
+        let all: Vec<StoredMessage> = t
+            .messages
             .iter()
             .filter_map(|m| {
                 if m.role == "user" || (m.role == "assistant" && !m.content.is_empty()) {
@@ -823,7 +844,16 @@ impl BlackwallApp {
                     None
                 }
             })
-            .collect()
+            .collect();
+        let summary = t
+            .context_summary
+            .clone()
+            .filter(|s| !s.trim().is_empty());
+        if summary.is_none() {
+            return (all, None, 0);
+        }
+        let covers = t.context_summary_covers.min(all.len());
+        (all.into_iter().skip(covers).collect(), summary, covers)
     }
 
     /// Persist the store and run one turn for the active thread in the
@@ -837,7 +867,8 @@ impl BlackwallApp {
         reasoning_level: Option<String>,
         modalities: ModelModalities,
     ) {
-        let history = Self::thread_history(self.store.active_thread());
+        let (history, context_summary, context_summary_covers) =
+            Self::thread_context(self.store.active_thread());
         let project_dir = self.store.active_project_path();
         let _ = self.store.save();
         self.cancel.store(false, Ordering::SeqCst);
@@ -862,6 +893,8 @@ impl BlackwallApp {
                     history,
                     skills_dirs,
                     mcp_manager,
+                    context_summary,
+                    context_summary_covers,
                     cancel,
                 },
                 |ev| {

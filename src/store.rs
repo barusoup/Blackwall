@@ -45,6 +45,17 @@ pub struct Thread {
     pub finished_at: u64,
     #[serde(default)]
     pub messages: Vec<StoredMessage>,
+    /// Model-authored rolling checkpoint replacing stored messages older than
+    /// `context_summary_covers` in API requests. The visible transcript is
+    /// never deleted; the full pre-compaction messages are archived on disk.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_summary: Option<String>,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub context_summary_covers: usize,
+}
+
+fn is_zero_usize(n: &usize) -> bool {
+    *n == 0
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -139,6 +150,8 @@ impl Store {
                 unread_finished: false,
                 finished_at: 0,
                 messages: Vec::new(),
+                context_summary: None,
+                context_summary_covers: 0,
             },
         );
         self.sort_threads_in(project_id);
@@ -228,6 +241,26 @@ impl Store {
                     return true;
                 }
         false
+    }
+
+    pub fn set_context_summary(
+        &mut self,
+        project_id: &str,
+        thread_id: &str,
+        summary: String,
+        covers: usize,
+    ) -> bool {
+        let Some(thread) = self
+            .projects
+            .iter_mut()
+            .find(|p| p.id == project_id)
+            .and_then(|p| p.threads.iter_mut().find(|t| t.id == thread_id))
+        else {
+            return false;
+        };
+        thread.context_summary = Some(summary);
+        thread.context_summary_covers = covers;
+        true
     }
 
     pub fn active_thread_mut(&mut self) -> Option<&mut Thread> {

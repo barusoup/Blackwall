@@ -1,6 +1,8 @@
 use crate::builtin;
+use crate::compaction::{self, UsageAnchor};
 use crate::config::{
-    detect_modalities_from_api, ModelModalities, ModelSpec, ProviderConfig,
+    detect_context_window_from_api, detect_modalities_from_api, ModelModalities, ModelSpec,
+    ProviderConfig,
 };
 use crate::media;
 use crate::lifecycle;
@@ -22,6 +24,12 @@ pub enum StreamEvent {
     ReasoningDelta(String),
     ContentDelta(String),
     ToolEvent(String),
+    /// The model produced a rolling checkpoint covering the first
+    /// `covered_history` API-history messages; persist it on the thread.
+    ContextCompacted {
+        summary: String,
+        covered_history: usize,
+    },
     Done,
     Error(String),
 }
@@ -37,6 +45,10 @@ pub struct RunRequest {
     pub history: Vec<StoredMessage>,
     pub skills_dirs: Vec<String>,
     pub mcp_manager: Arc<McpManager>,
+    /// Persisted rolling checkpoint from prior compactions, if any, plus how
+    /// many of the thread's stored/API history messages it already covers.
+    pub context_summary: Option<String>,
+    pub context_summary_covers: usize,
     pub cancel: Arc<AtomicBool>,
 }
 
@@ -54,6 +66,7 @@ pub struct TurnMetrics {
     later_cached_tokens: u64,
     pub final_content: String,
     pub tool_names: Vec<String>,
+    pub compactions: usize,
     pub error: Option<String>,
 }
 
@@ -567,9 +580,17 @@ pub fn run_turn_with_metrics(req: RunRequest, mut on_event: impl FnMut(StreamEve
     }
     let base_tool_count = tool_defs.len();
 
+    let context_window = compaction::resolve_context_window(&req.provider, &req.model_id, is_builtin);
+    let trigger_at = compaction::trigger_tokens(context_window);
+    let target_tokens = compaction::target_tokens(context_window);
+    let summary_budget = compaction::summary_budget(context_window);
+    let mut context_summary = req.context_summary.clone();
+    let mut covered_history = req.context_summary_covers;
+    let mut uncovered_history = req.history.len() as u64;
+    let base_prompt = build_system_prompt(&skill_manager.active(), &req.project_dir);
     let mut messages = vec![json!({
         "role": "system",
-        "content": build_system_prompt(&skill_manager.active(), &req.project_dir)
+        "content": compaction::compose_system_prompt(&base_prompt, context_summary.as_deref())
     })];
     messages.extend(build_history_messages(&req.history, &modalities));
 
@@ -579,11 +600,13 @@ pub fn run_turn_with_metrics(req: RunRequest, mut on_event: impl FnMut(StreamEve
         .build();
     let mut session = ToolSession::new();
     let mut emitted_content_before_tool = false;
+    let mut usage_anchor: Option<UsageAnchor> = None;
+    let mut next_compact_retry = 0u64;
 
     on_event(StreamEvent::Status("Thinking…".into()));
 
-    // No harness-imposed tool-call/step ceiling and no destructive context
-    // compaction: a turn runs until the model answers, cancels, or errors.
+    // No harness-imposed tool-call/step ceiling. Context is compacted only when
+    // real usage approaches the model's window, by the model itself.
     let mut step = 0usize;
     loop {
         if req.cancel.load(Ordering::SeqCst) {
@@ -597,9 +620,80 @@ pub fn run_turn_with_metrics(req: RunRequest, mut on_event: impl FnMut(StreamEve
         // Likewise re-read skills from disk before every step: `manage_skills`
         // additions/edits and external SKILL.md changes apply immediately.
         let fresh_prompt = build_system_prompt(&skill_manager.active(), &req.project_dir);
-        if messages[0]["content"].as_str() != Some(fresh_prompt.as_str()) {
-            messages[0]["content"] = Value::String(fresh_prompt);
+        let current_tokens = match usage_anchor {
+            Some(anchor) if anchor.message_count <= messages.len() => {
+                anchor
+                    .total_tokens
+                    .saturating_add(compaction::estimate_messages_tokens(&messages[anchor.message_count..]))
+            }
+            _ => compaction::estimate_request_tokens(&messages, &tool_defs),
+        };
+        if current_tokens >= trigger_at && current_tokens >= next_compact_retry {
+            let overview_tokens = compaction::estimate_text_tokens(&fresh_prompt)
+                .saturating_add(compaction::estimate_tool_tokens(&tool_defs));
+            let tail_budget = target_tokens
+                .saturating_sub(summary_budget)
+                .saturating_sub(overview_tokens);
+            let retain_from = compaction::choose_retain_start(&messages, tail_budget);
+            if retain_from > 1 {
+                on_event(StreamEvent::Status("Compacting context…".into()));
+                let older = &messages[1..retain_from];
+                let transcript = compaction::render_transcript(older);
+                let result = compaction::request_checkpoint(compaction::CheckpointCall {
+                    agent: &agent,
+                    endpoint: &endpoint,
+                    model_id: &req.model_id,
+                    api_key: req.provider.api_key.as_deref(),
+                    is_builtin,
+                    previous_summary: context_summary.as_deref(),
+                    transcript: &transcript,
+                    budget_tokens: summary_budget,
+                    cancel: &req.cancel,
+                });
+                match result {
+                    Ok(summary) => {
+                        let archive = compaction::archive_messages(older, context_summary.as_deref());
+                        let full_summary = compaction::attach_archive_footers(
+                            &summary,
+                            context_summary.as_deref(),
+                            archive.as_deref(),
+                        );
+                        let newly_covered = ((retain_from - 1) as u64).min(uncovered_history);
+                        uncovered_history -= newly_covered;
+                        covered_history = covered_history.saturating_add(newly_covered as usize);
+                        context_summary = Some(full_summary.clone());
+                        messages.drain(1..retain_from);
+                        messages[0]["content"] = Value::String(compaction::compose_system_prompt(
+                            &fresh_prompt,
+                            context_summary.as_deref(),
+                        ));
+                        next_compact_retry = 0;
+                        metrics.compactions += 1;
+                        on_event(StreamEvent::ContextCompacted {
+                            summary: full_summary,
+                            covered_history,
+                        });
+                    }
+                    Err(err) => {
+                        if err == "cancelled" || req.cancel.load(Ordering::SeqCst) {
+                            on_event(StreamEvent::Done);
+                            return metrics;
+                        }
+                        // Never destroy context on a failed summary. Keep the
+                        // working messages intact and retry after growth.
+                        next_compact_retry =
+                            current_tokens.saturating_add(compaction::retry_margin(context_window));
+                        on_event(StreamEvent::Status(format!("Compaction skipped: {err}")));
+                    }
+                }
+                on_event(StreamEvent::Status("Thinking…".into()));
+            }
         }
+        let system_content = compaction::compose_system_prompt(&fresh_prompt, context_summary.as_deref());
+        if messages[0]["content"].as_str() != Some(system_content.as_str()) {
+            messages[0]["content"] = Value::String(system_content);
+        }
+        let request_len = messages.len();
         let mut body = json!({
             "model": req.model_id,
             "messages": messages,
@@ -714,6 +808,8 @@ pub fn run_turn_with_metrics(req: RunRequest, mut on_event: impl FnMut(StreamEve
 
         metrics.steps += 1;
         metrics.record_step_usage(step, &step_usage);
+        let prompt_usage = step_usage.prompt_tokens;
+        let completion_usage = step_usage.completion_tokens;
 
         if pending_calls.is_empty() {
             metrics.final_content = assistant_content.clone();
@@ -800,6 +896,25 @@ pub fn run_turn_with_metrics(req: RunRequest, mut on_event: impl FnMut(StreamEve
                 }));
             }
         }
+        // Provider-reported usage is the authoritative context measurement.
+        // Anchor it at the end of this step; the next iteration adds any
+        // messages appended after the anchor (normally none until the next
+        // response arrives).
+        usage_anchor = prompt_usage.map(|prompt| {
+            let total_tokens = if let Some(completion) = completion_usage {
+                prompt
+                    .saturating_add(completion)
+                    .saturating_add(compaction::estimate_messages_tokens(
+                        &messages[request_len.saturating_add(1)..],
+                    ))
+            } else {
+                prompt.saturating_add(compaction::estimate_messages_tokens(&messages[request_len..]))
+            };
+            UsageAnchor {
+                message_count: messages.len(),
+                total_tokens,
+            }
+        });
         step += 1;
     }
 }
@@ -850,12 +965,14 @@ pub fn fetch_models(provider: &ProviderConfig) -> Result<Vec<ModelSpec>, String>
         // whatever shape the provider reports, else name-based inference at
         // use time decides (see ModelSpec::effective_modalities).
         let modalities = detect_modalities_from_api(item, id, display_name.as_deref());
+        let context_window = detect_context_window_from_api(item);
         out.push(ModelSpec {
             id: id.to_string(),
             display_name,
             reasoning_levels,
             enabled: true,
             modalities,
+            context_window,
         });
     }
     Ok(out)
@@ -1107,6 +1224,8 @@ mod tests {
             history,
             skills_dirs: Vec::new(),
             mcp_manager: Arc::new(McpManager::in_memory(Vec::new())),
+            context_summary: None,
+            context_summary_covers: 0,
             cancel: Arc::new(AtomicBool::new(false)),
         };
         run_turn_with_metrics(req, |_| {})
@@ -1282,6 +1401,216 @@ mod tests {
         let _ = fs::remove_dir_all(empty);
         let _ = fs::remove_dir_all(bug_dir);
         let _ = fs::remove_dir_all(scratch_dir);
+    }
+
+    #[test]
+    fn compaction_triggers_at_75_percent_and_next_request_uses_the_model_checkpoint() {
+        use std::io::{Read, Write};
+        use std::net::{TcpListener, TcpStream};
+
+        fn read_http(stream: &mut TcpStream) -> (String, Value) {
+            stream.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
+            let mut data = Vec::new();
+            let mut buf = [0u8; 8192];
+            loop {
+                let n = stream.read(&mut buf).unwrap();
+                assert!(n > 0, "client closed before completing request");
+                data.extend_from_slice(&buf[..n]);
+                let Some(pos) = data.windows(4).position(|w| w == b"\r\n\r\n") else {
+                    continue;
+                };
+                let headers = String::from_utf8_lossy(&data[..pos]).to_string();
+                let length = headers
+                    .lines()
+                    .find_map(|line| {
+                        let (k, v) = line.split_once(':')?;
+                        k.eq_ignore_ascii_case("content-length")
+                            .then(|| v.trim().parse::<usize>().unwrap())
+                    })
+                    .unwrap_or(0);
+                if data.len() >= pos + 4 + length {
+                    let body: Value =
+                        serde_json::from_slice(&data[pos + 4..pos + 4 + length]).unwrap();
+                    return (headers, body);
+                }
+            }
+        }
+
+        fn reply(stream: &mut TcpStream, content_type: &str, body: &str) {
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+            stream.flush().unwrap();
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "bw_compact_e2e_{}",
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("note.txt"), "NOTE_CONTENT_KEEP").unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let mut captured = Vec::new();
+            // 1) Main request: returns a tool call and reports usage just below
+            // the 75% trigger; the appended tool result pushes it over.
+            let (mut s1, _) = listener.accept().unwrap();
+            let (_h1, b1) = read_http(&mut s1);
+            assert_eq!(b1["stream"], true, "first request body: {b1}");
+            captured.push(b1);
+            let mut sse = String::new();
+            for chunk in [
+                json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"read_file","arguments":"{\"path\":\"note.txt\"}"}}]}}]}),
+                json!({"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}),
+                json!({"choices":[],"usage":{"prompt_tokens":10480,"completion_tokens":10}}),
+            ] {
+                sse.push_str(&format!("data: {chunk}\n\n"));
+            }
+            sse.push_str("data: [DONE]\n\n");
+            reply(&mut s1, "text/event-stream", &sse);
+
+            // 2) Model-authored compaction request (non-streaming).
+            let (mut s2, _) = listener.accept().unwrap();
+            let (h2, b2) = read_http(&mut s2);
+            assert!(h2.to_ascii_lowercase().contains("authorization: bearer mock-key"));
+            assert_eq!(b2["stream"], false, "second request was not compaction: {b2}");
+            assert_eq!(b2["max_tokens"], 1750);
+            let transcript = b2["messages"][1]["content"].as_str().unwrap();
+            for marker in [
+                "OLD_SETUP_MARKER",
+                "OLD_ASSISTANT_MARKER",
+                "CURRENT_TASK_MARKER",
+            ] {
+                assert!(transcript.contains(marker), "compaction request missed {marker}: {transcript}");
+            }
+            captured.push(b2);
+            let checkpoint = "# CHECKPOINT_MARKER\n- Preserved old task and constraints\n- Current file: note.txt";
+            reply(
+                &mut s2,
+                "application/json",
+                &json!({
+                    "choices": [{"message": {"role": "assistant", "content": checkpoint}, "finish_reason": "stop"}]
+                })
+                .to_string(),
+            );
+
+            // 3) Next main request: must carry the checkpoint + recent tool group only.
+            let (mut s3, _) = listener.accept().unwrap();
+            let (_h3, b3) = read_http(&mut s3);
+            captured.push(b3.clone());
+            let system = b3["messages"][0]["content"].as_str().unwrap();
+            assert!(system.contains("# CHECKPOINT_MARKER\n- Preserved old task and constraints"), "{system}");
+            assert!(system.contains("Full pre-compaction transcript archived at"), "{system}");
+            let msgs = b3["messages"].as_array().unwrap();
+            assert_eq!(msgs.len(), 3, "expected system + assistant tool_call + tool result: {msgs:?}");
+            assert_eq!(msgs[1]["role"], "assistant");
+            assert!(msgs[1]["tool_calls"].is_array());
+            assert_eq!(msgs[2]["role"], "tool");
+            assert_eq!(msgs[2]["content"], "1| NOTE_CONTENT_KEEP");
+            let all = b3.to_string();
+            for compacted_away in [
+                "OLD_SETUP_MARKER",
+                "OLD_ASSISTANT_MARKER",
+                "CURRENT_TASK_MARKER",
+            ] {
+                assert!(!all.contains(compacted_away), "{compacted_away} leaked past compaction");
+            }
+            let mut sse = String::new();
+            for chunk in [
+                json!({"choices":[{"index":0,"delta":{"content":"Completed after compaction"}}]}),
+                json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}),
+                json!({"choices":[],"usage":{"prompt_tokens":800,"completion_tokens":5}}),
+            ] {
+                sse.push_str(&format!("data: {chunk}\n\n"));
+            }
+            sse.push_str("data: [DONE]\n\n");
+            reply(&mut s3, "text/event-stream", &sse);
+            captured
+        });
+
+        let provider = ProviderConfig {
+            display_name: "Mock".into(),
+            base_url: format!("http://{addr}/v1"),
+            api_key: Some("mock-key".into()),
+            models: vec![ModelSpec {
+                id: "mock-14k".into(),
+                display_name: Some("Mock 14K".into()),
+                reasoning_levels: vec![],
+                enabled: true,
+                modalities: Some(ModelModalities::text_only()),
+                context_window: Some(14_000),
+            }],
+            lifecycle: None,
+        };
+        let history = vec![
+            user_msg("OLD_SETUP_MARKER: initial constraints and background."),
+            asst_msg("OLD_ASSISTANT_MARKER: earlier analysis and findings."),
+            user_msg("CURRENT_TASK_MARKER: please read note.txt and report."),
+        ];
+        let req = RunRequest {
+            provider,
+            modalities: ModelModalities::text_only(),
+            model_id: "mock-14k".into(),
+            reasoning_level: None,
+            project_dir: dir.to_string_lossy().into_owned(),
+            history,
+            skills_dirs: Vec::new(),
+            mcp_manager: Arc::new(McpManager::in_memory(Vec::new())),
+            context_summary: None,
+            context_summary_covers: 0,
+            cancel: Arc::new(AtomicBool::new(false)),
+        };
+        let mut events = Vec::new();
+        let metrics = run_turn_with_metrics(req, |ev| events.push(ev));
+        assert_eq!(metrics.error, None, "{events:?}");
+        assert_eq!(metrics.final_content, "Completed after compaction");
+        assert_eq!(metrics.compactions, 1);
+        assert!(metrics.tool_names.iter().any(|n| n == "read_file"));
+        let captured = server.join().unwrap();
+        assert_eq!(captured.len(), 3);
+        let (summary, covered) = events
+            .iter()
+            .find_map(|ev| match ev {
+                StreamEvent::ContextCompacted { summary, covered_history } => {
+                    Some((summary.clone(), *covered_history))
+                }
+                _ => None,
+            })
+            .expect("ContextCompacted event");
+        assert_eq!(covered, 3, "summary covered all three API-history messages");
+        assert!(summary.starts_with("# CHECKPOINT_MARKER"));
+        // The full pre-compaction transcript is archived, never merely dropped.
+        let footer = summary
+            .lines()
+            .find(|line| line.contains("Full pre-compaction transcript archived at"))
+            .unwrap();
+        let path = footer
+            .split("archived at ")
+            .nth(1)
+            .unwrap()
+            .split(" —")
+            .next()
+            .unwrap();
+        let archived: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        let archived_text = archived.to_string();
+        assert_eq!(archived["messages"].as_array().unwrap().len(), 3);
+        for marker in [
+            "OLD_SETUP_MARKER",
+            "OLD_ASSISTANT_MARKER",
+            "CURRENT_TASK_MARKER",
+        ] {
+            assert!(archived_text.contains(marker), "archive missed {marker}");
+        }
+        let archive_path = std::path::PathBuf::from(path);
+        let _ = fs::remove_file(&archive_path);
+        if let Some(parent) = archive_path.parent() {
+            let _ = fs::remove_dir(parent);
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

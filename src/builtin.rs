@@ -161,6 +161,7 @@ pub fn default_provider_config() -> ProviderConfig {
             enabled: true,
             // The bundled Nemotron model is text-only: never offer media to it.
             modalities: Some(ModelModalities::text_only()),
+            context_window: Some(BUILTIN_CTX as u64),
         }],
         lifecycle: None,
     }

@@ -1,6 +1,7 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 mod builtin;
+mod compaction;
 mod config;
 mod harness;
 mod lifecycle;

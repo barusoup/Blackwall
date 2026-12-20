@@ -87,6 +87,11 @@ pub struct ModelSpec {
     /// conservative name-based inference and finally to text-only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub modalities: Option<ModelModalities>,
+    /// Total prompt+completion token window for this model. Auto-detected from
+    /// `/models` metadata when the provider reports it; `None` falls back to
+    /// runtime probing and model-family inference. May be set manually.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_window: Option<u64>,
 }
 
 /// Input modalities a chat model can consume. Mirrors the shape of
@@ -155,6 +160,62 @@ impl ModelSpec {
         self.modalities
             .unwrap_or_else(|| infer_modalities(&self.id, self.display_name.as_deref()))
     }
+}
+
+/// Extract the model's context window from the many shapes OpenAI-compatible
+/// `/models` endpoints use. Runtime/loaded context wins over training maxima.
+pub fn detect_context_window_from_api(item: &serde_json::Value) -> Option<u64> {
+    const KEYS: &[&str] = &[
+        "loaded_context_length",
+        "n_ctx",
+        "context_window",
+        "context_length",
+        "max_model_len",
+        "max_context_length",
+        "model_max_length",
+        "max_sequence_length",
+        "max_seq_len",
+        "max_position_embeddings",
+        "n_ctx_train",
+        "max_input_tokens",
+        "input_token_limit",
+        "context_size",
+        "max_prompt_tokens",
+        "context_tokens",
+    ];
+    fn positive(value: &serde_json::Value) -> Option<u64> {
+        match value {
+            serde_json::Value::Number(n) => n
+                .as_u64()
+                .or_else(|| n.as_f64().filter(|f| f.is_finite() && *f >= 1.0).map(|f| f as u64))
+                .filter(|n| *n >= 256),
+            serde_json::Value::String(s) => s
+                .trim()
+                .parse::<u64>()
+                .ok()
+                .filter(|n| *n >= 256),
+            _ => None,
+        }
+    }
+    fn find(value: &serde_json::Value, key: &str) -> Option<u64> {
+        let serde_json::Value::Object(map) = value else {
+            return None;
+        };
+        for (k, v) in map {
+            if k.eq_ignore_ascii_case(key)
+                && let Some(n) = positive(v)
+            {
+                return Some(n);
+            }
+        }
+        for v in map.values() {
+            if let Some(n) = find(v, key) {
+                return Some(n);
+            }
+        }
+        None
+    }
+    KEYS.iter().find_map(|key| find(item, key))
 }
 
 fn modality_token_flags(token: &str, out: &mut ModelModalities, seen_input: &mut bool) {
@@ -529,7 +590,39 @@ mod tests {
             reasoning_levels: vec![],
             enabled: true,
             modalities: Some(ModelModalities::text_only()),
+            context_window: Some(131_072),
         };
         assert_eq!(spec.effective_modalities(), ModelModalities::text_only());
+    }
+
+    #[test]
+    fn detects_context_window_across_provider_shapes() {
+        assert_eq!(
+            detect_context_window_from_api(&json!({"id": "a", "context_length": 200000})),
+            Some(200_000)
+        );
+        assert_eq!(
+            detect_context_window_from_api(
+                &json!({"id": "a", "top_provider": {"context_length": 1_000_000}})
+            ),
+            Some(1_000_000)
+        );
+        assert_eq!(
+            detect_context_window_from_api(&json!({"id": "a", "max_model_len": 32768})),
+            Some(32768)
+        );
+        // Loaded/runtime context is preferred over the model's trained maximum.
+        assert_eq!(
+            detect_context_window_from_api(
+                &json!({"max_context_length": 131072, "loaded_context_length": 16384})
+            ),
+            Some(16384)
+        );
+        assert_eq!(
+            detect_context_window_from_api(&json!({"meta": {"n_ctx_train": 131072}})),
+            Some(131072)
+        );
+        assert_eq!(detect_context_window_from_api(&json!({"max_tokens": 4096})), None);
+        assert_eq!(detect_context_window_from_api(&json!({"context_length": "bogus"})), None);
     }
 }
