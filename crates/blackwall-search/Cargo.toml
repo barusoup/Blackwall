@@ -1,0 +1,23 @@
+[package]
+name = "blackwall-search"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "In-process native metasearch and page fetch engine for Blackwall agents"
+
+[features]
+provider-fixtures = []
+
+[dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "process"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "gzip", "brotli", "deflate", "cookies", "http2", "charset"] }
+toml = "0.8"
+lru = "0.12"
+futures = "0.3"
+base64 = "0.22"
+async-trait = "0.1"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros"] }

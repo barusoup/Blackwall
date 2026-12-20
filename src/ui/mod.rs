@@ -1,0 +1,5351 @@
+pub mod icons;
+mod markdown;
+
+use crate::config::{AppConfig, ModelModalities, ModelSpec, ProviderConfig};
+use crate::harness::{self, RunRequest, StreamEvent};
+use crate::lifecycle;
+use crate::media;
+use crate::store::{Store, StoredMessage};
+use dream::ui::app::{AppContext, UiApp};
+use dream::ui::font::FontId;
+use dream::ui::layout::{Justify, LayoutAlign as Align, Style};
+use dream::ui::tokens::TypeRole;
+use dream::ui::icons::Icon;
+use dream::ui::widgets::adapters::{Button, ButtonVariant, Text};
+use dream::ui::widgets::{AutoScroll, IconFit, TextFieldStyle, Ui, UiCursor};
+use dream::ui::{Color, Rect};
+use icons::{BrandIcons, ModelBrand};
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+// Pure neutral black & grey palette (R == G == B) — unified matte surface across chrome and main pane.
+const BG_MAIN: Color = Color::rgba(17, 17, 17, 255);
+const BG_CHROME: Color = Color::rgba(17, 17, 17, 255);
+const BG_SIDEBAR: Color = Color::rgba(17, 17, 17, 255);
+const BG_COMPOSER: Color = Color::rgba(25, 25, 25, 255);
+const BG_USER_MSG: Color = Color::rgba(32, 32, 32, 255);
+const BG_ACTIVE_ROW: Color = Color::rgba(30, 30, 30, 255);
+const BG_HOVER: Color = Color::rgba(34, 34, 34, 255);
+const BG_CODE: Color = Color::rgba(23, 23, 23, 255);
+const BORDER_SUBTLE: Color = Color::rgba(40, 40, 40, 255);
+const BORDER_DIV: Color = Color::rgba(28, 28, 28, 255);
+
+const FG_TEXT: Color = Color::rgba(237, 237, 237, 255);
+const FG_DIM: Color = Color::rgba(163, 163, 163, 255);
+const FG_MUTED: Color = Color::rgba(108, 108, 108, 255);
+const ACCENT_WHITE: Color = Color::rgba(242, 242, 242, 255);
+const ACCENT_INK: Color = Color::rgba(10, 10, 10, 255);
+const COLOR_ERR: Color = Color::rgba(196, 43, 28, 255);
+const COLOR_ERR_TEXT: Color = Color::rgba(235, 92, 82, 255);
+const TRANSPARENT: Color = Color::rgba(0, 0, 0, 0);
+
+const SIDEBAR_WIDTH: f32 = 248.0;
+const HEADER_HEIGHT: f32 = 38.0;
+const WIN_BTN_W: f32 = 44.0;
+
+/// Models fetched in the background, awaiting drain into config:
+/// (provider base_url, detected models).
+type PendingModels = Arc<Mutex<Vec<(String, Vec<ModelSpec>)>>>;
+/// One row in the model selector popup: (provider idx, model idx, label, origin brand).
+type ModelMenuItem = (usize, usize, String, Option<ModelBrand>);
+/// Immutable sidebar snapshot of a project: (id, name, pinned, expanded,
+/// has-empty-new-thread, [(thread id, title, pinned, unread, finished)]).
+type ProjectSnap = (
+    String,
+    String,
+    bool,
+    bool,
+    bool,
+    Vec<(String, String, bool, bool, bool)>,
+);
+/// One row in the settings model list: (index, label, origin brand, enabled).
+type ModelRow = (usize, String, Option<ModelBrand>, bool);
+
+#[derive(Default)]
+struct SharedStream {
+    events: Vec<StreamEvent>,
+    running: bool,
+}
+
+#[derive(Clone, Copy)]
+struct HitState {
+    hovered: bool,
+    clicked: bool,
+}
+
+#[inline]
+fn rect_contains(r: Rect, p: (f32, f32)) -> bool {
+    p.0 >= r.x && p.0 < r.x + r.w && p.1 >= r.y && p.1 < r.y + r.h
+}
+
+#[inline]
+fn hit_rect(ui: &Ui, r: Rect) -> HitState {
+    let hovered = ui.hit_rect(r);
+    HitState {
+        hovered,
+        clicked: hovered && ui.input().mouse_pressed,
+    }
+}
+
+#[inline]
+fn lerp_color(a: Color, b: Color, t: f32) -> Color {
+    let t = t.clamp(0.0, 1.0);
+    Color::rgba(
+        (a.r as f32 + (b.r as f32 - a.r as f32) * t).round() as u8,
+        (a.g as f32 + (b.g as f32 - a.g as f32) * t).round() as u8,
+        (a.b as f32 + (b.b as f32 - a.b as f32) * t).round() as u8,
+        (a.a as f32 + (b.a as f32 - a.a as f32) * t).round() as u8,
+    )
+}
+
+#[inline]
+fn with_alpha(c: Color, a: f32) -> Color {
+    Color::rgba(c.r, c.g, c.b, (a.clamp(0.0, 1.0) * 255.0).round() as u8)
+}
+
+#[derive(Clone, Debug)]
+struct ExitingThread {
+    pid: String,
+    title: String,
+    pinned: bool,
+    y: f32,
+    started: Instant,
+}
+
+enum ConfirmDelete {
+    Project { id: String, name: String },
+    Thread { pid: String, tid: String, title: String },
+}
+
+#[derive(Clone, Debug)]
+enum ContextTarget {
+    Project { id: String, name: String, pinned: bool },
+    Thread { pid: String, tid: String, title: String, pinned: bool },
+}
+
+#[derive(Clone, Debug)]
+struct ContextMenu {
+    pos: (f32, f32),
+    target: ContextTarget,
+}
+
+pub struct BlackwallApp {
+    config: AppConfig,
+    store: Store,
+    brands: Option<BrandIcons>,
+    hovers: HashMap<String, (bool, Instant, f32, f32)>,
+    sidebar_open: bool,
+    sidebar_t: f32,
+    sidebar_anim: Option<(Instant, f32, f32)>,
+    show_settings: bool,
+    settings_t: f32,
+    settings_tab: usize,
+    settings_prov_sel: Option<usize>,
+    show_add_provider: bool,
+    add_prov_t: f32,
+    expanded_thinking: HashSet<usize>,
+    think_expand_t: HashMap<usize, (bool, Instant, f32, f32)>,
+    proj_expand_t: HashMap<String, (bool, Instant, f32, f32)>,
+    proj_y_anim: HashMap<String, f32>,
+    thr_y_anim: HashMap<String, f32>,
+    thr_appear: HashMap<String, Instant>,
+    thr_exiting: Vec<ExitingThread>,
+    confirm_delete: Option<ConfirmDelete>,
+    confirm_delete_t: f32,
+    context_menu: Option<ContextMenu>,
+    context_menu_t: f32,
+    streaming_thread: Option<(String, String)>,
+    expanded_working: HashSet<usize>,
+    work_expand_t: HashMap<usize, (bool, Instant, f32, f32)>,
+    builtin_dl_frac: f32,
+    msg_appear: HashMap<String, Instant>,
+    chat_scroll: f32,
+    chat_scroll_target: f32,
+    chat_content_h: f32,
+    chat_follow_bottom: bool,
+    chat_scroll_thread: Option<String>,
+    chat_sb_alpha: f32,
+    chat_sb_last_scroll: Instant,
+    chat_sb_dragging: bool,
+    chat_sb_drag_offset: f32,
+    chat_autoscroll: AutoScroll,
+    pending_content: String,
+    pending_reasoning: String,
+    reasoning_reset_after_tool: bool,
+    last_flush: Instant,
+    stream_cps_ewma: f32,
+    composer_text: String,
+    composer_focused: bool,
+    composer_cursor: usize,
+    composer_scroll: f32,
+    composer_input_h: f32,
+    attachments: Vec<String>,
+    att_thumbs: HashMap<String, Option<Arc<dream::texture::GpuTexture>>>,
+    att_strip_h: f32,
+    preview_media: Option<String>,
+    preview_media_t: f32,
+    preview_tex: Option<(String, Arc<dream::texture::GpuTexture>, u32, u32)>,
+    preview_player: Option<(
+        String,
+        icons::VideoPlayer,
+        Arc<dream::texture::GpuTexture>,
+        u32,
+        u32,
+    )>,
+    selected_provider: usize,
+    selected_model: usize,
+    selected_reasoning: usize,
+    model_menu_open: bool,
+    model_menu_t: f32,
+    model_menu_tab: usize,
+    reasoning_menu_open: bool,
+    reasoning_menu_t: f32,
+    reasoning_slider_t: f32,
+    reasoning_dragging: bool,
+    smooth_reas_w: f32,
+    status_text: String,
+    stream: Arc<Mutex<SharedStream>>,
+    pending_models: PendingModels,
+    cancel: Arc<AtomicBool>,
+    last_frame: Instant,
+    pulse_phase: f32,
+    update_state: Arc<Mutex<crate::updater::SharedUpdate>>,
+    update_apply_tried: bool,
+    handoff_applied: bool,
+    draft_prov_name: String,
+    draft_prov_url: String,
+    draft_prov_key: String,
+    draft_model_id: String,
+    settings_note: String,
+    window_maximized: bool,
+}
+
+impl BlackwallApp {
+    pub fn new() -> Self {
+        let config = AppConfig::load();
+        let store = Store::load();
+        // Attachment storage belongs to threads: drop anything whose thread
+        // no longer exists (and stale draft staging from a previous session).
+        let live_thread_ids: HashSet<String> = store
+            .projects
+            .iter()
+            .flat_map(|p| p.threads.iter().map(|t| t.id.clone()))
+            .collect();
+        media::prune_orphans(&live_thread_ids);
+        let mut selected_provider = 0usize;
+        let mut selected_model = 0usize;
+        if let Some(dp) = config.default_provider.as_deref()
+            && let Some(idx) = config.providers.iter().position(|p| p.display_name == dp) {
+                selected_provider = idx;
+                if let Some(dm) = config.default_model.as_deref()
+                    && let Some(mi) = config.providers[idx].models.iter().position(|m| m.id == dm) {
+                        selected_model = mi;
+                    }
+            }
+        let mut selected_reasoning = 0usize;
+        if let Some(dr) = config.default_reasoning_level.as_deref()
+            && let Some(p) = config.providers.get(selected_provider)
+                && let Some(m) = p.models.get(selected_model)
+                    && let Some(ri) = m
+                        .reasoning_levels
+                        .iter()
+                        .position(|l| l.eq_ignore_ascii_case(dr))
+                    {
+                        selected_reasoning = ri;
+                    }
+        let settings_prov_sel = config
+            .providers
+            .get(selected_provider)
+            .filter(|p| p.display_name != crate::builtin::BUILTIN_PROVIDER_NAME)
+            .map(|_| selected_provider);
+        // Silent updates: background checker stages newer releases; the
+        // frame loop applies them via handoff (see maybe_apply_update).
+        let update_state = Arc::new(Mutex::new(crate::updater::SharedUpdate::default()));
+        if crate::updater::updates_enabled() {
+            crate::updater::spawn_background_checker(Arc::clone(&update_state));
+        }
+        Self {
+            config,
+            store,
+            brands: None,
+            hovers: HashMap::new(),
+            sidebar_open: true,
+            sidebar_t: 1.0,
+            sidebar_anim: None,
+            show_settings: false,
+            settings_t: 0.0,
+            settings_tab: 1,
+            settings_prov_sel,
+            show_add_provider: false,
+            add_prov_t: 0.0,
+            expanded_thinking: HashSet::new(),
+            think_expand_t: HashMap::new(),
+            proj_expand_t: HashMap::new(),
+            proj_y_anim: HashMap::new(),
+            thr_y_anim: HashMap::new(),
+            thr_appear: HashMap::new(),
+            thr_exiting: Vec::new(),
+            confirm_delete: None,
+            confirm_delete_t: 0.0,
+            context_menu: None,
+            context_menu_t: 0.0,
+            streaming_thread: None,
+            expanded_working: HashSet::new(),
+            work_expand_t: HashMap::new(),
+            builtin_dl_frac: 0.0,
+            msg_appear: HashMap::new(),
+            chat_scroll: 0.0,
+            chat_scroll_target: 0.0,
+            chat_content_h: 0.0,
+            chat_follow_bottom: true,
+            chat_scroll_thread: None,
+            chat_sb_alpha: 0.0,
+            chat_sb_last_scroll: Instant::now() - std::time::Duration::from_secs(5),
+            chat_sb_dragging: false,
+            chat_sb_drag_offset: 0.0,
+            chat_autoscroll: AutoScroll::default(),
+            pending_content: String::new(),
+            pending_reasoning: String::new(),
+            reasoning_reset_after_tool: false,
+            last_flush: Instant::now(),
+            stream_cps_ewma: 0.0,
+            composer_text: String::new(),
+            composer_focused: true,
+            composer_cursor: 0,
+            composer_scroll: 0.0,
+            composer_input_h: 0.0,
+            attachments: Vec::new(),
+            att_thumbs: HashMap::new(),
+            att_strip_h: 0.0,
+            preview_media: None,
+            preview_media_t: 0.0,
+            preview_tex: None,
+            preview_player: None,
+            selected_provider,
+            selected_model,
+            selected_reasoning,
+            model_menu_open: false,
+            model_menu_t: 0.0,
+            model_menu_tab: selected_provider,
+            reasoning_menu_open: false,
+            reasoning_menu_t: 0.0,
+            reasoning_slider_t: selected_reasoning as f32,
+            reasoning_dragging: false,
+            smooth_reas_w: 0.0,
+            status_text: String::new(),
+            stream: Arc::new(Mutex::new(SharedStream::default())),
+            pending_models: Arc::new(Mutex::new(Vec::new())),
+            cancel: Arc::new(AtomicBool::new(false)),
+            last_frame: Instant::now(),
+            pulse_phase: 0.0,
+            update_state: update_state.clone(),
+            update_apply_tried: false,
+            handoff_applied: false,
+            draft_prov_name: String::new(),
+            draft_prov_url: String::new(),
+            draft_prov_key: String::new(),
+            draft_model_id: String::new(),
+            settings_note: String::new(),
+            window_maximized: false,
+        }
+    }
+
+    fn anim_hover(&mut self, key: &str, hovered: bool, _dt: f32, animating: &mut bool) -> f32 {
+        let now = Instant::now();
+        let entry = self.hovers.entry(key.to_string()).or_insert_with(|| {
+            let v = if hovered { 1.0 } else { 0.0 };
+            (hovered, now, v, v)
+        });
+        let eval = |e: &(bool, Instant, f32, f32)| -> (f32, f32) {
+            let dur = if e.0 { 0.055 } else { 0.085 };
+            let p = (now.duration_since(e.1).as_secs_f32() / dur).clamp(0.0, 1.0);
+            let eased = 1.0 - (1.0 - p).powi(2);
+            (e.2 + (e.3 - e.2) * eased, p)
+        };
+        let (cur_val, p) = eval(entry);
+        if entry.0 != hovered {
+            *entry = (hovered, now, cur_val, if hovered { 1.0 } else { 0.0 });
+            *animating = true;
+            cur_val
+        } else if p < 1.0 {
+            *animating = true;
+            cur_val
+        } else {
+            entry.3
+        }
+    }
+
+    fn current_provider(&self) -> Option<&ProviderConfig> {
+        self.config.providers.get(self.selected_provider)
+    }
+
+    fn current_model(&self) -> Option<&ModelSpec> {
+        self.current_provider()?.models.get(self.selected_model)
+    }
+
+    fn available_reasoning_levels(&self) -> Vec<String> {
+        self.current_model()
+            .map(|m| m.reasoning_levels.clone())
+            .unwrap_or_default()
+    }
+
+    /// Effective (auto-detected) input modalities of the selected model.
+    fn current_modalities(&self) -> ModelModalities {
+        if let Some(m) = self.current_model() {
+            m.effective_modalities()
+        } else {
+            // Built-in fallback model is text-only.
+            ModelModalities::text_only()
+        }
+    }
+
+    fn attachment_block_reason(&self, path: &str) -> Option<String> {
+        let p = std::path::Path::new(path);
+        let kind = media::classify(p);
+        let name = p
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.to_string());
+        media::block_reason(kind, &self.current_modalities(), &name)
+    }
+
+    /// Drop pending composer attachments the currently selected model cannot
+    /// consume (e.g. after switching models), deleting their stored copies.
+    fn validate_pending_attachments(&mut self) {
+        if self.attachments.is_empty() || self.is_streaming() {
+            return;
+        }
+        let modalities = self.current_modalities();
+        let mut dropped: Option<String> = None;
+        let mut kept: Vec<String> = Vec::new();
+        for att in std::mem::take(&mut self.attachments) {
+            let p = std::path::Path::new(&att);
+            let kind = media::classify(p);
+            let name = p
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| att.clone());
+            if let Some(reason) = media::block_reason(kind, &modalities, &name) {
+                media::remove_managed_file(p);
+                self.att_thumbs.remove(&att);
+                if dropped.is_none() {
+                    dropped = Some(reason);
+                }
+            } else {
+                kept.push(att);
+            }
+        }
+        self.attachments = kept;
+        if let Some(reason) = dropped {
+            self.status_text = reason;
+        }
+    }
+
+    fn current_reasoning_label(&self) -> Option<String> {
+        let levels = self.available_reasoning_levels();
+        if levels.is_empty() {
+            return None;
+        }
+        Some(levels[self.selected_reasoning.min(levels.len() - 1)].clone())
+    }
+
+    fn format_reasoning_display(raw: &str) -> &'static str {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "off" => "Off",
+            "low" => "Low",
+            "high" => "High",
+            "xhigh" => "XHigh",
+            _ => "High",
+        }
+    }
+
+    fn is_streaming(&self) -> bool {
+        self.stream.lock().map(|s| s.running).unwrap_or(false)
+    }
+
+    fn drain_stream(&mut self) -> bool {
+        let mut events = Vec::new();
+        if let Ok(mut s) = self.stream.lock()
+            && !s.events.is_empty() {
+                events.append(&mut s.events);
+            }
+        let mut dirty = false;
+        let mut force_flush = false;
+        let mut new_chars = 0usize;
+        for ev in events {
+            match ev {
+                StreamEvent::Status(msg) => self.status_text = msg,
+                StreamEvent::ReasoningDelta(d) => {
+                    if self.reasoning_reset_after_tool {
+                        self.pending_reasoning.clear();
+                        if let Some(t) = self.store.active_thread_mut()
+                            && let Some(last) = t.messages.last_mut()
+                                && last.role == "assistant" {
+                                    last.reasoning.clear();
+                                }
+                        self.reasoning_reset_after_tool = false;
+                    }
+                    new_chars += d.len();
+                    self.pending_reasoning.push_str(&d);
+                    self.status_text = "Thinking".into();
+                }
+                StreamEvent::ContentDelta(d) => {
+                    new_chars += d.len();
+                    self.pending_content.push_str(&d);
+                    self.status_text = "Writing".into();
+                }
+                StreamEvent::ToolEvent(info) => {
+                    if let Some(t) = self.store.active_thread_mut()
+                        && let Some(last) = t.messages.last_mut()
+                            && last.role == "assistant" {
+                                last.tool_events.push(info.clone());
+                            }
+                    self.status_text = info;
+                    self.reasoning_reset_after_tool = true;
+                }
+                StreamEvent::Done => {
+                    self.status_text.clear();
+                    force_flush = true;
+                    dirty = true;
+                    if let Some((spid, stid)) = self.streaming_thread.take() {
+                        let viewing = self.store.active_thread_id.as_deref() == Some(stid.as_str());
+                        self.store.mark_thread_finished(&spid, &stid, viewing);
+                    }
+                }
+                StreamEvent::Error(e) => {
+                    self.status_text.clear();
+                    force_flush = true;
+                    self.streaming_thread = None;
+                    if let Some(t) = self.store.active_thread_mut() {
+                        t.messages.push(StoredMessage {
+                            role: "error".into(),
+                            content: e,
+                            reasoning: String::new(),
+                            attachments: Vec::new(),
+                            tool_events: Vec::new(),
+                        });
+                    }
+                    dirty = true;
+                }
+            }
+        }
+
+        let now = Instant::now();
+        let elapsed = now.duration_since(self.last_flush).as_secs_f32();
+        if new_chars > 0 && elapsed > 0.001 {
+            let inst_cps = new_chars as f32 / elapsed;
+            self.stream_cps_ewma = if self.stream_cps_ewma <= 1.0 {
+                inst_cps
+            } else {
+                self.stream_cps_ewma * 0.75 + inst_cps * 0.25
+            };
+        }
+
+        // Adaptive batching: faster decode models flush larger blocks at slightly slower intervals
+        let flush_interval = if self.stream_cps_ewma > 250.0 {
+            0.055
+        } else if self.stream_cps_ewma > 80.0 {
+            0.036
+        } else {
+            0.022
+        };
+
+        let has_pending = !self.pending_content.is_empty() || !self.pending_reasoning.is_empty();
+        if has_pending && (force_flush || elapsed >= flush_interval) {
+            let r_chunk = std::mem::take(&mut self.pending_reasoning);
+            let c_chunk = std::mem::take(&mut self.pending_content);
+            let mut animate_asst_key: Option<String> = None;
+            let active_tid = self.store.active_thread_id.clone().unwrap_or_default();
+            if let Some(t) = self.store.active_thread_mut() {
+                if t.messages.last().map(|m| m.role.as_str()) != Some("assistant") {
+                    t.messages.push(StoredMessage {
+                        role: "assistant".into(),
+                        content: String::new(),
+                        reasoning: String::new(),
+                        attachments: Vec::new(),
+                        tool_events: Vec::new(),
+                    });
+                }
+                let asst_idx = t.messages.len().saturating_sub(1);
+                if let Some(last) = t.messages.last_mut() {
+                    if !r_chunk.is_empty() {
+                        last.reasoning.push_str(&r_chunk);
+                    }
+                    if !c_chunk.is_empty() {
+                        if last.content.is_empty() {
+                            animate_asst_key = Some(format!("{active_tid}:{asst_idx}"));
+                        }
+                        last.content.push_str(&c_chunk);
+                    }
+                }
+            }
+            if let Some(k) = animate_asst_key {
+                self.msg_appear.insert(k, now);
+            }
+            self.last_flush = now;
+        }
+
+        if dirty {
+            self.stream_cps_ewma = 0.0;
+            let _ = self.store.save();
+        }
+        has_pending
+    }
+
+    fn strip_thinking_header(s: &str) -> &str {
+        let mut t = s.trim_start();
+        for prefix in ["**thinking process:**", "thinking process:"] {
+            if t.len() >= prefix.len()
+                && t.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
+            {
+                t = t[prefix.len()..].trim_start();
+                break;
+            }
+        }
+        t
+    }
+
+    fn clamp_char_boundary(s: &str, idx: usize) -> usize {
+        let mut i = idx.min(s.len());
+        while i > 0 && !s.is_char_boundary(i) {
+            i -= 1;
+        }
+        i
+    }
+
+    fn prev_char_boundary(s: &str, idx: usize) -> usize {
+        let i = Self::clamp_char_boundary(s, idx);
+        if i == 0 {
+            return 0;
+        }
+        s[..i]
+            .char_indices()
+            .next_back()
+            .map(|(bi, _)| bi)
+            .unwrap_or(0)
+    }
+
+    fn next_char_boundary(s: &str, idx: usize) -> usize {
+        let i = Self::clamp_char_boundary(s, idx);
+        if i >= s.len() {
+            return s.len();
+        }
+        s[i..]
+            .chars()
+            .next()
+            .map(|c| i + c.len_utf8())
+            .unwrap_or(s.len())
+    }
+
+    fn prev_word_boundary(s: &str, idx: usize) -> usize {
+        let mut i = Self::clamp_char_boundary(s, idx);
+        while i > 0 {
+            let p = Self::prev_char_boundary(s, i);
+            let ch = s[p..i].chars().next().unwrap_or(' ');
+            if !ch.is_whitespace() {
+                break;
+            }
+            i = p;
+        }
+        while i > 0 {
+            let p = Self::prev_char_boundary(s, i);
+            let ch = s[p..i].chars().next().unwrap_or(' ');
+            if ch.is_whitespace() {
+                break;
+            }
+            i = p;
+        }
+        i
+    }
+
+    fn next_word_boundary(s: &str, idx: usize) -> usize {
+        let mut i = Self::clamp_char_boundary(s, idx);
+        while i < s.len() {
+            let n = Self::next_char_boundary(s, i);
+            let ch = s[i..n].chars().next().unwrap_or(' ');
+            if ch.is_whitespace() {
+                break;
+            }
+            i = n;
+        }
+        while i < s.len() {
+            let n = Self::next_char_boundary(s, i);
+            let ch = s[i..n].chars().next().unwrap_or(' ');
+            if !ch.is_whitespace() {
+                break;
+            }
+            i = n;
+        }
+        i
+    }
+
+    fn submit_prompt(&mut self, cx: &mut AppContext<'_>) {
+        if self.is_streaming() {
+            self.cancel.store(true, Ordering::SeqCst);
+            return;
+        }
+        let text = self.composer_text.trim().to_string();
+        if text.is_empty() && self.attachments.is_empty() {
+            return;
+        }
+        // Final gate at send time: the model may have changed since picking.
+        for att in self.attachments.clone() {
+            if let Some(reason) = self.attachment_block_reason(&att) {
+                self.status_text = reason;
+                return;
+            }
+        }
+        let (provider, model_id, reasoning_level, modalities) =
+            if let Some(p) = self.current_provider().cloned() {
+                let mid = self
+                    .current_model()
+                    .map(|m| m.id.clone())
+                    .unwrap_or_else(|| "default".into());
+                (p, mid, self.current_reasoning_label(), self.current_modalities())
+            } else if crate::builtin::is_gpu_capable() {
+                (
+                    crate::builtin::default_provider_config(),
+                    crate::builtin::BUILTIN_MODEL_ID.into(),
+                    Some("high".into()),
+                    ModelModalities::text_only(),
+                )
+            } else {
+            self.status_text = "Add a provider in settings".into();
+            self.show_settings = true;
+            return;
+        };
+
+        if self.store.active_thread().is_none()
+            && let Some(pid) = self.store.active_project_id.clone() {
+                let title: String = text.chars().take(36).collect();
+                let title = if title.is_empty() {
+                    "New thread".into()
+                } else {
+                    title
+                };
+                if let Some(new_tid) = self.store.create_thread(&pid, title) {
+                    self.thr_appear.insert(new_tid, Instant::now());
+                }
+            }
+        let active_tid = self.store.active_thread_id.clone().unwrap_or_default();
+        // Attachments live as copies inside this thread's storage from now
+        // on, so deleting/moving the user's original file cannot matter.
+        let attached: Vec<String> = std::mem::take(&mut self.attachments)
+            .into_iter()
+            .map(|p| {
+                if active_tid.is_empty() {
+                    p
+                } else {
+                    media::adopt_into_thread(&active_tid, std::path::Path::new(&p))
+                        .map(|s| s.to_string_lossy().into_owned())
+                        .unwrap_or(p)
+                }
+            })
+            .collect();
+        let mut user_anim_key: Option<String> = None;
+        if let Some(t) = self.store.active_thread_mut() {
+            if t.messages.is_empty() && t.title == "New thread" {
+                let title: String = text.chars().take(36).collect();
+                if !title.is_empty() {
+                    t.title = title;
+                }
+            }
+            t.provider_name = Some(provider.display_name.clone());
+            t.model_id = Some(model_id.clone());
+            t.reasoning_level = reasoning_level.clone();
+            let user_idx = t.messages.len();
+            user_anim_key = Some(format!("{active_tid}:{user_idx}"));
+            t.messages.push(StoredMessage {
+                role: "user".into(),
+                content: text,
+                reasoning: String::new(),
+                attachments: attached,
+                tool_events: Vec::new(),
+            });
+            t.messages.push(StoredMessage {
+                role: "assistant".into(),
+                content: String::new(),
+                reasoning: String::new(),
+                attachments: Vec::new(),
+                tool_events: Vec::new(),
+            });
+        }
+        let active_pid = self.store.active_project_id.clone().unwrap_or_default();
+        self.streaming_thread = Some((active_pid.clone(), active_tid.clone()));
+        let _ = self.store.clear_unread(&active_pid, &active_tid);
+        if let Some(k) = user_anim_key {
+            self.msg_appear.insert(k, Instant::now());
+        }
+        self.chat_follow_bottom = true;
+        self.composer_text.clear();
+        self.composer_cursor = 0;
+        self.composer_scroll = 0.0;
+        self.spawn_turn(cx, provider, model_id, reasoning_level, modalities);
+    }
+
+    /// History sent to the API for a thread: user turns, finished assistant
+    /// turns, and a synthesis line for turns that stopped after tool calls.
+    fn thread_history(t: Option<&crate::store::Thread>) -> Vec<StoredMessage> {
+        let Some(t) = t else {
+            return Vec::new();
+        };
+        t.messages
+            .iter()
+            .filter_map(|m| {
+                if m.role == "user" || (m.role == "assistant" && !m.content.is_empty()) {
+                    Some(m.clone())
+                } else if m.role == "assistant" && !m.tool_events.is_empty() {
+                    let mut synth = m.clone();
+                    synth.content = format!(
+                        "[Previous turn stopped after actions: {}]",
+                        m.tool_events.join("; ")
+                    );
+                    Some(synth)
+                } else {
+                    None
+                }
+            })
+            .collect()
+    }
+
+    /// Persist the store and run one turn for the active thread in the
+    /// background. Callers set `streaming_thread` and push any new messages
+    /// first (submit does; update-resume does too).
+    fn spawn_turn(
+        &mut self,
+        cx: &mut AppContext<'_>,
+        provider: ProviderConfig,
+        model_id: String,
+        reasoning_level: Option<String>,
+        modalities: ModelModalities,
+    ) {
+        let history = Self::thread_history(self.store.active_thread());
+        let project_dir = self.store.active_project_path();
+        let _ = self.store.save();
+        self.cancel.store(false, Ordering::SeqCst);
+        if let Ok(mut s) = self.stream.lock() {
+            s.running = true;
+            s.events.clear();
+        }
+        let stream_arc = Arc::clone(&self.stream);
+        let cancel = Arc::clone(&self.cancel);
+        let waker = cx.waker();
+        let skills_dirs = self.config.skills_dirs.clone();
+        let mcp_servers = self.config.mcp_servers.clone();
+
+        std::thread::spawn(move || {
+            harness::run_turn(
+                RunRequest {
+                    provider,
+                    model_id,
+                    modalities,
+                    reasoning_level,
+                    project_dir,
+                    history,
+                    skills_dirs,
+                    mcp_servers,
+                    cancel,
+                },
+                |ev| {
+                    if let Ok(mut s) = stream_arc.lock() {
+                        if matches!(ev, StreamEvent::Done | StreamEvent::Error(_)) {
+                            s.running = false;
+                        }
+                        s.events.push(ev);
+                    }
+                    waker.wake();
+                },
+            );
+            if let Ok(mut s) = stream_arc.lock() {
+                s.running = false;
+            }
+            waker.wake();
+        });
+    }
+
+    /// Restore session state left by the previous process (update relaunch).
+    /// Runs once, on the first frame. Also auto-continues a thread that was
+    /// mid-stream when the update landed.
+    fn apply_handoff(&mut self, cx: &mut AppContext<'_>) {
+        let Some(h) = crate::updater::take_handoff() else {
+            return;
+        };
+        self.sidebar_open = h.sidebar_open;
+        self.sidebar_t = if h.sidebar_open { 1.0 } else { 0.0 };
+        if let Some(pname) = &h.provider_name
+            && let Some(pi) = self.config.providers.iter().position(|p| &p.display_name == pname) {
+                self.selected_provider = pi;
+                self.model_menu_tab = pi;
+                if let Some(mid) = &h.model_id
+                    && let Some(mi) = self.config.providers[pi]
+                        .models
+                        .iter()
+                        .position(|m| &m.id == mid)
+                    {
+                        self.selected_model = mi;
+                    }
+            }
+        if let Some(level) = &h.reasoning_level {
+            let levels = self.available_reasoning_levels();
+            if let Some(ri) = levels.iter().position(|l| l.eq_ignore_ascii_case(level)) {
+                self.selected_reasoning = ri;
+            }
+        }
+        if let Some(pid) = &h.active_project_id
+            && self.store.projects.iter().any(|p| &p.id == pid) {
+                self.store.active_project_id = Some(pid.clone());
+            }
+        if let Some(tid) = &h.active_thread_id {
+            let exists = self
+                .store
+                .projects
+                .iter()
+                .flat_map(|p| p.threads.iter())
+                .any(|t| &t.id == tid);
+            if exists {
+                self.store.active_thread_id = Some(tid.clone());
+            }
+        }
+        if !h.composer_text.is_empty() {
+            self.composer_cursor = h.composer_text.len();
+            self.composer_text = h.composer_text;
+        }
+
+        // Auto-continue an interrupted streaming thread.
+        let (Some(rpid), Some(rtid)) = (&h.resume_project_id, &h.resume_thread_id) else {
+            return;
+        };
+        self.store.active_project_id = Some(rpid.clone());
+        self.store.active_thread_id = Some(rtid.clone());
+        let Some(thread) = self.store.active_thread_mut() else {
+            return;
+        };
+        // Drop the interrupted assistant stub so the last user turn is
+        // re-answered cleanly instead of continued mid-sentence.
+        while matches!(thread.messages.last(), Some(m) if m.role == "assistant") {
+            thread.messages.pop();
+        }
+        if !matches!(thread.messages.last(), Some(m) if m.role == "user") {
+            return;
+        }
+        let provider_name = thread.provider_name.clone();
+        let model_id = thread.model_id.clone();
+        let reasoning_level = thread.reasoning_level.clone();
+        thread.messages.push(StoredMessage {
+            role: "assistant".into(),
+            content: String::new(),
+            reasoning: String::new(),
+            attachments: Vec::new(),
+            tool_events: Vec::new(),
+        });
+        let Some(provider) = provider_name
+            .as_deref()
+            .and_then(|name| {
+                self.config
+                    .providers
+                    .iter()
+                    .find(|p| p.display_name == name)
+                    .cloned()
+            })
+            .or_else(|| self.current_provider().cloned())
+        else {
+            return;
+        };
+        let model_id = model_id
+            .filter(|mid| provider.models.iter().any(|m| &m.id == mid))
+            .unwrap_or_else(|| {
+                self.current_model()
+                    .map(|m| m.id.clone())
+                    .unwrap_or_else(|| "default".into())
+            });
+        let modalities = provider
+            .models
+            .iter()
+            .find(|m| m.id == model_id)
+            .map(|m| m.effective_modalities())
+            .unwrap_or_else(ModelModalities::text_only);
+        self.streaming_thread = Some((rpid.clone(), rtid.clone()));
+        self.chat_follow_bottom = true;
+        self.spawn_turn(cx, provider, model_id, reasoning_level, modalities);
+    }
+
+    /// Apply a staged silent update: write the handoff, hand off to the
+    /// detached swap helper, and exit. The helper copies the new binary
+    /// over this one and relaunches it; `apply_handoff` on the other side
+    /// restores this exact place (and resumes streaming). Runs at most once.
+    fn maybe_apply_update(&mut self) {
+        if self.update_apply_tried {
+            return;
+        }
+        let staged_version = self
+            .update_state
+            .lock()
+            .ok()
+            .and_then(|s| s.staged_version.clone());
+        let Some(version) = staged_version else {
+            return;
+        };
+        self.update_apply_tried = true;
+        let resume = if self.is_streaming() {
+            self.streaming_thread.clone()
+        } else {
+            None
+        };
+        let handoff = crate::updater::Handoff {
+            version,
+            active_project_id: self.store.active_project_id.clone(),
+            active_thread_id: self.store.active_thread_id.clone(),
+            composer_text: self.composer_text.clone(),
+            provider_name: self.current_provider().map(|p| p.display_name.clone()),
+            model_id: self.current_model().map(|m| m.id.clone()),
+            reasoning_level: self.current_reasoning_label(),
+            sidebar_open: self.sidebar_open,
+            resume_project_id: resume.as_ref().map(|(pid, _)| pid.clone()),
+            resume_thread_id: resume.as_ref().map(|(_, tid)| tid.clone()),
+        };
+        if crate::updater::write_handoff(&handoff).is_err() {
+            return;
+        }
+        let _ = self.store.save();
+        self.cancel.store(true, Ordering::SeqCst);
+        if crate::updater::apply_staged_update().is_ok() {
+            // process::exit skips Drop (builtin/lifecycle shutdown): the new
+            // process reuses healthy local servers, so nothing to tear down.
+            std::process::exit(0);
+        }
+    }
+
+    fn reasoning_accent(t: f32) -> Color {
+        let t = t.clamp(0.0, 1.0);
+        // Subtle app accent at lowest -> teal-cyan -> vibrant electric blue at highest
+        let low = Color::rgba(110, 110, 118, 255);
+        let mid1 = Color::rgba(46, 184, 172, 255);
+        let mid2 = Color::rgba(22, 180, 232, 255);
+        let high = Color::rgba(59, 130, 246, 255);
+        if t < 0.33 {
+            lerp_color(low, mid1, t / 0.33)
+        } else if t < 0.67 {
+            lerp_color(mid1, mid2, (t - 0.33) / 0.34)
+        } else {
+            lerp_color(mid2, high, (t - 0.67) / 0.33)
+        }
+    }
+
+    fn seamless_field_style(ui: &Ui) -> TextFieldStyle {
+        let mut st = ui.theme().text_field(FontId(0));
+        st.normal = TRANSPARENT;
+        st.hover = TRANSPARENT;
+        st.border_width = 0.0;
+        st.corner_radius = 0.0;
+        st.size = ui.theme().tokens.type_style(TypeRole::Body).size;
+        st.text = FG_TEXT;
+        st.text_disabled = FG_MUTED;
+        st.accent = FG_DIM;
+        st.caret = FG_TEXT;
+        st.caret_inset = 4.0;
+        st.text_inset = 4.0;
+        st
+    }
+}
+
+impl Drop for BlackwallApp {
+    fn drop(&mut self) {
+        let _ = self.store.save();
+        crate::builtin::stop();
+        for p in &self.config.providers {
+            if let Some(lc) = &p.lifecycle
+                && lc.auto_shutdown {
+                    lifecycle::request_unload(lc);
+                    lifecycle::request_shutdown(lc);
+                }
+        }
+    }
+}
+
+impl UiApp for BlackwallApp {
+    fn init(&mut self, _ui: &mut Ui, cx: &mut AppContext<'_>) {
+        let ctx = Arc::clone(cx.renderer().context());
+        self.brands = Some(BrandIcons::load(&ctx));
+    }
+
+    fn view(&mut self, ui: &mut Ui, cx: &mut AppContext<'_>) {
+        let now = Instant::now();
+        let dt = ui.input().dt.clamp(0.001, 0.025);
+        self.last_frame = now;
+
+        let mut animating = false;
+        const SIDEBAR_ANIM_SECS: f32 = 0.24;
+        if let Some((start, from_t, to_t)) = self.sidebar_anim {
+            let p = (now.duration_since(start).as_secs_f32() / SIDEBAR_ANIM_SECS).clamp(0.0, 1.0);
+            if p >= 1.0 {
+                self.sidebar_t = to_t;
+                self.sidebar_anim = None;
+            } else {
+                self.sidebar_t = from_t + (to_t - from_t) * icons::ease_in_out_cubic(p);
+                animating = true;
+            }
+        }
+
+        let has_pending_stream = self.drain_stream();
+        let streaming = self.is_streaming() || has_pending_stream;
+        if streaming {
+            self.pulse_phase += dt * 4.5;
+            animating = true;
+        }
+
+        // Subtle, fast popup opacity fades (no sliding or bouncing)
+        let mm_target = if self.model_menu_open { 1.0 } else { 0.0 };
+        if (self.model_menu_t - mm_target).abs() > 0.004 {
+            let step = dt / if self.model_menu_open { 0.10 } else { 0.08 };
+            if self.model_menu_t < mm_target {
+                self.model_menu_t = (self.model_menu_t + step).min(mm_target);
+            } else {
+                self.model_menu_t = (self.model_menu_t - step).max(mm_target);
+            }
+            animating = true;
+        } else {
+            self.model_menu_t = mm_target;
+        }
+
+        let rm_target = if self.reasoning_menu_open { 1.0 } else { 0.0 };
+        if (self.reasoning_menu_t - rm_target).abs() > 0.004 {
+            let step = dt / if self.reasoning_menu_open { 0.10 } else { 0.08 };
+            if self.reasoning_menu_t < rm_target {
+                self.reasoning_menu_t = (self.reasoning_menu_t + step).min(rm_target);
+            } else {
+                self.reasoning_menu_t = (self.reasoning_menu_t - step).max(rm_target);
+            }
+            animating = true;
+        } else {
+            self.reasoning_menu_t = rm_target;
+        }
+
+        let st_target = if self.show_settings { 1.0 } else { 0.0 };
+        if (self.settings_t - st_target).abs() > 0.004 {
+            let step = dt / if self.show_settings { 0.12 } else { 0.09 };
+            if self.settings_t < st_target {
+                self.settings_t = (self.settings_t + step).min(st_target);
+            } else {
+                self.settings_t = (self.settings_t - step).max(st_target);
+            }
+            animating = true;
+        } else {
+            self.settings_t = st_target;
+        }
+
+        let ap_target = if self.show_add_provider { 1.0 } else { 0.0 };
+        if (self.add_prov_t - ap_target).abs() > 0.004 {
+            let step = dt / if self.show_add_provider { 0.12 } else { 0.09 };
+            if self.add_prov_t < ap_target {
+                self.add_prov_t = (self.add_prov_t + step).min(ap_target);
+            } else {
+                self.add_prov_t = (self.add_prov_t - step).max(ap_target);
+            }
+            animating = true;
+        } else {
+            self.add_prov_t = ap_target;
+        }
+
+        let cd_target = if self.confirm_delete.is_some() { 1.0 } else { 0.0 };
+        if (self.confirm_delete_t - cd_target).abs() > 0.004 {
+            let step = dt / if self.confirm_delete.is_some() { 0.09 } else { 0.07 };
+            if self.confirm_delete_t < cd_target {
+                self.confirm_delete_t = (self.confirm_delete_t + step).min(cd_target);
+            } else {
+                self.confirm_delete_t = (self.confirm_delete_t - step).max(cd_target);
+            }
+            animating = true;
+        } else {
+            self.confirm_delete_t = cd_target;
+        }
+
+        let cm_target = if self.context_menu.is_some() { 1.0 } else { 0.0 };
+        if (self.context_menu_t - cm_target).abs() > 0.004 {
+            let step = dt / if self.context_menu.is_some() { 0.08 } else { 0.06 };
+            if self.context_menu_t < cm_target {
+                self.context_menu_t = (self.context_menu_t + step).min(cm_target);
+            } else {
+                self.context_menu_t = (self.context_menu_t - step).max(cm_target);
+            }
+            animating = true;
+        } else {
+            self.context_menu_t = cm_target;
+        }
+
+        let pm_target = if self.preview_media.is_some() { 1.0 } else { 0.0 };
+        if (self.preview_media_t - pm_target).abs() > 0.004 {
+            let step = dt / if self.preview_media.is_some() { 0.10 } else { 0.08 };
+            if self.preview_media_t < pm_target {
+                self.preview_media_t = (self.preview_media_t + step).min(pm_target);
+            } else {
+                self.preview_media_t = (self.preview_media_t - step).max(pm_target);
+            }
+            animating = true;
+        } else {
+            self.preview_media_t = pm_target;
+        }
+
+        // Advance shimmer phase whenever any thread is actively generating
+        if self.streaming_thread.is_some() {
+            animating = true;
+        }
+
+        let screen = cx.screen();
+        let modal_w = (screen.w - 96.0).clamp(640.0, 900.0).round();
+        let modal_h = (screen.h - 88.0).clamp(420.0, 580.0).round();
+        let modal_x = (screen.x + (screen.w - modal_w) * 0.5).round();
+        let modal_y = (screen.y + (screen.h - modal_h) * 0.5).round();
+        let modal_rect = Rect::new(modal_x, modal_y, modal_w, modal_h);
+        // Auto-register the built-in Blackwall provider once Nemotron 3.5 Bolt E2B + engine are downloaded.
+        let builtin_st = crate::builtin::current_status();
+        if matches!(
+            builtin_st,
+            crate::builtin::BuiltinStatus::Downloading { .. }
+                | crate::builtin::BuiltinStatus::Starting
+        ) {
+            animating = true;
+        } else if self.builtin_dl_frac > 0.0 {
+            self.builtin_dl_frac = 0.0;
+        }
+        if crate::builtin::sync_provider(&mut self.config) {
+            let _ = self.config.save();
+        }
+
+        // Drain auto-detected provider models from background /models fetch
+        if let Ok(mut pm) = self.pending_models.lock()
+            && !pm.is_empty() {
+                let updates: Vec<(String, Vec<ModelSpec>)> = std::mem::take(&mut *pm);
+                let mut saved = false;
+                for (url, detected) in updates {
+                    if let Some(p) = self
+                        .config
+                        .providers
+                        .iter_mut()
+                        .find(|p| p.base_url.trim_end_matches('/') == url.trim_end_matches('/'))
+                        && p.models.is_empty() && !detected.is_empty() {
+                            p.models = detected;
+                            saved = true;
+                        }
+                }
+                if saved {
+                    let _ = self.config.save();
+                }
+            }
+        // Pending attachments must remain attachable to the selected model.
+        // One-time session restore after an update relaunch (also resumes
+        // a thread that was streaming), then silently apply any staged
+        // update the background checker found.
+        if !self.handoff_applied {
+            self.handoff_applied = true;
+            self.apply_handoff(cx);
+        }
+        self.maybe_apply_update();
+        self.validate_pending_attachments();
+
+        let ap_w = 480.0;
+        let ap_h = 246.0;
+        let ap_rect = Rect::new(
+            (screen.x + (screen.w - ap_w) * 0.5).round(),
+            (screen.y + (screen.h - ap_h) * 0.5).round(),
+            ap_w,
+            ap_h,
+        );
+        let top_blocking = self.confirm_delete.is_some()
+            || self.context_menu.is_some()
+            || self.preview_media.is_some();
+        let any_modal_blocking = top_blocking || self.show_add_provider || self.show_settings;
+        if any_modal_blocking {
+            // Block ALL background clicks and hovers behind any open modal/popup/scrim.
+            // Each topmost active modal temporarily enables its own input rect right before drawing.
+            ui.set_input_rect(Some(Rect::new(-10000.0, -10000.0, 0.0, 0.0)));
+        } else {
+            ui.set_input_rect(None);
+        }
+        let sb_w = SIDEBAR_WIDTH * self.sidebar_t;
+        let body_y = screen.y + HEADER_HEIGHT;
+        let body_h = (screen.h - HEADER_HEIGHT).max(120.0);
+        let main_x = screen.x + sb_w;
+        let main_w = (screen.w - sb_w).max(240.0);
+
+        let header_rect = Rect::new(screen.x, screen.y, screen.w, HEADER_HEIGHT);
+        let sb_rect = Rect::new(screen.x, body_y, sb_w, body_h);
+        let main_rect = Rect::new(main_x, body_y, main_w, body_h);
+
+        let mut pointer_cursor = false;
+
+        // ---------- 0. Pure neutral matte surfaces ----------
+        {
+            let dl = ui.draw_list_mut();
+            dl.rect(screen, BG_MAIN);
+            dl.rect(header_rect, BG_CHROME);
+            if sb_w > 0.5 {
+                dl.rect(sb_rect, BG_SIDEBAR);
+            }
+            dl.rect(main_rect, BG_MAIN);
+            // Hairline vertical seam only when sidebar is visible
+            if sb_w > 0.5 {
+                dl.rect(Rect::new(sb_w - 1.0, body_y, 1.0, body_h), BORDER_DIV);
+            }
+            // Hairline bottom seam under title bar
+            dl.rect(
+                Rect::new(screen.x, body_y - 1.0, screen.w, 1.0),
+                BORDER_DIV,
+            );
+            // Subtle outer borderless window frame
+            dl.round_ring(screen, 0.0, 1.0, BORDER_SUBTLE);
+        }
+
+        // ---------- 1. Custom borderless title bar with exact-rect controls ----------
+        let toggle_rect = Rect::new(screen.x + 8.0, screen.y + 5.0, 28.0, 28.0);
+        let close_rect = Rect::new(screen.x + screen.w - WIN_BTN_W, screen.y, WIN_BTN_W, HEADER_HEIGHT);
+        let max_rect = Rect::new(screen.x + screen.w - WIN_BTN_W * 2.0, screen.y, WIN_BTN_W, HEADER_HEIGHT);
+        let min_rect = Rect::new(screen.x + screen.w - WIN_BTN_W * 3.0, screen.y, WIN_BTN_W, HEADER_HEIGHT);
+        let drag_rect = Rect::new(
+            screen.x + 120.0,
+            screen.y,
+            (screen.w - 120.0 - WIN_BTN_W * 3.0 - 24.0).max(0.0),
+            HEADER_HEIGHT,
+        );
+
+        let toggle_hit = hit_rect(ui, toggle_rect);
+        let min_hit = hit_rect(ui, min_rect);
+        let max_hit = hit_rect(ui, max_rect);
+        let close_hit = hit_rect(ui, close_rect);
+        let drag_hit = hit_rect(ui, drag_rect);
+
+        if toggle_hit.hovered || min_hit.hovered || max_hit.hovered || close_hit.hovered {
+            pointer_cursor = true;
+        }
+
+        let toggle_hov = self.anim_hover("hdr_toggle", toggle_hit.hovered, dt, &mut animating);
+        let min_hov = self.anim_hover("win_min", min_hit.hovered, dt, &mut animating);
+        let max_hov = self.anim_hover("win_max", max_hit.hovered, dt, &mut animating);
+        let close_hov = self.anim_hover("win_close", close_hit.hovered, dt, &mut animating);
+
+        {
+            let dl = ui.draw_list_mut();
+            if toggle_hov > 0.005 {
+                dl.round_rect(toggle_rect, 6.0, with_alpha(BG_HOVER, toggle_hov));
+            }
+            if min_hov > 0.005 {
+                dl.rect(min_rect, with_alpha(BG_HOVER, min_hov));
+            }
+            if max_hov > 0.005 {
+                dl.rect(max_rect, with_alpha(BG_HOVER, max_hov));
+            }
+            if close_hov > 0.005 {
+                dl.rect(close_rect, with_alpha(COLOR_ERR, close_hov));
+            }
+        }
+        // Official Lucide PanelLeft rendered via Dream's distance-field glyph atlas (single-pass min-distance, zero overlap)
+        ui.icon_fit(
+            toggle_rect,
+            Icon::PanelLeft,
+            18,
+            lerp_color(FG_DIM, FG_TEXT, toggle_hov),
+            IconFit::Grid,
+        );
+        ui.icon_fit(
+            min_rect,
+            Icon::Minus,
+            13,
+            lerp_color(FG_DIM, FG_TEXT, min_hov),
+            IconFit::Grid,
+        );
+        ui.icon_fit(
+            max_rect,
+            Icon::Maximize,
+            11,
+            lerp_color(FG_DIM, FG_TEXT, max_hov),
+            IconFit::Grid,
+        );
+        ui.icon_fit(
+            close_rect,
+            Icon::Close,
+            13,
+            lerp_color(FG_DIM, FG_TEXT, close_hov),
+            IconFit::Grid,
+        );
+
+        // Title label positioned cleanly next to toggle button
+        ui.layout_root(
+            Rect::new(screen.x + 42.0, screen.y, 180.0, HEADER_HEIGHT),
+            Style::row().fill().align(Align::Center),
+            |ui| {
+                ui.add(Text::new("Blackwall (Alpha)").role(TypeRole::Body).color(FG_DIM));
+            },
+        );
+
+        if toggle_hit.clicked {
+            self.sidebar_open = !self.sidebar_open;
+            let to_t = if self.sidebar_open { 1.0 } else { 0.0 };
+            self.sidebar_anim = Some((Instant::now(), self.sidebar_t, to_t));
+            animating = true;
+        }
+        if drag_hit.clicked {
+            let _ = cx.window().drag_window();
+        }
+        if min_hit.clicked {
+            cx.window().set_minimized(true);
+        }
+        if max_hit.clicked {
+            self.window_maximized = !self.window_maximized;
+            cx.window().set_maximized(self.window_maximized);
+        }
+        if close_hit.clicked {
+            std::process::exit(0);
+        }
+
+        // ---------- 2. Clipped collapsible left sidebar (single source of truth) ----------
+        if sb_w > 1.0 {
+            let slide_x = screen.x + sb_w - SIDEBAR_WIDTH;
+            let pad_x = 12.0;
+            let inner_w = SIDEBAR_WIDTH - pad_x * 2.0;
+            let mut cur_y = body_y + 12.0;
+
+            let mut toggle_proj: Option<String> = None;
+            let mut add_thread_proj: Option<String> = None;
+            let mut open_ctx: Option<ContextMenu> = None;
+            let mut select_thread: Option<(String, String)> = None;
+            let right_clicked_pos = if !top_blocking
+                && !self.show_add_provider
+                && !self.show_settings
+                && ui.input().mouse_right_pressed
+                && sb_w > 40.0
+            {
+                Some(ui.input().mouse)
+            } else {
+                None
+            };
+
+            // Clip all sidebar drawing strictly inside `sb_rect` during open/close slide
+            ui.draw_list_mut().push_clip(sb_rect);
+
+            // Projects header row
+            let proj_hdr_rect = Rect::new(slide_x + pad_x, cur_y, inner_w, 26.0);
+            let add_proj_rect = Rect::new(proj_hdr_rect.x + inner_w - 25.0, cur_y + 2.0, 22.0, 22.0);
+            let add_proj_hit = hit_rect(ui, add_proj_rect);
+            if add_proj_hit.hovered && sb_w > 40.0 {
+                pointer_cursor = true;
+            }
+            let add_proj_hov = self.anim_hover("sb_add_proj", add_proj_hit.hovered, dt, &mut animating);
+            {
+                let dl = ui.draw_list_mut();
+                if add_proj_hov > 0.005 {
+                    dl.round_rect(add_proj_rect, 5.0, with_alpha(BG_HOVER, add_proj_hov));
+                }
+            }
+            ui.icon_fit(
+                add_proj_rect,
+                Icon::Plus,
+                14,
+                lerp_color(FG_MUTED, FG_TEXT, add_proj_hov),
+                IconFit::Grid,
+            );
+            ui.layout_root(
+                Rect::new(proj_hdr_rect.x + 4.0, cur_y, inner_w - 30.0, 26.0),
+                Style::row().fill().align(Align::Center),
+                |ui| {
+                    ui.add(Text::new("Projects").role(TypeRole::Caption).color(FG_MUTED));
+                },
+            );
+            if add_proj_hit.clicked && sb_w > 40.0
+                && let Some(folder) = rfd::FileDialog::new().pick_folder() {
+                    let path = folder.to_string_lossy().into_owned();
+                    let name = folder
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| path.clone());
+                    self.store.create_project(name, path);
+                    let _ = self.store.save();
+                }
+            cur_y += 30.0;
+
+            // Collect project snapshot to avoid borrow conflicts with `anim_hover`
+            let projects_snap: Vec<ProjectSnap> = self
+                .store
+                .projects
+                .iter()
+                .map(|p| {
+                    let has_empty_new = p
+                        .threads
+                        .iter()
+                        .any(|t| t.messages.is_empty() && t.title == "New thread");
+                    let threads = p
+                        .threads
+                        .iter()
+                        .map(|t| {
+                            let active = self.store.active_thread_id.as_deref() == Some(&t.id);
+                            (t.id.clone(), t.title.clone(), active, t.pinned, t.unread_finished)
+                        })
+                        .collect();
+                    (
+                        p.id.clone(),
+                        p.name.clone(),
+                        p.expanded,
+                        p.pinned,
+                        has_empty_new,
+                        threads,
+                    )
+                })
+                .collect();
+
+            let bottom_limit = screen.y + screen.h - 56.0;
+            for (pid, pname, expanded, p_pinned, has_empty_new, threads) in projects_snap {
+                if cur_y + 30.0 > bottom_limit {
+                    break;
+                }
+                // Global smooth vertical reorder position for projects
+                let draw_py = {
+                    let entry = self.proj_y_anim.entry(pid.clone()).or_insert(cur_y);
+                    let diff = cur_y - *entry;
+                    if diff.abs() > 0.3 {
+                        *entry += diff * (1.0 - (-dt * 18.0).exp());
+                        animating = true;
+                    } else {
+                        *entry = cur_y;
+                    }
+                    *entry
+                };
+                let row_rect = Rect::new(slide_x + pad_x, draw_py, inner_w, 30.0);
+                let row_add_rect = Rect::new(row_rect.x + inner_w - 22.0, draw_py + 4.0, 20.0, 22.0);
+                let row_hit = hit_rect(ui, row_rect);
+                let row_add_hit = hit_rect(ui, row_add_rect);
+                let row_hov = self.anim_hover(&format!("proj_{pid}"), row_hit.hovered, dt, &mut animating);
+                let row_main_rect = Rect::new(row_rect.x, row_rect.y, inner_w - 26.0, row_rect.h);
+                let row_main_hit = hit_rect(ui, row_main_rect);
+                if (row_main_hit.hovered || (row_add_hit.hovered && !has_empty_new)) && sb_w > 40.0 {
+                    pointer_cursor = true;
+                }
+                let plus_hov = self.anim_hover(&format!("proj_plus_{pid}"), row_add_hit.hovered && !has_empty_new, dt, &mut animating);
+                if let Some(rm) = right_clicked_pos
+                    && rm.0 >= row_rect.x
+                        && rm.0 <= row_rect.x + row_rect.w
+                        && rm.1 >= row_rect.y
+                        && rm.1 <= row_rect.y + row_rect.h
+                    {
+                        open_ctx = Some(ContextMenu {
+                            pos: rm,
+                            target: ContextTarget::Project {
+                                id: pid.clone(),
+                                name: pname.clone(),
+                                pinned: p_pinned,
+                            },
+                        });
+                    }
+
+                let (exp_p, exp_opening) = {
+                    let entry = self
+                        .proj_expand_t
+                        .entry(pid.clone())
+                        .or_insert_with(|| {
+                            let v = if expanded { 1.0 } else { 0.0 };
+                            (expanded, now, v, v)
+                        });
+                    let cur_val = {
+                        let dur = if entry.0 { 0.18 } else { 0.16 };
+                        let p = (now.duration_since(entry.1).as_secs_f32() / dur).clamp(0.0, 1.0);
+                        let e = 1.0 - (1.0 - p).powi(3);
+                        entry.2 + (entry.3 - entry.2) * e
+                    };
+                    if entry.0 != expanded {
+                        *entry = (expanded, now, cur_val, if expanded { 1.0 } else { 0.0 });
+                        animating = true;
+                        (cur_val, expanded)
+                    } else {
+                        let dur = if entry.0 { 0.18 } else { 0.16 };
+                        let p = (now.duration_since(entry.1).as_secs_f32() / dur).clamp(0.0, 1.0);
+                        if p < 1.0 {
+                            animating = true;
+                            (cur_val, entry.0)
+                        } else {
+                            (entry.3, entry.0)
+                        }
+                    }
+                };
+                {
+                    let dl = ui.draw_list_mut();
+                    if row_hov > 0.005 {
+                        dl.round_rect(row_rect, 7.0, with_alpha(Color::rgba(28, 28, 28, 255), row_hov));
+                    }
+                    icons::draw_chevron(
+                        dl,
+                        (row_rect.x + 11.0, draw_py + 15.0),
+                        14.0,
+                        lerp_color(FG_MUTED, FG_DIM, row_hov),
+                        exp_p,
+                    );
+                    if p_pinned
+                        && let Some(b) = self.brands.as_ref() {
+                            b.draw_ui(
+                                dl,
+                                &b.pin_filled,
+                                Rect::new(row_add_rect.x - 18.0, draw_py, 16.0, 30.0),
+                                13.0,
+                                Color::rgba(74, 222, 128, 255),
+                            );
+                        }
+                }
+                ui.icon_fit(
+                    Rect::new(row_rect.x + 20.0, draw_py, 18.0, 30.0),
+                    Icon::Folder,
+                    16,
+                    lerp_color(FG_DIM, FG_TEXT, row_hov),
+                    IconFit::Grid,
+                );
+                ui.icon_fit(
+                    row_add_rect,
+                    Icon::Plus,
+                    14,
+                    if has_empty_new {
+                        Color::rgba(72, 72, 72, 255)
+                    } else {
+                        lerp_color(FG_MUTED, FG_TEXT, plus_hov)
+                    },
+                    IconFit::Grid,
+                );
+                let pname_w = (inner_w - 68.0 - if p_pinned { 18.0 } else { 0.0 }).max(20.0);
+                ui.draw_list_mut().push_clip(Rect::new(row_rect.x + 42.0, draw_py, pname_w, 30.0));
+                ui.layout_root(
+                    Rect::new(row_rect.x + 42.0, draw_py, pname_w, 30.0),
+                    Style::row().fill().align(Align::Center),
+                    |ui| {
+                        ui.add(Text::new(&pname).role(TypeRole::Body).color(lerp_color(FG_DIM, FG_TEXT, row_hov)));
+                    },
+                );
+                ui.draw_list_mut().pop_clip();
+                if row_add_hit.clicked && sb_w > 40.0 {
+                    add_thread_proj = Some(pid.clone());
+                } else if row_main_hit.clicked && sb_w > 40.0 {
+                    toggle_proj = Some(pid.clone());
+                }
+                cur_y += 32.0;
+
+                if exp_p > 0.002 && !threads.is_empty() {
+                    let full_list_h = threads.len() as f32 * 30.0;
+                    let avail_h = (bottom_limit - cur_y).max(0.0);
+                    let anim_h = (full_list_h * exp_p).min(avail_h);
+                    // On close, fade rows out early so text disappears cleanly before the gap finishes collapsing.
+                    // On open, fade rows in gently with no hard clip slicing through glyphs.
+                    let base_alpha = if exp_opening {
+                        ((exp_p - 0.12) / 0.88).clamp(0.0, 1.0)
+                    } else {
+                        ((exp_p - 0.45) / 0.55).clamp(0.0, 1.0)
+                    };
+                    let can_interact = expanded && exp_p > 0.7 && sb_w > 40.0;
+                    if base_alpha > 0.01 {
+                        let mut ty = cur_y;
+                        for (ti, (tid, ttitle, is_active, t_pinned, t_unread)) in
+                            threads.into_iter().enumerate()
+                        {
+                            if ty + 24.0 > bottom_limit {
+                                break;
+                            }
+                            let row_a = if exp_opening {
+                                let delay = (ti as f32 * 0.06).min(0.24);
+                                ((base_alpha - delay) / (1.0 - delay).max(0.1)).clamp(0.0, 1.0)
+                            } else {
+                                base_alpha
+                            };
+                            // Smooth appear animation for newly created threads
+                            let appear_e = if let Some(&t0) = self.thr_appear.get(&tid) {
+                                let raw = (now.duration_since(t0).as_secs_f32() / 0.20).clamp(0.0, 1.0);
+                                if raw < 1.0 {
+                                    animating = true;
+                                }
+                                1.0 - (1.0 - raw).powi(3)
+                            } else {
+                                1.0
+                            };
+                            let row_a = row_a * appear_e;
+                            // Global smooth vertical reorder position for threads (pin, finish, delete, etc.)
+                            let draw_ty = {
+                                let entry = self.thr_y_anim.entry(tid.clone()).or_insert(ty);
+                                let diff = ty - *entry;
+                                if diff.abs() > 0.3 {
+                                    *entry += diff * (1.0 - (-dt * 18.0).exp());
+                                    animating = true;
+                                } else {
+                                    *entry = ty;
+                                }
+                                *entry
+                            };
+                            if row_a > 0.01 {
+                                let row_y = draw_ty + (1.0 - appear_e) * 4.0 - (1.0 - base_alpha) * 4.0;
+                                let t_rect =
+                                    Rect::new(slide_x + pad_x, row_y, inner_w, 28.0);
+                                let t_hit = if can_interact {
+                                    hit_rect(ui, t_rect)
+                                } else {
+                                    HitState {
+                                        hovered: false,
+                                        clicked: false,
+                                    }
+                                };
+                                let t_hov = self.anim_hover(
+                                    &format!("thr_{tid}"),
+                                    t_hit.hovered,
+                                    dt,
+                                    &mut animating,
+                                );
+                                if t_hit.hovered && sb_w > 40.0 {
+                                    pointer_cursor = true;
+                                }
+                                if can_interact
+                                    && let Some(rm) = right_clicked_pos
+                                        && rm.0 >= t_rect.x
+                                            && rm.0 <= t_rect.x + t_rect.w
+                                            && rm.1 >= t_rect.y
+                                            && rm.1 <= t_rect.y + t_rect.h
+                                        {
+                                            open_ctx = Some(ContextMenu {
+                                                pos: rm,
+                                                target: ContextTarget::Thread {
+                                                    pid: pid.clone(),
+                                                    tid: tid.clone(),
+                                                    title: ttitle.clone(),
+                                                    pinned: t_pinned,
+                                                },
+                                            });
+                                        }
+                                let is_streaming_here = self
+                                    .streaming_thread
+                                    .as_ref()
+                                    .map(|(sp, st)| sp == &pid && st == &tid)
+                                    .unwrap_or(false);
+                                {
+                                    let dl = ui.draw_list_mut();
+                                    let bg = if is_active {
+                                        lerp_color(BG_ACTIVE_ROW, BG_HOVER, t_hov)
+                                    } else {
+                                        with_alpha(Color::rgba(28, 28, 28, 255), t_hov)
+                                    };
+                                    if is_active || t_hov > 0.005 {
+                                        dl.round_rect(t_rect, 7.0, with_alpha(bg, row_a));
+                                    }
+                                    if t_unread {
+                                        dl.circle(
+                                            (t_rect.x + t_rect.w - 10.0, row_y + 14.0),
+                                            2.6,
+                                            with_alpha(Color::rgba(255, 255, 255, 255), row_a),
+                                            12,
+                                        );
+                                    }
+                                    if t_pinned
+                                        && let Some(b) = self.brands.as_ref() {
+                                            b.draw_ui(
+                                                dl,
+                                                &b.pin_filled,
+                                                Rect::new(t_rect.x + 8.0, row_y, 14.0, 28.0),
+                                                12.5,
+                                                with_alpha(Color::rgba(74, 222, 128, 255), row_a),
+                                            );
+                                        }
+                                }
+                                let text_left = if t_pinned { 26.0 } else { 14.0 };
+                                let label_w =
+                                    (t_rect.w - text_left - 8.0 - if t_unread { 14.0 } else { 0.0 })
+                                        .max(20.0);
+                                let label_r = Rect::new(t_rect.x + text_left, t_rect.y, label_w, t_rect.h);
+                                let base_label_color = if t_unread {
+                                    Color::rgba(255, 255, 255, 255)
+                                } else if is_active {
+                                    FG_TEXT
+                                } else {
+                                    lerp_color(FG_DIM, FG_TEXT, t_hov)
+                                };
+                                ui.draw_list_mut().push_clip(label_r);
+                                if is_streaming_here {
+                                    let body_st = ui.type_style(TypeRole::Body);
+                                    ui.label(
+                                        label_r,
+                                        &ttitle,
+                                        body_st.color(with_alpha(FG_MUTED, row_a)).vcenter(true),
+                                    );
+                                    // Smooth sweeping shimmer highlight across the working thread title
+                                    let sweep_p = (self.pulse_phase * 0.28).rem_euclid(1.4) - 0.2;
+                                    let band_w = 46.0;
+                                    let band_x = label_r.x + sweep_p * (label_r.w + band_w) - band_w * 0.5;
+                                    let shimmer_clip = Rect::new(
+                                        band_x.max(label_r.x),
+                                        label_r.y,
+                                        ((band_x + band_w).min(label_r.x + label_r.w)
+                                            - band_x.max(label_r.x))
+                                            .max(0.0),
+                                        label_r.h,
+                                    );
+                                    if shimmer_clip.w > 1.0 {
+                                        ui.draw_list_mut().push_clip(shimmer_clip);
+                                        ui.label(
+                                            label_r,
+                                            &ttitle,
+                                            body_st.color(with_alpha(FG_TEXT, row_a)).vcenter(true),
+                                        );
+                                        ui.draw_list_mut().pop_clip();
+                                    }
+                                    animating = true;
+                                } else {
+                                    ui.layout_root(
+                                        label_r,
+                                        Style::row().fill().align(Align::Center),
+                                        |ui| {
+                                            ui.add(
+                                                Text::new(&ttitle)
+                                                    .role(TypeRole::Body)
+                                                    .color(with_alpha(base_label_color, row_a)),
+                                            );
+                                        },
+                                    );
+                                }
+                                ui.draw_list_mut().pop_clip();
+                                if t_hit.clicked && sb_w > 40.0 {
+                                    select_thread = Some((pid.clone(), tid));
+                                }
+                            }
+                            ty += 30.0 * appear_e;
+                        }
+                    }
+                    // Render exiting (recently deleted) threads fading smoothly out
+                    for ex in &self.thr_exiting {
+                        if ex.pid != pid {
+                            continue;
+                        }
+                        let raw = (now.duration_since(ex.started).as_secs_f32() / 0.18).clamp(0.0, 1.0);
+                        if raw >= 1.0 {
+                            continue;
+                        }
+                        animating = true;
+                        let ex_a = (1.0 - icons::ease_in_out_cubic(raw)) * base_alpha;
+                        if ex_a <= 0.01 || ex.y + 24.0 > bottom_limit {
+                            continue;
+                        }
+                        let row_y = ex.y - raw * 4.0;
+                        let t_rect = Rect::new(slide_x + pad_x, row_y, inner_w, 28.0);
+                        if ex.pinned {
+                            let dl = ui.draw_list_mut();
+                            if let Some(b) = self.brands.as_ref() {
+                                b.draw_ui(
+                                    dl,
+                                    &b.pin_filled,
+                                    Rect::new(t_rect.x + 8.0, row_y, 14.0, 28.0),
+                                    12.5,
+                                    with_alpha(Color::rgba(74, 222, 128, 255), ex_a),
+                                );
+                            }
+                        }
+                        let text_left = if ex.pinned { 26.0 } else { 14.0 };
+                        let label_r = Rect::new(
+                            t_rect.x + text_left,
+                            t_rect.y,
+                            (t_rect.w - text_left - 8.0).max(20.0),
+                            t_rect.h,
+                        );
+                        ui.draw_list_mut().push_clip(label_r);
+                        ui.layout_root(
+                            label_r,
+                            Style::row().fill().align(Align::Center),
+                            |ui| {
+                                ui.add(
+                                    Text::new(&ex.title)
+                                        .role(TypeRole::Body)
+                                        .color(with_alpha(FG_DIM, ex_a)),
+                                );
+                            },
+                        );
+                        ui.draw_list_mut().pop_clip();
+                    }
+                    cur_y += anim_h;
+                }
+            }
+            self.thr_appear
+                .retain(|_, t0| now.duration_since(*t0).as_secs_f32() < 0.25);
+            self.thr_exiting
+                .retain(|ex| now.duration_since(ex.started).as_secs_f32() < 0.20);
+
+            // Bottom Settings gateway
+            let set_rect = Rect::new(slide_x + pad_x, screen.y + screen.h - 46.0, inner_w, 34.0);
+            let set_hit = hit_rect(ui, set_rect);
+            if set_hit.hovered && sb_w > 40.0 {
+                pointer_cursor = true;
+            }
+            let set_hov = self.anim_hover("sb_settings", set_hit.hovered, dt, &mut animating);
+            {
+                let dl = ui.draw_list_mut();
+                let bg = if self.show_settings {
+                    lerp_color(BG_ACTIVE_ROW, BG_HOVER, set_hov)
+                } else {
+                    with_alpha(Color::rgba(28, 28, 28, 255), set_hov)
+                };
+                if self.show_settings || set_hov > 0.005 {
+                    dl.round_rect(set_rect, 8.0, bg);
+                }
+            }
+            let set_icon_fg = if self.show_settings {
+                FG_TEXT
+            } else {
+                lerp_color(FG_DIM, FG_TEXT, set_hov)
+            };
+            ui.icon_fit(
+                Rect::new(set_rect.x + 6.0, set_rect.y, 24.0, set_rect.h),
+                Icon::Settings,
+                16,
+                set_icon_fg,
+                IconFit::Grid,
+            );
+            let set_fg = if self.show_settings {
+                FG_TEXT
+            } else {
+                lerp_color(FG_DIM, FG_TEXT, set_hov)
+            };
+            ui.layout_root(
+                Rect::new(set_rect.x + 34.0, set_rect.y, set_rect.w - 42.0, set_rect.h),
+                Style::row().fill().align(Align::Center),
+                |ui| {
+                    ui.add(Text::new("Settings").role(TypeRole::Body).color(set_fg));
+                },
+            );
+            if set_hit.clicked && sb_w > 40.0 && !self.show_settings {
+                self.show_settings = true;
+                self.model_menu_open = false;
+                self.reasoning_menu_open = false;
+            }
+
+            ui.draw_list_mut().pop_clip();
+
+            if let Some(pid) = toggle_proj
+                && let Some(p) = self.store.projects.iter_mut().find(|p| p.id == pid) {
+                    p.expanded = !p.expanded;
+                }
+            if let Some(pid) = add_thread_proj {
+                let before: HashSet<String> = self
+                    .store
+                    .projects
+                    .iter()
+                    .find(|p| p.id == pid)
+                    .map(|p| p.threads.iter().map(|t| t.id.clone()).collect())
+                    .unwrap_or_default();
+                if let Some(new_tid) = self.store.create_thread(&pid, "New thread".into())
+                    && !before.contains(&new_tid) {
+                        self.thr_appear.insert(new_tid, Instant::now());
+                        animating = true;
+                    }
+                self.show_settings = false;
+                let _ = self.store.save();
+            }
+            if let Some(cm) = open_ctx {
+                self.context_menu = Some(cm);
+                animating = true;
+            }
+            if let Some((pid, tid)) = select_thread {
+                let cleared = self.store.clear_unread(&pid, &tid);
+                self.store.active_project_id = Some(pid);
+                self.store.active_thread_id = Some(tid);
+                self.show_settings = false;
+                if cleared {
+                    let _ = self.store.save();
+                }
+            }
+        }
+
+        // ---------- 3. Main pane (centered reading column + seamless composer) ----------
+        let col_w = (main_w - 64.0).clamp(320.0, 760.0);
+        let col_x = (main_rect.x + (main_w - col_w) * 0.5).round();
+        let text_pad_x = 18.0;
+        let text_w = (col_w - text_pad_x * 2.0).max(80.0);
+        let body_st_composer = ui.type_style(TypeRole::Body);
+        let composer_line_h = ui
+            .wrapped_line_advance(
+                body_st_composer.font,
+                body_st_composer.size,
+                body_st_composer.line_height,
+            )
+            .max(18.0);
+        // Allow 1 base line + up to 3 newlines (4 lines total) before capping & scrolling.
+        let min_input_h = composer_line_h.max(22.0);
+        let max_input_h = composer_line_h * 4.0;
+        let measured_composer_h = if self.composer_text.is_empty() {
+            composer_line_h
+        } else {
+            ui.measure_wrapped(
+                &self.composer_text,
+                body_st_composer.font,
+                body_st_composer.size,
+                text_w,
+                body_st_composer.line_height,
+            )
+            .1
+        };
+        let target_input_h = measured_composer_h.clamp(min_input_h, max_input_h).ceil();
+        if self.composer_input_h <= 0.0 {
+            self.composer_input_h = target_input_h;
+        } else {
+            let diff = target_input_h - self.composer_input_h;
+            if diff.abs() > 0.25 {
+                let k = 1.0 - (-dt * 18.0).exp();
+                self.composer_input_h += diff * k;
+                animating = true;
+            } else {
+                self.composer_input_h = target_input_h;
+            }
+        }
+        let input_h = if (self.composer_input_h - target_input_h).abs() < 0.05 {
+            self.composer_input_h.round()
+        } else {
+            self.composer_input_h
+        };
+        let target_att_h = if self.attachments.is_empty() {
+            0.0
+        } else {
+            68.0
+        };
+        let att_diff = target_att_h - self.att_strip_h;
+        if att_diff.abs() > 0.25 {
+            self.att_strip_h += att_diff * (1.0 - (-dt * 18.0).exp());
+            animating = true;
+        } else {
+            self.att_strip_h = target_att_h;
+        }
+        let att_h = if (self.att_strip_h - target_att_h).abs() < 0.05 {
+            self.att_strip_h.round()
+        } else {
+            self.att_strip_h
+        };
+        let composer_h = 14.0 + att_h + input_h + 10.0 + 42.0;
+        let composer_y = main_rect.y + main_rect.h - composer_h - 16.0;
+        let composer_rect = Rect::new(col_x, composer_y, col_w, composer_h);
+
+        {
+            let msg_rect = Rect::new(
+                col_x,
+                main_rect.y,
+                col_w,
+                main_rect.h.max(80.0),
+            );
+            let modal_blocking = self.show_settings
+                || self.show_add_provider
+                || self.confirm_delete.is_some()
+                || self.preview_media.is_some()
+                || self.model_menu_open
+                || self.reasoning_menu_open;
+            let active_tid_opt = self.store.active_thread_id.clone();
+            let thread_changed = active_tid_opt != self.chat_scroll_thread;
+            if thread_changed {
+                self.chat_scroll_thread = active_tid_opt;
+                self.chat_follow_bottom = true;
+                self.chat_sb_alpha = 0.0;
+                self.chat_sb_dragging = false;
+                self.chat_autoscroll.stop();
+                self.chat_content_h = 0.0;
+            }
+            let max_chat_scroll = (self.chat_content_h - msg_rect.h).max(0.0);
+            if thread_changed {
+                self.chat_scroll = max_chat_scroll;
+                self.chat_scroll_target = max_chat_scroll;
+            }
+
+            // Mouse wheel scrolling anywhere inside the main chat pane above the composer
+            let chat_scroll_area = Rect::new(
+                main_rect.x,
+                main_rect.y,
+                main_rect.w,
+                main_rect.h.max(80.0),
+            );
+            let mmb_dy = self.chat_autoscroll.update(
+                ui.input(),
+                chat_scroll_area,
+                !modal_blocking && max_chat_scroll > 1.0,
+            );
+            if self.chat_autoscroll.is_active() {
+                animating = true;
+                if mmb_dy.abs() > 0.001 {
+                    self.chat_scroll_target =
+                        (self.chat_scroll_target + mmb_dy).clamp(0.0, max_chat_scroll);
+                    self.chat_scroll = (self.chat_scroll + mmb_dy).clamp(0.0, max_chat_scroll);
+                    if mmb_dy < 0.0 {
+                        self.chat_follow_bottom = false;
+                    } else if self.chat_scroll_target >= max_chat_scroll - 4.0 {
+                        self.chat_follow_bottom = true;
+                    }
+                    self.chat_sb_last_scroll = Instant::now();
+                }
+            }
+
+            if !modal_blocking && max_chat_scroll > 1.0 {
+                let inp = ui.input().clone();
+                let in_chat = inp.mouse.0 >= chat_scroll_area.x
+                    && inp.mouse.0 <= chat_scroll_area.x + chat_scroll_area.w
+                    && inp.mouse.1 >= chat_scroll_area.y
+                    && inp.mouse.1 <= chat_scroll_area.y + chat_scroll_area.h;
+                if in_chat {
+                    // Dream's default line delta is 40px/notch; scale by 2.6 (~104px/notch) to match Windows/editors.
+                    let notch_px = inp.wheel * 2.6;
+                    let precise_px = inp.wheel_precise;
+                    let total_delta = notch_px + precise_px;
+                    if total_delta.abs() > 0.01 {
+                        self.chat_scroll_target =
+                            (self.chat_scroll_target - total_delta).clamp(0.0, max_chat_scroll);
+                        if precise_px.abs() > 0.01 {
+                            // Apply precision/trackpad deltas 1:1 with zero artificial lag.
+                            self.chat_scroll =
+                                (self.chat_scroll - precise_px).clamp(0.0, max_chat_scroll);
+                        }
+                        if total_delta > 0.0 {
+                            self.chat_follow_bottom = false;
+                        } else if self.chat_scroll_target >= max_chat_scroll - 4.0 {
+                            self.chat_follow_bottom = true;
+                        }
+                        self.chat_sb_last_scroll = Instant::now();
+                        animating = true;
+                    }
+                }
+            }
+
+            // Sleek single-color scrollbar drag handling
+            let sb_track_x = main_rect.x + main_rect.w - 10.0;
+            let sb_track_h = msg_rect.h;
+            let sb_thumb_h = if self.chat_content_h > 1.0 {
+                (sb_track_h * (msg_rect.h / self.chat_content_h)).clamp(28.0, sb_track_h)
+            } else {
+                sb_track_h
+            };
+            let sb_travel = (sb_track_h - sb_thumb_h).max(1.0);
+            let sb_thumb_y = if max_chat_scroll > 0.5 {
+                msg_rect.y + (self.chat_scroll / max_chat_scroll).clamp(0.0, 1.0) * sb_travel
+            } else {
+                msg_rect.y
+            };
+            let sb_hit_rect = Rect::new(sb_track_x - 8.0, msg_rect.y, 18.0, sb_track_h);
+            let sb_hovered = {
+                let m = ui.input().mouse;
+                !modal_blocking
+                    && max_chat_scroll > 1.0
+                    && m.0 >= sb_hit_rect.x
+                    && m.0 <= sb_hit_rect.x + sb_hit_rect.w
+                    && m.1 >= sb_hit_rect.y
+                    && m.1 <= sb_hit_rect.y + sb_hit_rect.h
+            };
+            if max_chat_scroll > 1.0 && !modal_blocking {
+                let inp = ui.input().clone();
+                if inp.mouse_pressed && sb_hovered {
+                    self.chat_sb_dragging = true;
+                    self.chat_sb_last_scroll = Instant::now();
+                    if inp.mouse.1 >= sb_thumb_y && inp.mouse.1 <= sb_thumb_y + sb_thumb_h {
+                        self.chat_sb_drag_offset = inp.mouse.1 - sb_thumb_y;
+                    } else {
+                        self.chat_sb_drag_offset = sb_thumb_h * 0.5;
+                    }
+                }
+                if !inp.mouse_down {
+                    self.chat_sb_dragging = false;
+                }
+                if self.chat_sb_dragging {
+                    let ny = (inp.mouse.1 - self.chat_sb_drag_offset - msg_rect.y)
+                        .clamp(0.0, sb_travel);
+                    let frac = ny / sb_travel;
+                    self.chat_scroll_target = frac * max_chat_scroll;
+                    self.chat_scroll = self.chat_scroll_target;
+                    self.chat_follow_bottom = frac >= 0.99;
+                    self.chat_sb_last_scroll = Instant::now();
+                    pointer_cursor = true;
+                    animating = true;
+                } else if sb_hovered {
+                    pointer_cursor = true;
+                }
+            } else {
+                self.chat_sb_dragging = false;
+            }
+
+            if self.chat_follow_bottom {
+                self.chat_scroll_target = max_chat_scroll;
+            } else {
+                self.chat_scroll_target = self.chat_scroll_target.clamp(0.0, max_chat_scroll);
+            }
+            let sc_diff = self.chat_scroll_target - self.chat_scroll;
+            if sc_diff.abs() > 0.4 {
+                self.chat_scroll += sc_diff * (1.0 - (-dt * 24.0).exp());
+                animating = true;
+            } else {
+                self.chat_scroll = self.chat_scroll_target;
+            }
+            self.chat_scroll = self.chat_scroll.clamp(0.0, max_chat_scroll);
+
+            let mut toggle_think: Option<usize> = None;
+            let mut toggle_work: Option<usize> = None;
+            let active_status = self.status_text.clone();
+            let pulse_a = 0.58 + 0.42 * self.pulse_phase.sin();
+            let mut measured_total_h = 0.0f32;
+            if let Some(t) = self.store.active_thread() {
+                let tid_key = t.id.clone();
+                let p_name = self
+                    .store
+                    .active_project_id
+                    .as_deref()
+                    .and_then(|pid| self.store.projects.iter().find(|p| p.id == pid))
+                    .map(|p| p.name.clone())
+                    .unwrap_or_else(|| t.title.clone());
+                let total = t.messages.len();
+                if total == 0 {
+                    let h_st = ui.type_style(TypeRole::Title).size(22.0);
+                    let tw = ui.measure(&p_name, h_st.font, h_st.size).0.ceil();
+                    let icon_sz = 34.0;
+                    let gap = 10.0;
+                    let row_h = 36.0;
+                    let row_w = icon_sz + gap + tw;
+                    let row_x = (msg_rect.x + (msg_rect.w - row_w) * 0.5).round();
+                    let visible_h = (composer_y - main_rect.y).max(80.0);
+                    let row_y = (main_rect.y + visible_h * 0.5 - row_h * 0.5).round();
+                    let empty_c = Color::rgba(116, 116, 116, 255);
+                    ui.icon_fit(
+                        Rect::new(row_x, row_y, icon_sz, row_h),
+                        Icon::Folder,
+                        32,
+                        empty_c,
+                        IconFit::Grid,
+                    );
+                    ui.label(
+                        Rect::new(row_x + icon_sz + gap, row_y, tw + 4.0, row_h),
+                        &p_name,
+                        h_st.color(empty_c).vcenter(true),
+                    );
+                }
+                let msgs: Vec<(usize, StoredMessage)> = t
+                    .messages
+                    .iter()
+                    .enumerate()
+                    .collect::<Vec<_>>()
+                    .into_iter()
+                    .map(|(i, m)| (i, m.clone()))
+                    .collect();
+                let last_thinking_mi = msgs
+                    .iter()
+                    .rev()
+                    .find(|(_, m)| m.role != "user" && m.role != "error" && !m.reasoning.is_empty())
+                    .map(|(mi, _)| *mi);
+                let step_expand = |map: &mut HashMap<usize, (bool, Instant, f32, f32)>,
+                                   key: usize,
+                                   expanded: bool,
+                                   now: Instant,
+                                   animating: &mut bool|
+                 -> f32 {
+                    let entry = map.entry(key).or_insert_with(|| {
+                        let v = if expanded { 1.0 } else { 0.0 };
+                        (expanded, now, v, v)
+                    });
+                    let dur = if entry.0 { 0.22 } else { 0.18 };
+                    let p = (now.duration_since(entry.1).as_secs_f32() / dur).clamp(0.0, 1.0);
+                    let e = if entry.0 {
+                        1.0 - (1.0 - p).powi(3)
+                    } else {
+                        icons::ease_in_out_cubic(p)
+                    };
+                    let cur_val = entry.2 + (entry.3 - entry.2) * e;
+                    if entry.0 != expanded {
+                        *entry = (expanded, now, cur_val, if expanded { 1.0 } else { 0.0 });
+                        *animating = true;
+                        cur_val
+                    } else if p < 1.0 {
+                        *animating = true;
+                        cur_val
+                    } else {
+                        entry.3
+                    }
+                };
+                let start_y = msg_rect.y + 16.0 - self.chat_scroll;
+                let mut my = start_y;
+                ui.draw_list_mut().push_clip(msg_rect);
+                for (mi, m) in msgs {
+                    let is_last = mi + 1 == total;
+                    if m.role == "user" {
+                        let appear_key = format!("{tid_key}:{mi}");
+                        let a_e = if let Some(&t0) = self.msg_appear.get(&appear_key) {
+                            let raw = (t0.elapsed().as_secs_f32() / 0.22).clamp(0.0, 1.0);
+                            if raw < 1.0 {
+                                animating = true;
+                            }
+                            1.0 - (1.0 - raw).powi(3)
+                        } else {
+                            1.0
+                        };
+                        let y_off = (1.0 - a_e) * 10.0;
+                        let body_st = ui.type_style(TypeRole::Body);
+                        let text = m.content.trim();
+                        let pad_x = 14.0;
+                        let pad_y = 10.0;
+                        let max_inner_w = (col_w * 0.78 - pad_x * 2.0).max(80.0);
+                        let line_adv = ui
+                            .wrapped_line_advance(body_st.font, body_st.size, body_st.line_height)
+                            .max(1.0);
+                        let (mw, mh) = ui.measure_wrapped(
+                            text,
+                            body_st.font,
+                            body_st.size,
+                            max_inner_w,
+                            body_st.line_height,
+                        );
+                        let inner_w = mw.ceil().max(1.0);
+                        let lines = (mh / line_adv).round().max(1.0);
+                        let optical_h = (lines - 1.0) * line_adv + body_st.size;
+                        let bw = (inner_w + pad_x * 2.0).round();
+                        let bh = (optical_h + pad_y * 2.0).round();
+                        let br = Rect::new((col_x + col_w - bw).round(), my + y_off, bw, bh);
+                        if br.y + br.h >= msg_rect.y - 24.0 && br.y <= msg_rect.y + msg_rect.h + 24.0 {
+                            {
+                                let dl = ui.draw_list_mut();
+                                dl.round_rect(br, 12.0, with_alpha(BG_USER_MSG, a_e));
+                            }
+                            ui.label_wrapped(
+                                Rect::new(br.x + pad_x, br.y, inner_w + 1.0, br.h),
+                                text,
+                                body_st.color(with_alpha(FG_TEXT, a_e)).vcenter(true),
+                            );
+                        }
+                        my += bh + 14.0;
+                    } else if m.role == "error" {
+                        let err_r = Rect::new(col_x, my, col_w, 24.0);
+                        ui.layout_root(err_r, Style::row().fill().align(Align::Center), |ui| {
+                            ui.add(Text::new(&m.content).role(TypeRole::Caption).color(COLOR_ERR_TEXT));
+                        });
+                        my += 30.0;
+                    } else {
+                        // Assistant turn: collapsible Thinking block (collapsed by default)
+                        // Once a response finishes, only the most recent Thinking block remains.
+                        let show_thinking = !m.reasoning.is_empty()
+                            && ((is_last && streaming) || Some(mi) == last_thinking_mi);
+                        if show_thinking {
+                            let expanded = self.expanded_thinking.contains(&mi);
+                            let is_thinking = is_last && streaming && m.content.is_empty();
+                            let label = if is_thinking { "Thinking…" } else { "Thought" };
+                            let body_px = ui.theme().tokens.type_style(TypeRole::Body).size;
+                            let lbl_w = ui.measure(label, FontId(0), body_px).0.ceil();
+                            let hdr_w = 26.0 + lbl_w + 26.0;
+                            let natural_hdr_y = my;
+                            let cleaned = Self::strip_thinking_header(&m.reasoning).trim();
+                            let th_t = step_expand(&mut self.think_expand_t, mi, expanded, now, &mut animating);
+                            let mut body_bottom_y = natural_hdr_y + 26.0;
+                            if th_t > 0.004 {
+                                let body_y = natural_hdr_y + 26.0 + 6.0 * th_t;
+                                let cap_st = ui.type_style(TypeRole::Caption);
+                                let pad = 10.0;
+                                let inner_w = (col_w - pad * 2.0).max(80.0);
+                                let measured_h = ui
+                                    .measure_wrapped(
+                                        cleaned,
+                                        cap_st.font,
+                                        cap_st.size,
+                                        inner_w,
+                                        cap_st.line_height,
+                                    )
+                                    .1
+                                    .ceil();
+                                let full_bh = (measured_h + pad * 2.0).max(36.0);
+                                let cur_bh = (full_bh * th_t).max(1.0);
+                                let slide_y = (1.0 - th_t) * 6.0;
+                                let br = Rect::new(col_x, body_y, col_w, cur_bh);
+                                body_bottom_y = body_y + cur_bh;
+                                if br.y + br.h >= msg_rect.y - 24.0
+                                    && br.y <= msg_rect.y + msg_rect.h + 24.0
+                                {
+                                    {
+                                        let dl = ui.draw_list_mut();
+                                        dl.round_rect(
+                                            br,
+                                            8.0,
+                                            with_alpha(Color::rgba(22, 22, 22, 255), th_t),
+                                        );
+                                        dl.push_clip(br);
+                                    }
+                                    ui.label_wrapped(
+                                        Rect::new(
+                                            br.x + pad,
+                                            br.y + pad - slide_y,
+                                            inner_w + 1.0,
+                                            measured_h,
+                                        ),
+                                        cleaned,
+                                        cap_st.color(with_alpha(FG_MUTED, th_t)).vcenter(false),
+                                    );
+                                    ui.draw_list_mut().pop_clip();
+                                }
+                                my = body_bottom_y + 8.0 + 4.0 * th_t;
+                            } else if is_thinking && !cleaned.is_empty() {
+                                // Subtle animated few-word preview beneath header while actively thinking
+                                let prev_y = natural_hdr_y + 26.0;
+                                let single_line = cleaned.split_whitespace().collect::<Vec<_>>();
+                                let tail_words: String = if single_line.len() > 8 {
+                                    format!("…{}", single_line[single_line.len() - 8..].join(" "))
+                                } else {
+                                    single_line.join(" ")
+                                };
+                                let cap_st = ui.type_style(TypeRole::Caption);
+                                let prev_r = Rect::new(col_x + 26.0, prev_y, (col_w - 26.0).max(80.0), 18.0);
+                                let prev_hit = hit_rect(ui, prev_r);
+                                if prev_hit.hovered {
+                                    pointer_cursor = true;
+                                }
+                                if prev_hit.clicked {
+                                    toggle_think = Some(mi);
+                                }
+                                let prev_alpha = (0.42 + 0.30 * pulse_a).clamp(0.0, 1.0);
+                                ui.label(
+                                    prev_r,
+                                    &tail_words,
+                                    cap_st.color(with_alpha(FG_MUTED, prev_alpha)).vcenter(true),
+                                );
+                                animating = true;
+                                my = prev_y + 24.0;
+                            } else {
+                                my = natural_hdr_y + 34.0;
+                            }
+
+                            // Sticky header: stays pinned at top of viewport while an expanded block covers it.
+                            let is_sticky = th_t > 0.01
+                                && natural_hdr_y < msg_rect.y
+                                && body_bottom_y > msg_rect.y + 8.0;
+                            let hdr_y = if is_sticky {
+                                msg_rect.y.min(body_bottom_y - 26.0)
+                            } else {
+                                natural_hdr_y
+                            };
+                            if is_sticky || (hdr_y + 26.0 >= msg_rect.y && hdr_y <= msg_rect.y + msg_rect.h) {
+                                let hdr_r = Rect::new(col_x, hdr_y, hdr_w, 26.0);
+                                let hit = hit_rect(ui, hdr_r);
+                                if hit.hovered {
+                                    pointer_cursor = true;
+                                }
+                                let hov = self.anim_hover(&format!("th_{mi}"), hit.hovered, dt, &mut animating);
+                                let fg = if is_thinking {
+                                    with_alpha(FG_DIM, pulse_a)
+                                } else {
+                                    lerp_color(FG_MUTED, FG_TEXT, hov)
+                                };
+                                if hit.clicked {
+                                    toggle_think = Some(mi);
+                                }
+                                {
+                                    let dl = ui.draw_list_mut();
+                                    if is_sticky {
+                                        dl.rect(
+                                            Rect::new(col_x - 2.0, msg_rect.y, col_w + 4.0, (hdr_y - msg_rect.y + 30.0).max(0.0)),
+                                            BG_MAIN,
+                                        );
+                                    }
+                                    if hov > 0.005 {
+                                        dl.round_rect(hdr_r, 6.0, with_alpha(BG_HOVER, hov));
+                                    }
+                                    if let Some(b) = self.brands.as_ref() {
+                                        b.draw_ui(dl, &b.brain, Rect::new(hdr_r.x + 4.0, hdr_r.y, 18.0, hdr_r.h), 14.0, fg);
+                                    }
+                                    icons::draw_chevron(
+                                        dl,
+                                        (hdr_r.x + hdr_r.w - 13.0, hdr_r.y + hdr_r.h * 0.5),
+                                        13.0,
+                                        fg,
+                                        th_t,
+                                    );
+                                }
+                                ui.layout_root(
+                                    Rect::new(hdr_r.x + 26.0, hdr_r.y, lbl_w + 4.0, hdr_r.h),
+                                    Style::row().fill().align(Align::Center),
+                                    |ui| {
+                                        ui.add(Text::new(label).role(TypeRole::Body).color(fg));
+                                    },
+                                );
+                            }
+                        }
+
+                        // Collapsible Working / Tool actions block — only visible while actively working.
+                        // Uses the exact same smooth expand/collapse & rotating chevron animation as Thinking.
+                        if is_last && streaming && !m.tool_events.is_empty() {
+                            let expanded = self.expanded_working.contains(&mi);
+                            let label = "Working";
+                            let body_px = ui.theme().tokens.type_style(TypeRole::Body).size;
+                            let lbl_w = ui.measure(label, FontId(0), body_px).0.ceil();
+                            let hdr_w = 26.0 + lbl_w + 26.0;
+                            let natural_hdr_y = my;
+                            let wk_t = step_expand(&mut self.work_expand_t, mi, expanded, now, &mut animating);
+                            let mut body_bottom_y = natural_hdr_y + 26.0;
+                            if wk_t > 0.004 {
+                                let body_y = natural_hdr_y + 26.0 + 6.0 * wk_t;
+                                let cap_st = ui.type_style(TypeRole::Caption);
+                                let pad = 10.0;
+                                let full_bh = (m.tool_events.len() as f32 * 22.0 + pad * 2.0).min(200.0);
+                                let cur_bh = (full_bh * wk_t).max(1.0);
+                                let slide_y = (1.0 - wk_t) * 6.0;
+                                let br = Rect::new(col_x, body_y, col_w, cur_bh);
+                                body_bottom_y = body_y + cur_bh;
+                                if br.y + br.h >= msg_rect.y - 24.0
+                                    && br.y <= msg_rect.y + msg_rect.h + 24.0
+                                {
+                                    {
+                                        let dl = ui.draw_list_mut();
+                                        dl.round_rect(
+                                            br,
+                                            8.0,
+                                            with_alpha(Color::rgba(22, 22, 22, 255), wk_t),
+                                        );
+                                        dl.push_clip(br);
+                                    }
+                                    let mut ey = br.y + pad - slide_y;
+                                    for ev in &m.tool_events {
+                                        ui.label(
+                                            Rect::new(br.x + pad, ey, (br.w - pad * 2.0).max(40.0), 18.0),
+                                            ev,
+                                            cap_st.color(with_alpha(FG_MUTED, wk_t)).vcenter(true),
+                                        );
+                                        ey += 22.0;
+                                    }
+                                    ui.draw_list_mut().pop_clip();
+                                }
+                                my = body_bottom_y + 8.0 + 4.0 * wk_t;
+                            } else {
+                                my = natural_hdr_y + 34.0;
+                            }
+
+                            // Sticky header for expanded Working block
+                            let is_sticky = wk_t > 0.01
+                                && natural_hdr_y < msg_rect.y
+                                && body_bottom_y > msg_rect.y + 8.0;
+                            let hdr_y = if is_sticky {
+                                msg_rect.y.min(body_bottom_y - 26.0)
+                            } else {
+                                natural_hdr_y
+                            };
+                            if is_sticky || (hdr_y + 26.0 >= msg_rect.y && hdr_y <= msg_rect.y + msg_rect.h) {
+                                let hdr_r = Rect::new(col_x, hdr_y, hdr_w, 26.0);
+                                let hit = hit_rect(ui, hdr_r);
+                                if hit.hovered {
+                                    pointer_cursor = true;
+                                }
+                                let hov = self.anim_hover(&format!("wk_{mi}"), hit.hovered, dt, &mut animating);
+                                let fg = with_alpha(FG_DIM, pulse_a);
+                                if hit.clicked {
+                                    toggle_work = Some(mi);
+                                }
+                                {
+                                    let dl = ui.draw_list_mut();
+                                    if is_sticky {
+                                        dl.rect(
+                                            Rect::new(col_x - 2.0, msg_rect.y, col_w + 4.0, (hdr_y - msg_rect.y + 30.0).max(0.0)),
+                                            BG_MAIN,
+                                        );
+                                    }
+                                    if hov > 0.005 {
+                                        dl.round_rect(hdr_r, 6.0, with_alpha(BG_HOVER, hov));
+                                    }
+                                    icons::draw_chevron(
+                                        dl,
+                                        (hdr_r.x + hdr_r.w - 13.0, hdr_r.y + hdr_r.h * 0.5),
+                                        13.0,
+                                        fg,
+                                        wk_t,
+                                    );
+                                }
+                                ui.icon_fit(Rect::new(hdr_r.x + 4.0, hdr_r.y, 18.0, hdr_r.h), Icon::Wrench, 13, fg, IconFit::Grid);
+                                ui.layout_root(
+                                    Rect::new(hdr_r.x + 26.0, hdr_r.y, lbl_w + 4.0, hdr_r.h),
+                                    Style::row().fill().align(Align::Center),
+                                    |ui| {
+                                        ui.add(Text::new(label).role(TypeRole::Body).color(fg));
+                                    },
+                                );
+                            }
+                        }
+
+                        // Inline active status inside chat when starting / waiting (never beneath composer)
+                        if is_last && streaming && m.reasoning.is_empty() && m.content.is_empty() {
+                            let st_lbl = if active_status.is_empty() {
+                                "Thinking…"
+                            } else {
+                                active_status.as_str()
+                            };
+                            let sr = Rect::new(col_x, my, col_w, 24.0);
+                            {
+                                let dl = ui.draw_list_mut();
+                                if st_lbl.to_ascii_lowercase().contains("think") {
+                                    if let Some(b) = self.brands.as_ref() {
+                                        b.draw_ui(dl, &b.brain, Rect::new(sr.x, sr.y, 18.0, sr.h), 14.0, with_alpha(FG_DIM, pulse_a));
+                                    }
+                                } else {
+                                    icons::draw_spinner(
+                                        dl,
+                                        (sr.x + 8.0, sr.y + sr.h * 0.5),
+                                        6.0,
+                                        FG_DIM,
+                                        self.pulse_phase,
+                                    );
+                                }
+                            }
+                            ui.layout_root(
+                                Rect::new(sr.x + 24.0, sr.y, sr.w - 24.0, sr.h),
+                                Style::row().fill().align(Align::Center),
+                                |ui| {
+                                    ui.add(Text::new(st_lbl).role(TypeRole::Body).color(with_alpha(FG_DIM, pulse_a)));
+                                },
+                            );
+                            my += 30.0;
+                        }
+
+                        // Assistant content blocks (full Markdown formatting, exact measured heights, smooth fade-in)
+                        if !m.content.is_empty() {
+                            let appear_key = format!("{tid_key}:{mi}");
+                            let a_e = if let Some(&t0) = self.msg_appear.get(&appear_key) {
+                                let raw = (t0.elapsed().as_secs_f32() / 0.24).clamp(0.0, 1.0);
+                                if raw < 1.0 {
+                                    animating = true;
+                                }
+                                1.0 - (1.0 - raw).powi(3)
+                            } else {
+                                1.0
+                            };
+                            let y_off = (1.0 - a_e) * 6.0;
+                            let consumed = markdown::render_markdown(
+                                ui,
+                                &m.content,
+                                col_x,
+                                my + y_off,
+                                col_w.max(80.0),
+                                a_e,
+                                FG_TEXT,
+                                FG_MUTED,
+                                BG_CODE,
+                                msg_rect.y - 24.0,
+                                msg_rect.y + msg_rect.h + 24.0,
+                                composer_rect.y,
+                                &mut pointer_cursor,
+                            );
+                            my += consumed;
+                        }
+                        my += 12.0;
+                    }
+                }
+                measured_total_h = (my - start_y).max(0.0) + 16.0 + composer_h + 28.0;
+                ui.draw_list_mut().pop_clip();
+            }
+            let prev_max = (self.chat_content_h - msg_rect.h).max(0.0);
+            self.chat_content_h = measured_total_h;
+            let new_max = (self.chat_content_h - msg_rect.h).max(0.0);
+            if thread_changed || (self.chat_follow_bottom && new_max > prev_max) {
+                self.chat_scroll_target = new_max;
+                if thread_changed {
+                    self.chat_scroll = new_max;
+                } else {
+                    animating = true;
+                }
+            }
+
+            // Sleek, single-color, animated scrollbar
+            let sb_recently_scrolled =
+                self.chat_sb_last_scroll.elapsed().as_secs_f32() < 0.9;
+            let sb_target_a = if new_max <= 1.0 {
+                0.0
+            } else if self.chat_sb_dragging || sb_hovered {
+                0.55
+            } else if sb_recently_scrolled {
+                0.36
+            } else {
+                0.0
+            };
+            let sb_diff = sb_target_a - self.chat_sb_alpha;
+            if sb_diff.abs() > 0.005 {
+                let speed = if sb_diff > 0.0 { 12.0 } else { 5.0 };
+                self.chat_sb_alpha += sb_diff * (1.0 - (-dt * speed).exp());
+                animating = true;
+            } else {
+                self.chat_sb_alpha = sb_target_a;
+            }
+            if sb_recently_scrolled && new_max > 1.0 {
+                animating = true;
+            }
+            if self.chat_sb_alpha > 0.01 && new_max > 1.0 {
+                let draw_thumb_h =
+                    (msg_rect.h * (msg_rect.h / self.chat_content_h)).clamp(28.0, msg_rect.h);
+                let draw_travel = (msg_rect.h - draw_thumb_h).max(1.0);
+                let draw_thumb_y =
+                    msg_rect.y + (self.chat_scroll / new_max).clamp(0.0, 1.0) * draw_travel;
+                let thumb_w = 4.0;
+                ui.draw_list_mut().round_rect(
+                    Rect::new(sb_track_x, draw_thumb_y, thumb_w, draw_thumb_h),
+                    2.0,
+                    with_alpha(Color::rgba(170, 170, 170, 255), self.chat_sb_alpha),
+                );
+            }
+            if self.chat_autoscroll.is_active() {
+                self.chat_autoscroll.draw_indicator(ui.draw_list_mut());
+            }
+            if let Some(mi) = toggle_think
+                && !self.expanded_thinking.remove(&mi) {
+                    self.expanded_thinking.insert(mi);
+                }
+            if let Some(mi) = toggle_work
+                && !self.expanded_working.remove(&mi) {
+                    self.expanded_working.insert(mi);
+                }
+
+            // ---------- 4. Seamless floating composer card (ZERO nested boxes!) ----------
+            {
+                let dl = ui.draw_list_mut();
+                // Very faint shadow: invisible on bare #111111, subtly separates content passing underneath.
+                dl.shadow(
+                    composer_rect,
+                    16.0,
+                    (0.0, 3.0),
+                    1.0,
+                    18.0,
+                    Color::rgba(0, 0, 0, 42),
+                );
+                dl.round_rect(composer_rect, 16.0, BG_COMPOSER);
+                dl.round_ring(composer_rect, 16.0, 1.0, BORDER_SUBTLE);
+            }
+
+            // Attachment preview strip inside top of prompt bar (thumbnails for images, filename pills for other files)
+            if att_h > 2.0 && !self.attachments.is_empty() {
+                let gpu_ctx = cx.renderer().context();
+                let mut remove_att_idx: Option<usize> = None;
+                let strip_y = composer_rect.y + 14.0;
+                let mut ax = composer_rect.x + 14.0;
+                let max_ax = composer_rect.x + composer_rect.w - 14.0;
+                let att_alpha = (att_h / 68.0).clamp(0.0, 1.0);
+                ui.draw_list_mut().push_clip(Rect::new(
+                    composer_rect.x + 10.0,
+                    strip_y,
+                    composer_rect.w - 20.0,
+                    att_h,
+                ));
+                let att_paths = self.attachments.clone();
+                for (ai, path) in att_paths.iter().enumerate() {
+                    if ax >= max_ax - 24.0 {
+                        break;
+                    }
+                    let thumb_opt = self
+                        .att_thumbs
+                        .entry(path.clone())
+                        .or_insert_with(|| icons::load_thumb_tex(gpu_ctx, path))
+                        .clone();
+                    if let Some(tex) = thumb_opt {
+                        let tr = Rect::new(ax, strip_y, 56.0, 56.0);
+                        let x_r = Rect::new(tr.x + tr.w - 20.0, tr.y + 4.0, 16.0, 16.0);
+                        let tr_hit = hit_rect(ui, tr);
+                        let x_hit = hit_rect(ui, x_r);
+                        if x_hit.hovered || tr_hit.hovered {
+                            pointer_cursor = true;
+                        }
+                        let xh = self.anim_hover(&format!("att_x_{ai}"), x_hit.hovered, dt, &mut animating);
+                        {
+                            let dl = ui.draw_list_mut();
+                            dl.image(tr, &tex, with_alpha(Color::rgba(255, 255, 255, 255), att_alpha));
+                            dl.round_rect(
+                                x_r,
+                                5.0,
+                                with_alpha(
+                                    lerp_color(
+                                        Color::rgba(14, 14, 14, 145),
+                                        Color::rgba(38, 38, 38, 195),
+                                        xh,
+                                    ),
+                                    att_alpha,
+                                ),
+                            );
+                        }
+                        ui.icon_fit(x_r, Icon::Close, 10, with_alpha(FG_TEXT, att_alpha), IconFit::Grid);
+                        if x_hit.clicked {
+                            remove_att_idx = Some(ai);
+                        } else if tr_hit.clicked {
+                            self.preview_media = Some(path.clone());
+                            animating = true;
+                        }
+                        ax += 64.0;
+                    } else {
+                        let fname = std::path::Path::new(path)
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| path.clone());
+                        let is_video = std::path::Path::new(path)
+                            .extension()
+                            .and_then(|e| e.to_str())
+                            .map(|e| {
+                                matches!(
+                                    e.to_ascii_lowercase().as_str(),
+                                    "mp4" | "webm" | "mov" | "mkv" | "avi"
+                                )
+                            })
+                            .unwrap_or(false);
+                        let cap_st = ui.type_style(TypeRole::Caption);
+                        let max_fw = 180.0;
+                        let measured_fw = ui.measure(&fname, cap_st.font, cap_st.size).0.ceil();
+                        let display_name = if measured_fw > max_fw {
+                            let mut s = fname.clone();
+                            while !s.is_empty()
+                                && ui.measure(&format!("{s}…"), cap_st.font, cap_st.size).0 > max_fw
+                            {
+                                s.pop();
+                            }
+                            format!("{s}…")
+                        } else {
+                            fname.clone()
+                        };
+                        let fw = ui.measure(&display_name, cap_st.font, cap_st.size).0.ceil().min(max_fw);
+                        let text_r = Rect::new(ax, strip_y + 10.0, fw, 34.0);
+                        let x_r = Rect::new(ax + fw + 6.0, strip_y + 19.0, 16.0, 16.0);
+                        let x_hit = hit_rect(ui, x_r);
+                        let pr_hit = hit_rect(ui, text_r);
+                        if x_hit.hovered || (is_video && pr_hit.hovered) {
+                            pointer_cursor = true;
+                        }
+                        let xh = self.anim_hover(&format!("att_fx_{ai}"), x_hit.hovered, dt, &mut animating);
+                        ui.draw_list_mut().push_clip(text_r);
+                        ui.label(
+                            text_r,
+                            &display_name,
+                            cap_st.color(with_alpha(FG_DIM, att_alpha)).vcenter(true),
+                        );
+                        ui.draw_list_mut().pop_clip();
+                        ui.icon_fit(
+                            x_r,
+                            Icon::Close,
+                            11,
+                            with_alpha(lerp_color(FG_MUTED, FG_TEXT, xh), att_alpha),
+                            IconFit::Grid,
+                        );
+                        if x_hit.clicked {
+                            remove_att_idx = Some(ai);
+                        } else if is_video && pr_hit.clicked {
+                            self.preview_media = Some(path.clone());
+                            animating = true;
+                        }
+                        ax += fw + 30.0;
+                    }
+                }
+                ui.draw_list_mut().pop_clip();
+                if let Some(ri) = remove_att_idx
+                    && ri < self.attachments.len() {
+                        let removed = self.attachments.remove(ri);
+                        self.att_thumbs.remove(&removed);
+                        media::remove_managed_file(std::path::Path::new(&removed));
+                    }
+            }
+
+            let input_rect = Rect::new(
+                composer_rect.x + text_pad_x,
+                composer_rect.y + 14.0 + att_h,
+                text_w,
+                input_h,
+            );
+            let modal_open = self.show_settings
+                || self.show_add_provider
+                || self.confirm_delete.is_some()
+                || self.preview_media.is_some();
+            let input_hit = hit_rect(ui, input_rect);
+            let composer_box_hit = hit_rect(ui, composer_rect);
+            if !modal_open {
+                let inp = ui.input().clone();
+                if inp.mouse_pressed {
+                    if input_hit.hovered || (composer_box_hit.hovered && inp.mouse.1 < composer_rect.y + composer_rect.h - 42.0) {
+                        self.composer_focused = true;
+                        self.composer_cursor = self.composer_text.len();
+                    } else if !composer_box_hit.hovered {
+                        self.composer_focused = false;
+                    }
+                }
+                if self.composer_focused {
+                    let mut submit_now = false;
+                    let mut cursor_changed = false;
+                    self.composer_cursor =
+                        Self::clamp_char_boundary(&self.composer_text, self.composer_cursor);
+
+                    // Wheel scroll inside capped multiline input
+                    let wheel = if inp.wheel_precise.abs() > 0.01 {
+                        inp.wheel_precise
+                    } else {
+                        inp.wheel
+                    };
+                    if wheel.abs() > 0.01 && input_hit.hovered && measured_composer_h > max_input_h {
+                        let max_scroll = (measured_composer_h - max_input_h).max(0.0);
+                        self.composer_scroll = (self.composer_scroll - wheel).clamp(0.0, max_scroll);
+                    }
+
+                    // Select all / navigation / editing
+                    if inp.nav.left {
+                        self.composer_cursor = if inp.nav.word {
+                            Self::prev_word_boundary(&self.composer_text, self.composer_cursor)
+                        } else {
+                            Self::prev_char_boundary(&self.composer_text, self.composer_cursor)
+                        };
+                        cursor_changed = true;
+                    }
+                    if inp.nav.right {
+                        self.composer_cursor = if inp.nav.word {
+                            Self::next_word_boundary(&self.composer_text, self.composer_cursor)
+                        } else {
+                            Self::next_char_boundary(&self.composer_text, self.composer_cursor)
+                        };
+                        cursor_changed = true;
+                    }
+                    if inp.nav.home {
+                        self.composer_cursor = 0;
+                        cursor_changed = true;
+                    }
+                    if inp.nav.end {
+                        self.composer_cursor = self.composer_text.len();
+                        cursor_changed = true;
+                    }
+                    if inp.backspace > 0 {
+                        for _ in 0..inp.backspace {
+                            if self.composer_cursor > 0 {
+                                let target = if inp.nav.word {
+                                    Self::prev_word_boundary(&self.composer_text, self.composer_cursor)
+                                } else {
+                                    Self::prev_char_boundary(&self.composer_text, self.composer_cursor)
+                                };
+                                self.composer_text.drain(target..self.composer_cursor);
+                                self.composer_cursor = target;
+                                cursor_changed = true;
+                            }
+                        }
+                    }
+                    if inp.nav.delete && self.composer_cursor < self.composer_text.len() {
+                        let next = Self::next_char_boundary(&self.composer_text, self.composer_cursor);
+                        self.composer_text.drain(self.composer_cursor..next);
+                        cursor_changed = true;
+                    }
+                    if let Some(paste) = inp.paste.as_deref() {
+                        let mut clean = String::with_capacity(paste.len());
+                        let mut chars = paste.chars().peekable();
+                        while let Some(c) = chars.next() {
+                            match c {
+                                '\r' => {
+                                    if chars.peek() == Some(&'\n') {
+                                        let _ = chars.next();
+                                    }
+                                    clean.push('\n');
+                                }
+                                '\n' | '\t' => clean.push(c),
+                                c if c.is_control() => {}
+                                c => clean.push(c),
+                            }
+                        }
+                        if !clean.is_empty() {
+                            self.composer_text.insert_str(self.composer_cursor, &clean);
+                            self.composer_cursor += clean.len();
+                            cursor_changed = true;
+                        }
+                    }
+                    if !inp.text.is_empty() {
+                        let mut clean = String::with_capacity(inp.text.len());
+                        for c in inp.text.chars() {
+                            match c {
+                                '\r' | '\n' => {
+                                    // Handled via nav.confirm below when typed interactively
+                                }
+                                '\t' => clean.push('\t'),
+                                c if c.is_control() => {}
+                                c => clean.push(c),
+                            }
+                        }
+                        if !clean.is_empty() {
+                            self.composer_text.insert_str(self.composer_cursor, &clean);
+                            self.composer_cursor += clean.len();
+                            cursor_changed = true;
+                        }
+                    }
+                    if inp.nav.confirm {
+                        if inp.nav.shift {
+                            self.composer_text.insert(self.composer_cursor, '\n');
+                            self.composer_cursor += 1;
+                            cursor_changed = true;
+                        } else if !self.model_menu_open && !self.reasoning_menu_open {
+                            submit_now = true;
+                        }
+                    }
+
+                    // Keep caret visible inside the capped scroll region
+                    if cursor_changed {
+                        let new_h = if self.composer_text.is_empty() {
+                            composer_line_h
+                        } else {
+                            ui.measure_wrapped(
+                                &self.composer_text,
+                                body_st_composer.font,
+                                body_st_composer.size,
+                                text_w,
+                                body_st_composer.line_height,
+                            )
+                            .1
+                        };
+                        let max_scroll = (new_h - max_input_h).max(0.0);
+                        let cursor_byte =
+                            Self::clamp_char_boundary(&self.composer_text, self.composer_cursor);
+                        let (_, mut cy, _) = ui.wrapped_caret(
+                            &self.composer_text,
+                            cursor_byte,
+                            body_st_composer.font,
+                            body_st_composer.size,
+                            text_w,
+                            body_st_composer.line_height,
+                        );
+                        // Dream's wrapped_caret double-advances when prefix ends with '\n'.
+                        if self.composer_text[..cursor_byte].ends_with('\n') {
+                            cy = (cy - composer_line_h).max(0.0);
+                        }
+                        if cy < self.composer_scroll {
+                            self.composer_scroll = cy;
+                        } else if cy + composer_line_h > self.composer_scroll + max_input_h {
+                            self.composer_scroll = cy + composer_line_h - max_input_h;
+                        }
+                        self.composer_scroll = self.composer_scroll.clamp(0.0, max_scroll);
+                    }
+
+                    if submit_now {
+                        self.model_menu_open = false;
+                        self.reasoning_menu_open = false;
+                        self.submit_prompt(cx);
+                    }
+                }
+            }
+
+            // Clamp scroll if text shrank (relative to target max height so animation never clips scroll)
+            let max_scroll = (measured_composer_h - max_input_h).max(0.0);
+            self.composer_scroll = self.composer_scroll.clamp(0.0, max_scroll);
+
+            // Render multiline composer text (clipped to `input_rect`, 2px left slack for negative bearings)
+            ui.draw_list_mut().push_clip(Rect::new(
+                input_rect.x - 2.0,
+                input_rect.y,
+                input_rect.w + 4.0,
+                input_rect.h,
+            ));
+            if self.composer_text.is_empty() {
+                ui.label(
+                    input_rect,
+                    "Type here",
+                    body_st_composer.color(FG_MUTED).vcenter(false),
+                );
+            } else {
+                let text_draw_rect = Rect::new(
+                    input_rect.x,
+                    input_rect.y - self.composer_scroll,
+                    input_rect.w,
+                    measured_composer_h + composer_line_h,
+                );
+                ui.label_wrapped(
+                    text_draw_rect,
+                    &self.composer_text,
+                    body_st_composer.color(FG_TEXT).vcenter(false),
+                );
+            }
+            if self.composer_focused && !modal_open {
+                let cursor_byte =
+                    Self::clamp_char_boundary(&self.composer_text, self.composer_cursor);
+                let (mut cx_off, mut cy_off, _) = ui.wrapped_caret(
+                    &self.composer_text,
+                    cursor_byte,
+                    body_st_composer.font,
+                    body_st_composer.size,
+                    text_w,
+                    body_st_composer.line_height,
+                );
+                // Dream's wrapped_caret double-advances when prefix ends with '\n'.
+                if self.composer_text[..cursor_byte].ends_with('\n') {
+                    cy_off = (cy_off - composer_line_h).max(0.0);
+                    cx_off = 0.0;
+                }
+                let caret_x = (input_rect.x + cx_off).round();
+                let caret_y = input_rect.y + cy_off - self.composer_scroll + 1.0;
+                let caret_h = (composer_line_h - 3.0).max(12.0);
+                ui.draw_list_mut().rect(
+                    Rect::new(caret_x, caret_y, 1.5, caret_h),
+                    FG_TEXT,
+                );
+            }
+            ui.draw_list_mut().pop_clip();
+
+            // Composer bottom action bar: exact aligned rects inside `composer_rect`
+            let bar_y = composer_rect.y + composer_rect.h - 42.0;
+            let clip_rect = Rect::new(composer_rect.x + 12.0, bar_y, 30.0, 30.0);
+            let send_rect = Rect::new(
+                composer_rect.x + composer_rect.w - 42.0,
+                bar_y,
+                30.0,
+                30.0,
+            );
+
+            let has_any_models = self
+                .config
+                .providers
+                .iter()
+                .any(|p| p.models.iter().any(|m| m.enabled));
+            let builtin_default_active = !has_any_models && crate::builtin::is_gpu_capable();
+            let selector_active = has_any_models || builtin_default_active;
+            let cur_model = if has_any_models {
+                self.current_model().filter(|m| m.enabled)
+            } else {
+                None
+            };
+            let model_label = if builtin_default_active {
+                crate::builtin::BUILTIN_MODEL_NAME.into()
+            } else if !has_any_models {
+                "No models".into()
+            } else {
+                cur_model
+                    .map(|m| m.display_name.clone().unwrap_or_else(|| m.id.clone()))
+                    .unwrap_or_else(|| "Select model".into())
+            };
+            // Model rows/labels show the lab of origin, never the serving
+            // provider — the same model under two providers looks identical.
+            let detected_brand = if builtin_default_active {
+                Some(ModelBrand::Nvidia)
+            } else if has_any_models {
+                cur_model.and_then(|m| ModelBrand::detect(&m.id, m.display_name.as_deref()))
+            } else {
+                None
+            };
+            let reasoning_levels = self.available_reasoning_levels();
+            let reasoning_opt = self
+                .current_reasoning_label()
+                .map(|l| Self::format_reasoning_display(&l));
+
+            let body_px = ui.theme().tokens.type_style(TypeRole::Body).size;
+            let icon_w = if selector_active && detected_brand.is_some() {
+                18.0
+            } else {
+                0.0
+            };
+            let gap_after_icon = if icon_w > 0.0 { 6.0 } else { 0.0 };
+            let model_text_w = ui.measure(&model_label, FontId(0), body_px).0.ceil();
+            let model_btn_w = 7.0 + icon_w + gap_after_icon + model_text_w + 8.0;
+            let reas_text_w = reasoning_opt
+                .map(|r| ui.measure(r, FontId(0), body_px).0.ceil())
+                .unwrap_or(0.0);
+            let target_reas_w = if reasoning_opt.is_some() {
+                reas_text_w + 14.0
+            } else {
+                0.0
+            };
+            // Smoothly animate effort button width on effort change (no bounce or flash)
+            if self.smooth_reas_w <= 0.1 && target_reas_w > 0.0 {
+                self.smooth_reas_w = target_reas_w;
+            } else if (self.smooth_reas_w - target_reas_w).abs() > 0.2 {
+                self.smooth_reas_w +=
+                    (target_reas_w - self.smooth_reas_w) * (1.0 - (-14.0 * dt).exp());
+                animating = true;
+            } else {
+                self.smooth_reas_w = target_reas_w;
+            }
+            let reas_btn_w = self.smooth_reas_w;
+            let group_gap = if reas_btn_w > 1.0 { 2.0 } else { 0.0 };
+            let group_w = model_btn_w + group_gap + reas_btn_w;
+            let group_x = send_rect.x - 10.0 - group_w;
+            let model_rect = Rect::new(group_x, bar_y, model_btn_w, 30.0);
+            let reas_rect = Rect::new(group_x + model_btn_w + group_gap, bar_y, reas_btn_w, 30.0);
+            let brand_rect = Rect::new(model_rect.x + 7.0, model_rect.y, icon_w, model_rect.h);
+            let model_label_rect = Rect::new(
+                model_rect.x + 7.0 + icon_w + gap_after_icon,
+                model_rect.y,
+                model_text_w + 2.0,
+                model_rect.h,
+            );
+
+            let clip_hit = hit_rect(ui, clip_rect);
+            let send_hit = hit_rect(ui, send_rect);
+            let model_hit = hit_rect(ui, model_rect);
+            let reas_hit = if reas_btn_w > 0.0 {
+                hit_rect(ui, reas_rect)
+            } else {
+                HitState {
+                    hovered: false,
+                    clicked: false,
+                }
+            };
+
+            let can_send_now =
+                !self.composer_text.trim().is_empty() || !self.attachments.is_empty();
+            if clip_hit.hovered
+                || (send_hit.hovered && (streaming || can_send_now))
+                || (model_hit.hovered && selector_active)
+                || reas_hit.hovered
+            {
+                pointer_cursor = true;
+            }
+
+            let clip_hov = self.anim_hover("cmp_clip", clip_hit.hovered, dt, &mut animating);
+            let send_hov = self.anim_hover(
+                "cmp_send",
+                send_hit.hovered && (streaming || can_send_now),
+                dt,
+                &mut animating,
+            );
+            let model_hov = self.anim_hover(
+                "cmp_model",
+                selector_active && (model_hit.hovered || self.model_menu_open),
+                dt,
+                &mut animating,
+            );
+            let reas_hov = self.anim_hover(
+                "cmp_reas",
+                reas_hit.hovered || self.reasoning_menu_open,
+                dt,
+                &mut animating,
+            );
+
+            {
+                let dl = ui.draw_list_mut();
+
+                // Attach icon button
+                if clip_hov > 0.005 {
+                    dl.round_rect(clip_rect, 8.0, with_alpha(BG_HOVER, clip_hov));
+                }
+
+                // Tight inline model / reasoning selectors (no chunky pill box)
+                if model_hov > 0.005 {
+                    dl.round_rect(model_rect, 7.0, with_alpha(BG_HOVER, model_hov));
+                }
+                if reas_btn_w > 0.0 && reas_hov > 0.005 {
+                    dl.round_rect(reas_rect, 7.0, with_alpha(BG_HOVER, reas_hov));
+                }
+
+                // Detected model brand icon
+                if let (Some(brands), Some(brand)) = (self.brands.as_ref(), detected_brand) {
+                    brands.draw(
+                        dl,
+                        brand,
+                        brand_rect,
+                        lerp_color(Color::rgba(205, 205, 205, 255), FG_TEXT, model_hov),
+                    );
+                }
+
+                // Circular submit / stop button
+                let can_send =
+                    !self.composer_text.trim().is_empty() || !self.attachments.is_empty();
+                let sc = (
+                    send_rect.x + send_rect.w * 0.5,
+                    send_rect.y + send_rect.h * 0.5,
+                );
+                let send_bg = if streaming {
+                    lerp_color(
+                        Color::rgba(42, 42, 42, 255),
+                        Color::rgba(58, 58, 58, 255),
+                        send_hov,
+                    )
+                } else if can_send {
+                    lerp_color(ACCENT_WHITE, Color::rgba(218, 218, 218, 255), send_hov)
+                } else {
+                    Color::rgba(48, 48, 48, 255)
+                };
+                dl.circle(sc, 14.5, send_bg, 32);
+                if streaming {
+                    dl.round_rect(
+                        Rect::new(sc.0 - 5.0, sc.1 - 5.0, 10.0, 10.0),
+                        2.0,
+                        ACCENT_WHITE,
+                    );
+                }
+            }
+            let can_send = !self.composer_text.trim().is_empty() || !self.attachments.is_empty();
+            ui.icon_fit(
+                clip_rect,
+                Icon::Paperclip,
+                16,
+                lerp_color(FG_DIM, FG_TEXT, clip_hov),
+                IconFit::Grid,
+            );
+            if !streaming {
+                ui.icon_fit(
+                    send_rect,
+                    Icon::ArrowUp,
+                    16,
+                    if can_send {
+                        ACCENT_INK
+                    } else {
+                        Color::rgba(112, 112, 112, 255)
+                    },
+                    IconFit::Grid,
+                );
+            }
+
+            // (Attachments now render as thumbnails/filename pills inside the top strip of the prompt bar.)
+
+            // Inline model name (bright when enabled models exist, greyed out when none)
+            ui.layout_root(
+                model_label_rect,
+                Style::row().fill().align(Align::Center),
+                |ui| {
+                    ui.add(
+                        Text::new(&model_label).role(TypeRole::Body).color(
+                            if selector_active {
+                                lerp_color(Color::rgba(222, 222, 222, 255), FG_TEXT, model_hov)
+                            } else {
+                                Color::rgba(108, 108, 108, 255)
+                            },
+                        ),
+                    );
+                },
+            );
+            if let Some(reas_lbl) = reasoning_opt {
+                ui.layout_root(
+                    reas_rect,
+                    Style::row()
+                        .fill()
+                        .align(Align::Center)
+                        .justify(Justify::Center),
+                    |ui| {
+                        ui.add(
+                            Text::new(reas_lbl)
+                                .role(TypeRole::Body)
+                                .color(lerp_color(FG_MUTED, FG_TEXT, reas_hov)),
+                        );
+                    },
+                );
+            }
+
+            // Snapshot open states before click handlers so a click that opens a popup
+            // can never also trigger its click-outside dismiss on the same frame.
+            let was_model_open = self.model_menu_open;
+            let was_reas_open = self.reasoning_menu_open;
+
+            // Click handlers for prompt bar buttons
+            if clip_hit.clicked {
+                self.model_menu_open = false;
+                self.reasoning_menu_open = false;
+                if let Some(files) = rfd::FileDialog::new().pick_files() {
+                    let modalities = self.current_modalities();
+                    let active_tid = self.store.active_thread_id.clone();
+                    for f in files {
+                        let picked = f.to_string_lossy().into_owned();
+                        let p = std::path::Path::new(&picked);
+                        if !p.is_file() || self.attachments.contains(&picked) {
+                            continue;
+                        }
+                        let name = p
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| picked.clone());
+                        if let Some(reason) =
+                            media::block_reason(media::classify(p), &modalities, &name)
+                        {
+                            self.status_text = reason;
+                            continue;
+                        }
+                        // Copy into Blackwall-owned storage right away (the
+                        // active thread's dir, or draft staging adopted at
+                        // send time) so the original file becomes irrelevant.
+                        let stored = match active_tid.as_deref() {
+                            Some(tid) if !tid.is_empty() => {
+                                media::store_attachment(tid, p).ok()
+                            }
+                            _ => media::store_draft(p).ok(),
+                        };
+                        match stored {
+                            Some(sp) => {
+                                let s = sp.to_string_lossy().into_owned();
+                                if !self.attachments.contains(&s) {
+                                    self.attachments.push(s);
+                                }
+                            }
+                            None => {
+                                self.status_text =
+                                    "Could not copy the file into Blackwall storage; attached the original instead.".into();
+                                self.attachments.push(picked);
+                            }
+                        }
+                    }
+                }
+            }
+            if model_hit.clicked && selector_active {
+                self.model_menu_open = !self.model_menu_open;
+                if self.model_menu_open {
+                    self.reasoning_menu_open = false;
+                }
+            }
+            if reas_hit.clicked && !reasoning_levels.is_empty() {
+                self.reasoning_menu_open = !self.reasoning_menu_open;
+                if self.reasoning_menu_open {
+                    self.model_menu_open = false;
+                    self.reasoning_slider_t =
+                        self.selected_reasoning.min(reasoning_levels.len() - 1) as f32;
+                }
+            }
+            if send_hit.clicked && (streaming || can_send) {
+                self.model_menu_open = false;
+                self.reasoning_menu_open = false;
+                self.submit_prompt(cx);
+            }
+
+            // ---------- 4b. Popup Model Selector (smooth slide/fade, zero dividing lines) ----------
+            if self.model_menu_t > 0.01 {
+                let mm_e = self.model_menu_t;
+                let mut group_labels: Vec<(String, Option<ModelBrand>)> = Vec::new();
+                let mut group_items: Vec<Vec<ModelMenuItem>> =
+                    Vec::new();
+
+                for (pi, p) in self.config.providers.iter().enumerate() {
+                    let pbrand = ModelBrand::detect_provider(&p.display_name, &p.base_url);
+                    let mut items = Vec::new();
+                    if p.models.is_empty() {
+                        items.push((pi, 0, p.display_name.clone(), pbrand));
+                    } else {
+                        for (mi, m) in p.models.iter().enumerate() {
+                            if !m.enabled {
+                                continue;
+                            }
+                            let lbl = m.display_name.clone().unwrap_or_else(|| m.id.clone());
+                            // Origin lab only: do not substitute the
+                            // provider's brand when the origin is unknown.
+                            let mb = ModelBrand::detect(&m.id, m.display_name.as_deref());
+                            items.push((pi, mi, lbl, mb));
+                        }
+                    }
+                    group_labels.push((p.display_name.clone(), pbrand));
+                    group_items.push(items);
+                }
+
+                if builtin_default_active && group_labels.is_empty() {
+                    group_labels.push((
+                        crate::builtin::BUILTIN_PROVIDER_NAME.into(),
+                        Some(ModelBrand::Blackwall),
+                    ));
+                    group_items.push(vec![(
+                        0,
+                        0,
+                        crate::builtin::BUILTIN_MODEL_NAME.into(),
+                        Some(ModelBrand::Nvidia),
+                    )]);
+                }
+
+                if !group_labels.is_empty() && self.model_menu_tab >= group_labels.len() {
+                    self.model_menu_tab = 0;
+                }
+
+                let items: Vec<ModelMenuItem> = group_items
+                    .get(self.model_menu_tab)
+                    .cloned()
+                    .unwrap_or_default();
+
+                let popup_w = 300.0;
+                let popup_h = 220.0;
+                let popup_x = (model_rect.x + model_rect.w - popup_w)
+                    .max(main_rect.x + 8.0)
+                    .min(screen.x + screen.w - popup_w - 8.0)
+                    .round();
+                let popup_y = (model_rect.y - popup_h - 6.0)
+                    .max(main_rect.y + 8.0)
+                    .round();
+                let popup_rect = Rect::new(popup_x, popup_y, popup_w, popup_h);
+                let rail_w = 44.0;
+                let right_x = popup_x + rail_w;
+                let right_w = popup_w - rail_w;
+
+                // Click outside dismisses popup (still draws the frame so fade-out never blinks)
+                let inp = ui.input();
+                if was_model_open
+                    && self.model_menu_open
+                    && inp.mouse_pressed
+                    && !rect_contains(popup_rect, inp.mouse)
+                    && !rect_contains(model_rect, inp.mouse)
+                {
+                    self.model_menu_open = false;
+                }
+                {
+                    {
+                        let dl = ui.draw_list_mut();
+                        dl.round_rect(
+                            popup_rect,
+                            10.0,
+                            with_alpha(Color::rgba(22, 22, 22, 255), mm_e),
+                        );
+                        dl.round_ring(
+                            popup_rect,
+                            10.0,
+                            1.0,
+                            with_alpha(Color::rgba(42, 42, 42, 255), mm_e),
+                        );
+                        dl.rect(
+                            Rect::new(right_x, popup_y + 1.0, 1.0, popup_h - 2.0),
+                            with_alpha(Color::rgba(34, 34, 34, 255), mm_e),
+                        );
+                    }
+
+                    // Draw left icon rail (no side tag, no '+' button)
+                    let mut ry = popup_y + 8.0;
+                    for (gi, (_gname, gbrand)) in group_labels.iter().enumerate() {
+                        let btn_r = Rect::new(popup_x + 7.0, ry, rail_w - 12.0, 32.0);
+                        let hit = hit_rect(ui, btn_r);
+                        if self.model_menu_open && hit.hovered {
+                            pointer_cursor = true;
+                        }
+                        let active = gi == self.model_menu_tab;
+                        let hov = self.anim_hover(
+                            &format!("mtab_{gi}"),
+                            self.model_menu_open && hit.hovered,
+                            dt,
+                            &mut animating,
+                        );
+                        {
+                            let dl = ui.draw_list_mut();
+                            if active {
+                                dl.round_rect(
+                                    btn_r,
+                                    7.0,
+                                    with_alpha(Color::rgba(42, 42, 42, 255), mm_e),
+                                );
+                            } else if hov > 0.005 {
+                                dl.round_rect(btn_r, 7.0, with_alpha(BG_HOVER, hov * mm_e));
+                            }
+                            if let (Some(brands), Some(b)) = (self.brands.as_ref(), *gbrand) {
+                                brands.draw(
+                                    dl,
+                                    b,
+                                    btn_r,
+                                    with_alpha(
+                                        if active {
+                                            FG_TEXT
+                                        } else {
+                                            lerp_color(FG_MUTED, FG_TEXT, hov)
+                                        },
+                                        mm_e,
+                                    ),
+                                );
+                            }
+                        }
+                        if gbrand.is_none() {
+                            ui.icon_fit(
+                                btn_r,
+                                Icon::Box,
+                                15,
+                                with_alpha(
+                                    if active {
+                                        FG_TEXT
+                                    } else {
+                                        lerp_color(FG_MUTED, FG_TEXT, hov)
+                                    },
+                                    mm_e,
+                                ),
+                                IconFit::Grid,
+                            );
+                        }
+                        if self.model_menu_open && hit.clicked {
+                            self.model_menu_tab = gi;
+                        }
+                        ry += 36.0;
+                    }
+
+                    // Model rows for active tab
+                    let mut iy = popup_y + 8.0;
+                    let max_iy = popup_y + popup_h - 8.0;
+                    if items.is_empty() {
+                        ui.layout_root(
+                            Rect::new(right_x + 14.0, iy, right_w - 28.0, 32.0),
+                            Style::row().fill().align(Align::Center),
+                            |ui| {
+                                ui.add(
+                                    Text::new("No models found")
+                                        .role(TypeRole::Caption)
+                                        .color(with_alpha(FG_MUTED, mm_e)),
+                                );
+                            },
+                        );
+                    } else {
+                        for (pi, mi, mname, mbrand) in items {
+                            if iy + 32.0 > max_iy {
+                                break;
+                            }
+                            let row_r = Rect::new(right_x + 6.0, iy, right_w - 12.0, 32.0);
+                            let hit = hit_rect(ui, row_r);
+                            if self.model_menu_open && hit.hovered {
+                                pointer_cursor = true;
+                            }
+                            let is_sel = pi == self.selected_provider && mi == self.selected_model;
+                            let hov = self.anim_hover(
+                                &format!("mrow_{pi}_{mi}"),
+                                self.model_menu_open && hit.hovered,
+                                dt,
+                                &mut animating,
+                            );
+                            {
+                                let dl = ui.draw_list_mut();
+                                if is_sel {
+                                    dl.round_rect(
+                                        row_r,
+                                        7.0,
+                                        with_alpha(
+                                            lerp_color(Color::rgba(34, 34, 34, 255), BG_HOVER, hov),
+                                            mm_e,
+                                        ),
+                                    );
+                                } else if hov > 0.005 {
+                                    dl.round_rect(row_r, 7.0, with_alpha(BG_HOVER, hov * mm_e));
+                                }
+                                let ic_r = Rect::new(row_r.x + 8.0, row_r.y, 18.0, row_r.h);
+                                if let (Some(brands), Some(b)) = (self.brands.as_ref(), mbrand) {
+                                    brands.draw(
+                                        dl,
+                                        b,
+                                        ic_r,
+                                        with_alpha(
+                                            if is_sel {
+                                                FG_TEXT
+                                            } else {
+                                                lerp_color(FG_DIM, FG_TEXT, hov)
+                                            },
+                                            mm_e,
+                                        ),
+                                    );
+                                }
+                            }
+                            if mbrand.is_none() {
+                                ui.icon_fit(
+                                    Rect::new(row_r.x + 8.0, row_r.y, 18.0, row_r.h),
+                                    Icon::Box,
+                                    14,
+                                    with_alpha(if is_sel { FG_TEXT } else { FG_DIM }, mm_e),
+                                    IconFit::Grid,
+                                );
+                            }
+                            ui.layout_root(
+                                Rect::new(row_r.x + 32.0, row_r.y, row_r.w - 58.0, row_r.h),
+                                Style::row().fill().align(Align::Center),
+                                |ui| {
+                                    ui.add(Text::new(&mname).role(TypeRole::Body).color(
+                                        with_alpha(
+                                            if is_sel {
+                                                FG_TEXT
+                                            } else {
+                                                lerp_color(FG_DIM, FG_TEXT, hov)
+                                            },
+                                            mm_e,
+                                        ),
+                                    ));
+                                },
+                            );
+                            if is_sel {
+                                ui.icon_fit(
+                                    Rect::new(row_r.x + row_r.w - 24.0, row_r.y, 18.0, row_r.h),
+                                    Icon::Check,
+                                    14,
+                                    with_alpha(FG_TEXT, mm_e),
+                                    IconFit::Grid,
+                                );
+                            }
+                            if self.model_menu_open && hit.clicked {
+                                self.selected_provider = pi;
+                                self.selected_model = mi;
+                                let levels = self.available_reasoning_levels();
+                                if !levels.is_empty() && self.selected_reasoning >= levels.len() {
+                                    self.selected_reasoning = levels.len() - 1;
+                                }
+                                self.model_menu_open = false;
+                            }
+                            iy += 34.0;
+                        }
+                    }
+                }
+            }
+
+            // ---------- 4c. Popup Reasoning Slider (smooth slide/fade, concentric track) ----------
+            if self.reasoning_menu_t > 0.01 && !reasoning_levels.is_empty() {
+                let rm_e = self.reasoning_menu_t;
+                let popup_w = 240.0;
+                let popup_h = 74.0;
+                let popup_x = (reas_rect.x + reas_rect.w - popup_w)
+                    .max(main_rect.x + 8.0)
+                    .min(screen.x + screen.w - popup_w - 8.0)
+                    .round();
+                let popup_y = (reas_rect.y - popup_h - 6.0)
+                    .max(main_rect.y + 8.0)
+                    .round();
+                let popup_rect = Rect::new(popup_x, popup_y, popup_w, popup_h);
+
+                // Click outside dismisses popup (still draws the frame so fade-out never blinks)
+                let inp = ui.input();
+                if was_reas_open
+                    && self.reasoning_menu_open
+                    && inp.mouse_pressed
+                    && !rect_contains(popup_rect, inp.mouse)
+                    && !rect_contains(reas_rect, inp.mouse)
+                {
+                    self.reasoning_menu_open = false;
+                    self.reasoning_dragging = false;
+                }
+                {
+                    let count = reasoning_levels.len();
+                    let max_idx = (count.saturating_sub(1)) as f32;
+                    let track_x = popup_x + 12.0;
+                    let track_w = popup_w - 24.0;
+                    let track_h = 28.0;
+                    let track_y = popup_y + 34.0;
+                    let track_rect = Rect::new(track_x, track_y, track_w, track_h);
+                    let pad = 4.0;
+                    let thumb_sz = track_h - pad * 2.0;
+                    let usable_w = (track_w - pad * 2.0 - thumb_sz).max(1.0);
+
+                    if self.reasoning_menu_open && rect_contains(track_rect, inp.mouse) {
+                        pointer_cursor = true;
+                        if inp.mouse_pressed {
+                            self.reasoning_dragging = true;
+                        }
+                    }
+                    if !inp.mouse_down || !self.reasoning_menu_open {
+                        self.reasoning_dragging = false;
+                    }
+                    if self.reasoning_dragging && count > 1 {
+                        let rel = ((inp.mouse.0 - (track_x + pad + thumb_sz * 0.5)) / usable_w)
+                            .clamp(0.0, 1.0);
+                        let snapped = (rel * max_idx).round() as usize;
+                        self.selected_reasoning = snapped.min(count - 1);
+                    }
+
+                    // Smoothly glide thumb & accent color to the selected stop
+                    let target_t = self.selected_reasoning.min(count - 1) as f32;
+                    if (self.reasoning_slider_t - target_t).abs() > 0.004 {
+                        self.reasoning_slider_t +=
+                            (target_t - self.reasoning_slider_t) * (1.0 - (-18.0 * dt).exp());
+                        animating = true;
+                    } else {
+                        self.reasoning_slider_t = target_t;
+                    }
+                    let frac = if max_idx > 0.0 {
+                        (self.reasoning_slider_t / max_idx).clamp(0.0, 1.0)
+                    } else {
+                        1.0
+                    };
+                    let accent = Self::reasoning_accent(frac);
+                    let active_lbl = Self::format_reasoning_display(
+                        &reasoning_levels[self.selected_reasoning.min(count - 1)],
+                    );
+
+                    {
+                        let dl = ui.draw_list_mut();
+                        dl.round_rect(
+                            popup_rect,
+                            10.0,
+                            with_alpha(Color::rgba(21, 21, 21, 255), rm_e),
+                        );
+                        dl.round_ring(
+                            popup_rect,
+                            10.0,
+                            1.0,
+                            with_alpha(Color::rgba(42, 42, 42, 255), rm_e),
+                        );
+
+                        // Outer track capsule
+                        dl.round_rect(
+                            track_rect,
+                            7.0,
+                            with_alpha(Color::rgba(30, 30, 30, 255), rm_e),
+                        );
+                        dl.round_ring(
+                            track_rect,
+                            7.0,
+                            1.0,
+                            with_alpha(Color::rgba(48, 48, 48, 255), rm_e),
+                        );
+
+                        // Concentric active fill hugging the thumb cleanly
+                        let thumb_left = track_x + pad + frac * usable_w;
+                        let thumb_cx = thumb_left + thumb_sz * 0.5;
+                        let fill_r = (thumb_left + thumb_sz + 3.0).min(track_x + track_w - 1.0);
+                        let fill_w = (fill_r - (track_x + 1.0)).max(thumb_sz + 6.0);
+                        dl.round_rect(
+                            Rect::new(track_x + 1.0, track_y + 1.0, fill_w, track_h - 2.0),
+                            6.0,
+                            with_alpha(accent, rm_e),
+                        );
+
+                        // Discrete stop notches (hidden under the thumb so nothing peeks)
+                        for i in 0..count {
+                            let sx = if max_idx > 0.0 {
+                                track_x + pad + thumb_sz * 0.5 + (i as f32 / max_idx) * usable_w
+                            } else {
+                                track_x + track_w * 0.5
+                            };
+                            if (sx - thumb_cx).abs() < thumb_sz * 0.6 {
+                                continue;
+                            }
+                            let filled = sx < thumb_cx;
+                            dl.round_rect(
+                                Rect::new(sx - 2.0, track_y + track_h * 0.5 - 2.0, 4.0, 4.0),
+                                1.5,
+                                if filled {
+                                    with_alpha(Color::rgba(255, 255, 255, 255), 0.78 * rm_e)
+                                } else {
+                                    with_alpha(Color::rgba(130, 130, 130, 255), 0.62 * rm_e)
+                                },
+                            );
+                        }
+
+                        // Crisp white concentric rounded-square thumb
+                        dl.round_rect(
+                            Rect::new(thumb_left, track_y + pad, thumb_sz, thumb_sz),
+                            4.5,
+                            with_alpha(ACCENT_WHITE, rm_e),
+                        );
+                    }
+
+                    // Active reasoning level label tinted cleanly with accent
+                    ui.layout_root(
+                        Rect::new(popup_x + 13.0, popup_y + 8.0, popup_w - 26.0, 20.0),
+                        Style::row().fill().align(Align::Center),
+                        |ui| {
+                            ui.add(
+                                Text::new(active_lbl)
+                                    .role(TypeRole::Body)
+                                    .color(with_alpha(accent, rm_e)),
+                            );
+                        },
+                    );
+                }
+            }
+        }
+
+        // ---------- 6. Settings modal popup (dimmed backdrop, tabs, headers inside containers) ----------
+        if self.settings_t > 0.01 {
+            if self.show_settings && !self.show_add_provider && !top_blocking {
+                ui.set_input_rect(Some(modal_rect));
+            }
+            let st_e = self.settings_t;
+            let nav_w = 188.0;
+            let body_top = modal_y;
+            let body_x = modal_x + nav_w;
+            let body_w = modal_w - nav_w;
+            let body_ht = modal_h;
+
+            // Dimmed backdrop scrim (click outside closes)
+            {
+                let dl = ui.draw_list_mut();
+                dl.rect(screen, with_alpha(Color::rgba(0, 0, 0, 255), 0.62 * st_e));
+                // Settings sidebar surface (slightly lighter)
+                dl.round_rect(
+                    modal_rect,
+                    12.0,
+                    with_alpha(Color::rgba(24, 24, 24, 255), st_e),
+                );
+                // Settings main pane surface (slightly darker, no separating line)
+                dl.round_rect_corners(
+                    Rect::new(body_x, modal_y, body_w, modal_h),
+                    [0.0, 12.0, 12.0, 0.0],
+                    with_alpha(Color::rgba(16, 16, 16, 255), st_e),
+                );
+                dl.round_ring(
+                    modal_rect,
+                    12.0,
+                    1.0,
+                    with_alpha(Color::rgba(46, 46, 46, 255), st_e),
+                );
+            }
+
+            // Click outside Settings modal closes it (only when Add provider popup is closed)
+            let inp = ui.input();
+            if self.show_settings
+                && !self.show_add_provider
+                && inp.mouse_pressed
+                && !rect_contains(modal_rect, inp.mouse)
+            {
+                self.show_settings = false;
+            }
+
+            // Left tab navigation (Skills & MCP hidden from Settings until post-alpha)
+            if self.settings_tab > 1 {
+                self.settings_tab = 0;
+            }
+            let tabs: [(usize, &str, Icon); 2] = [
+                (0, "General", Icon::Sliders),
+                (1, "Providers", Icon::Grid),
+            ];
+            let mut ty = modal_y + 14.0;
+            for (ti, tname, ticon) in tabs {
+                let tr = Rect::new(modal_x + 10.0, ty, nav_w - 20.0, 32.0);
+                let hit = hit_rect(ui, tr);
+                if self.show_settings && hit.hovered {
+                    pointer_cursor = true;
+                }
+                let active = self.settings_tab == ti;
+                let hov = self.anim_hover(
+                    &format!("stab_{ti}"),
+                    self.show_settings && hit.hovered,
+                    dt,
+                    &mut animating,
+                );
+                {
+                    let dl = ui.draw_list_mut();
+                    if active {
+                        dl.round_rect(
+                            tr,
+                            7.0,
+                            with_alpha(Color::rgba(36, 36, 36, 255), st_e),
+                        );
+                    } else if hov > 0.005 {
+                        dl.round_rect(tr, 7.0, with_alpha(BG_HOVER, hov * st_e));
+                    }
+                }
+                let fg = with_alpha(
+                    if active {
+                        FG_TEXT
+                    } else {
+                        lerp_color(FG_DIM, FG_TEXT, hov)
+                    },
+                    st_e,
+                );
+                ui.icon_fit(
+                    Rect::new(tr.x + 8.0, tr.y, 18.0, tr.h),
+                    ticon,
+                    14,
+                    fg,
+                    IconFit::Grid,
+                );
+                ui.layout_root(
+                    Rect::new(tr.x + 32.0, tr.y, tr.w - 40.0, tr.h),
+                    Style::row().fill().align(Align::Center),
+                    |ui| {
+                        ui.add(Text::new(tname).role(TypeRole::Body).color(fg));
+                    },
+                );
+                if self.show_settings && hit.clicked {
+                    self.settings_tab = ti;
+                }
+                ty += 36.0;
+            }
+
+            // Tab body (no header bar or X button; click outside closes)
+            if st_e > 0.35 {
+                let pad = 20.0;
+                let content_rect = Rect::new(
+                    body_x + pad,
+                    body_top + pad,
+                    body_w - pad * 2.0,
+                    body_ht - pad * 2.0,
+                );
+
+                match self.settings_tab {
+                    0 => {
+                        // General tab (clean minimal card with header inside)
+                        let card_rect = Rect::new(content_rect.x, content_rect.y, content_rect.w, 86.0);
+                        {
+                            let dl = ui.draw_list_mut();
+                            dl.round_rect(card_rect, 10.0, Color::rgba(26, 26, 26, 255));
+                            dl.round_ring(card_rect, 10.0, 1.0, Color::rgba(40, 40, 40, 255));
+                        }
+                        ui.layout_root(card_rect, Style::column().fill().pad(16.0).gap(6.0), |ui| {
+                            ui.add(Text::new("General").role(TypeRole::Heading).color(FG_TEXT));
+                            ui.add(
+                                Text::new("Providers are managed under the Providers tab.")
+                                    .role(TypeRole::Body)
+                                    .color(FG_MUTED),
+                            );
+                        });
+                    }
+                    1 => {
+                        // Providers tab: two-pane master/detail inside one clean card
+                        let list_w = 216.0;
+                        let detail_x = content_rect.x + list_w;
+                        let detail_w = content_rect.w - list_w;
+                        {
+                            let dl = ui.draw_list_mut();
+                            dl.round_rect(content_rect, 10.0, Color::rgba(26, 26, 26, 255));
+                            dl.round_ring(content_rect, 10.0, 1.0, Color::rgba(40, 40, 40, 255));
+                            dl.rect(
+                                Rect::new(detail_x, content_rect.y + 1.0, 1.0, content_rect.h - 2.0),
+                                Color::rgba(38, 38, 38, 255),
+                            );
+                        }
+
+                        // Left list inside card ("Providers" header inside)
+                        ui.layout_root(
+                            Rect::new(content_rect.x + 14.0, content_rect.y + 14.0, list_w - 28.0, 24.0),
+                            Style::row().fill().align(Align::Center),
+                            |ui| {
+                                ui.add(Text::new("Providers").role(TypeRole::Heading).color(FG_TEXT));
+                            },
+                        );
+
+                        let mut py = content_rect.y + 46.0;
+                        // Permanent built-in "Blackwall" local provider row at the top
+                        {
+                            let pr = Rect::new(content_rect.x + 8.0, py, list_w - 16.0, 36.0);
+                            let hit = hit_rect(ui, pr);
+                            if hit.hovered {
+                                pointer_cursor = true;
+                            }
+                            let active = self.settings_prov_sel == Some(usize::MAX);
+                            let hov = self.anim_hover("sprov_builtin", hit.hovered, dt, &mut animating);
+                            {
+                                let dl = ui.draw_list_mut();
+                                if active {
+                                    dl.round_rect(pr, 7.0, Color::rgba(38, 38, 38, 255));
+                                } else if hov > 0.005 {
+                                    dl.round_rect(pr, 7.0, with_alpha(BG_HOVER, hov));
+                                }
+                                if let Some(b) = self.brands.as_ref() {
+                                    let alpha = if active { 255 } else { (205.0 + 50.0 * hov).round() as u8 };
+                                    b.draw_ui(
+                                        dl,
+                                        &b.blackwall,
+                                        Rect::new(pr.x + 6.0, pr.y, 22.0, pr.h),
+                                        22.0,
+                                        Color::rgba(255, 255, 255, alpha),
+                                    );
+                                }
+                            }
+                            ui.layout_root(
+                                Rect::new(pr.x + 32.0, pr.y, pr.w - 52.0, pr.h),
+                                Style::row().fill().align(Align::Center),
+                                |ui| {
+                                    ui.add(Text::new("Blackwall").role(TypeRole::Body).color(
+                                        if active { FG_TEXT } else { lerp_color(FG_DIM, FG_TEXT, hov) },
+                                    ));
+                                },
+                            );
+                            if hit.clicked {
+                                self.settings_prov_sel = Some(usize::MAX);
+                                self.settings_note.clear();
+                            }
+                            py += 40.0;
+                        }
+
+                        for i in 0..self.config.providers.len() {
+                            if self.config.providers[i].display_name
+                                == crate::builtin::BUILTIN_PROVIDER_NAME
+                            {
+                                continue;
+                            }
+                            if py + 38.0 > content_rect.y + content_rect.h - 46.0 {
+                                break;
+                            }
+                            let (pname, pbrand) = {
+                                let p = &self.config.providers[i];
+                                (
+                                    p.display_name.clone(),
+                                    ModelBrand::detect_provider(&p.display_name, &p.base_url),
+                                )
+                            };
+                            let pr = Rect::new(content_rect.x + 8.0, py, list_w - 16.0, 36.0);
+                            let hit = hit_rect(ui, pr);
+                            if hit.hovered {
+                                pointer_cursor = true;
+                            }
+                            let active = self.settings_prov_sel == Some(i);
+                            let hov = self.anim_hover(&format!("sprov_{i}"), hit.hovered, dt, &mut animating);
+                            {
+                                let dl = ui.draw_list_mut();
+                                if active {
+                                    dl.round_rect(pr, 7.0, Color::rgba(38, 38, 38, 255));
+                                } else if hov > 0.005 {
+                                    dl.round_rect(pr, 7.0, with_alpha(BG_HOVER, hov));
+                                }
+                                let ic_r = Rect::new(pr.x + 8.0, pr.y, 18.0, pr.h);
+                                if let (Some(brands), Some(b)) = (self.brands.as_ref(), pbrand) {
+                                    brands.draw(
+                                        dl,
+                                        b,
+                                        ic_r,
+                                        if active { FG_TEXT } else { lerp_color(FG_DIM, FG_TEXT, hov) },
+                                    );
+                                }
+                            }
+                            if pbrand.is_none() {
+                                ui.icon_fit(
+                                    Rect::new(pr.x + 8.0, pr.y, 18.0, pr.h),
+                                    Icon::Box,
+                                    14,
+                                    if active { FG_TEXT } else { FG_DIM },
+                                    IconFit::Grid,
+                                );
+                            }
+                            ui.layout_root(
+                                Rect::new(pr.x + 32.0, pr.y, pr.w - 40.0, pr.h),
+                                Style::row().fill().align(Align::Center),
+                                |ui| {
+                                    ui.add(Text::new(&pname).role(TypeRole::Body).color(
+                                        if active { FG_TEXT } else { lerp_color(FG_DIM, FG_TEXT, hov) },
+                                    ));
+                                },
+                            );
+                            if hit.clicked {
+                                self.settings_prov_sel = Some(i);
+                                self.settings_note.clear();
+                            }
+                            py += 40.0;
+                        }
+
+                        // "+ Add provider" row at bottom of left column
+                        let add_r = Rect::new(
+                            content_rect.x + 8.0,
+                            content_rect.y + content_rect.h - 42.0,
+                            list_w - 16.0,
+                            34.0,
+                        );
+                        let add_hit = hit_rect(ui, add_r);
+                        if add_hit.hovered {
+                            pointer_cursor = true;
+                        }
+                        let add_active = self.show_add_provider;
+                        let add_hov = self.anim_hover("sprov_add", add_hit.hovered, dt, &mut animating);
+                        {
+                            let dl = ui.draw_list_mut();
+                            if add_active {
+                                dl.round_rect(add_r, 7.0, Color::rgba(38, 38, 38, 255));
+                            } else if add_hov > 0.005 {
+                                dl.round_rect(add_r, 7.0, with_alpha(BG_HOVER, add_hov));
+                            }
+                        }
+                        ui.icon_fit(
+                            Rect::new(add_r.x + 8.0, add_r.y, 18.0, add_r.h),
+                            Icon::Plus,
+                            14,
+                            if add_active { FG_TEXT } else { lerp_color(FG_DIM, FG_TEXT, add_hov) },
+                            IconFit::Grid,
+                        );
+                        ui.layout_root(
+                            Rect::new(add_r.x + 32.0, add_r.y, add_r.w - 40.0, add_r.h),
+                            Style::row().fill().align(Align::Center),
+                            |ui| {
+                                ui.add(Text::new("Add provider").role(TypeRole::Body).color(
+                                    if add_active { FG_TEXT } else { lerp_color(FG_DIM, FG_TEXT, add_hov) },
+                                ));
+                            },
+                        );
+                        if add_hit.clicked {
+                            self.show_add_provider = true;
+                            self.settings_note.clear();
+                        }
+
+                        // Right detail pane
+                        let det_rect = Rect::new(
+                            detail_x + 18.0,
+                            content_rect.y + 16.0,
+                            detail_w - 36.0,
+                            content_rect.h - 32.0,
+                        );
+                        if self.settings_prov_sel == Some(usize::MAX) {
+                            // Built-in "Blackwall" local provider detail view
+                            let hdr_y = det_rect.y;
+                            {
+                                let dl = ui.draw_list_mut();
+                                if let Some(b) = self.brands.as_ref() {
+                                    b.draw_ui(
+                                        dl,
+                                        &b.blackwall,
+                                        Rect::new(det_rect.x - 2.0, hdr_y, 28.0, 28.0),
+                                        28.0,
+                                        Color::WHITE,
+                                    );
+                                }
+                            }
+                            ui.layout_root(
+                                Rect::new(det_rect.x + 28.0, hdr_y, det_rect.w - 28.0, 28.0),
+                                Style::row().fill().align(Align::Center),
+                                |ui| {
+                                    ui.add(Text::new("Blackwall").role(TypeRole::Heading).color(FG_TEXT));
+                                },
+                            );
+
+                            let mut my = hdr_y + 44.0;
+                            {
+                                let dl = ui.draw_list_mut();
+                                if let Some(b) = self.brands.as_ref() {
+                                    b.draw_ui(dl, &b.cpu, Rect::new(det_rect.x, my, 14.0, 20.0), 13.0, FG_MUTED);
+                                }
+                            }
+                            ui.layout_root(
+                                Rect::new(det_rect.x + 20.0, my, det_rect.w - 20.0, 20.0),
+                                Style::row().fill().align(Align::Center),
+                                |ui| {
+                                    ui.add(Text::new("Models").role(TypeRole::Caption).color(FG_MUTED));
+                                },
+                            );
+                            my += 26.0;
+
+                            let bi_h = 52.0;
+                            let bi_rect = Rect::new(det_rect.x, my, det_rect.w, bi_h);
+                            {
+                                let dl = ui.draw_list_mut();
+                                dl.round_rect(bi_rect, 10.0, Color::rgba(32, 32, 32, 255));
+                                if let Some(b) = self.brands.as_ref() {
+                                    b.draw(
+                                        dl,
+                                        crate::ui::icons::ModelBrand::Nvidia,
+                                        Rect::new(bi_rect.x + 14.0, bi_rect.y, 18.0, bi_h),
+                                        FG_TEXT,
+                                    );
+                                }
+                            }
+                            ui.layout_root(
+                                Rect::new(bi_rect.x + 38.0, bi_rect.y, bi_rect.w - 154.0, bi_h),
+                                Style::row().fill().align(Align::Center),
+                                |ui| {
+                                    ui.add(
+                                        Text::new("Nemotron 3.5 Bolt E2B")
+                                            .role(TypeRole::Body)
+                                            .color(FG_TEXT),
+                                    );
+                                },
+                            );
+                            match &builtin_st {
+                                crate::builtin::BuiltinStatus::NotInstalled => {
+                                    let btn_r = Rect::new(
+                                        bi_rect.x + bi_rect.w - 102.0,
+                                        bi_rect.y + 11.0,
+                                        88.0,
+                                        30.0,
+                                    );
+                                    let bh = hit_rect(ui, btn_r);
+                                    if bh.hovered {
+                                        pointer_cursor = true;
+                                    }
+                                    let hv = self.anim_hover("bi_dl", bh.hovered, dt, &mut animating);
+                                    {
+                                        let dl = ui.draw_list_mut();
+                                        dl.round_rect(
+                                            btn_r,
+                                            7.0,
+                                            lerp_color(ACCENT_WHITE, Color::rgba(218, 218, 218, 255), hv),
+                                        );
+                                    }
+                                    ui.layout_root(
+                                        btn_r,
+                                        Style::row().fill().align(Align::Center).justify(Justify::Center),
+                                        |ui| {
+                                            ui.add(Text::new("Download").role(TypeRole::Body).color(ACCENT_INK));
+                                        },
+                                    );
+                                    if bh.clicked {
+                                        crate::builtin::start_download();
+                                        animating = true;
+                                    }
+                                }
+                                crate::builtin::BuiltinStatus::Downloading {
+                                    done_bytes,
+                                    total_bytes,
+                                } => {
+                                    let pct_txt = if *total_bytes > 0 {
+                                        format!(
+                                            "{:.0} / {:.0} MB",
+                                            *done_bytes as f64 / (1024.0 * 1024.0),
+                                            *total_bytes as f64 / (1024.0 * 1024.0)
+                                        )
+                                    } else {
+                                        String::new()
+                                    };
+                                    let bar_r = Rect::new(bi_rect.x + 14.0, bi_rect.y + bi_h - 6.0, bi_rect.w - 28.0, 3.0);
+                                    {
+                                        let dl = ui.draw_list_mut();
+                                        dl.round_rect(bar_r, 1.5, Color::rgba(50, 50, 50, 255));
+                                        dl.push_clip(bar_r);
+                                        if *total_bytes > 0 {
+                                            let target = (*done_bytes as f32 / *total_bytes as f32).clamp(0.0, 1.0);
+                                            if target < self.builtin_dl_frac - 0.15 {
+                                                // New download stage started — reset cleanly from 0
+                                                self.builtin_dl_frac = 0.0;
+                                            }
+                                            let alpha = 1.0 - (-8.5 * dt.max(0.001)).exp();
+                                            self.builtin_dl_frac += (target - self.builtin_dl_frac) * alpha;
+                                            let fill_w = (bar_r.w * self.builtin_dl_frac.clamp(0.0, 1.0)).max(if target > 0.0 { 4.0 } else { 0.0 });
+                                            if fill_w > 0.5 {
+                                                dl.round_rect(
+                                                    Rect::new(bar_r.x, bar_r.y, fill_w, bar_r.h),
+                                                    1.5,
+                                                    ACCENT_WHITE,
+                                                );
+                                            }
+                                        } else {
+                                            // Indeterminate clean gliding bar (e.g. resolving / extracting)
+                                            let seg_w = (bar_r.w * 0.24).max(32.0);
+                                            let cycle = (self.pulse_phase / (std::f32::consts::TAU * 0.7)).rem_euclid(1.0);
+                                            let eased = icons::ease_in_out_cubic(cycle);
+                                            let sx = bar_r.x - seg_w + (bar_r.w + seg_w) * eased;
+                                            dl.round_rect(
+                                                Rect::new(sx, bar_r.y, seg_w, bar_r.h),
+                                                1.5,
+                                                ACCENT_WHITE,
+                                            );
+                                        }
+                                        dl.pop_clip();
+                                    }
+                                    animating = true;
+                                    let cancel_r = Rect::new(
+                                        bi_rect.x + bi_rect.w - 36.0,
+                                        bi_rect.y + 11.0,
+                                        24.0,
+                                        26.0,
+                                    );
+                                    let ch = hit_rect(ui, cancel_r);
+                                    if ch.hovered {
+                                        pointer_cursor = true;
+                                    }
+                                    let cv = self.anim_hover("bi_cancel", ch.hovered, dt, &mut animating);
+                                    ui.layout_root(
+                                        Rect::new(bi_rect.x + 14.0, bi_rect.y + 10.0, bi_rect.w - 56.0, 28.0),
+                                        Style::row().fill().align(Align::Center).justify(Justify::End),
+                                        |ui| {
+                                            ui.add(Text::new(&pct_txt).role(TypeRole::Caption).color(FG_DIM));
+                                        },
+                                    );
+                                    ui.icon_fit(
+                                        cancel_r,
+                                        Icon::Close,
+                                        13,
+                                        lerp_color(FG_MUTED, FG_TEXT, cv),
+                                        IconFit::Grid,
+                                    );
+                                    if ch.clicked {
+                                        crate::builtin::cancel_download();
+                                        self.builtin_dl_frac = 0.0;
+                                    }
+                                }
+                                crate::builtin::BuiltinStatus::Starting => {
+                                    ui.layout_root(
+                                        Rect::new(bi_rect.x + bi_rect.w - 96.0, bi_rect.y + 11.0, 82.0, 30.0),
+                                        Style::row().fill().align(Align::Center).justify(Justify::End),
+                                        |ui| {
+                                            ui.add(Text::new("Loading…").role(TypeRole::Caption).color(FG_DIM));
+                                        },
+                                    );
+                                }
+                                crate::builtin::BuiltinStatus::Ready
+                                | crate::builtin::BuiltinStatus::Running => {
+                                    let is_run = matches!(builtin_st, crate::builtin::BuiltinStatus::Running);
+                                    let btn_r = Rect::new(
+                                        bi_rect.x + bi_rect.w - 112.0,
+                                        bi_rect.y + 11.0,
+                                        68.0,
+                                        30.0,
+                                    );
+                                    let del_r = Rect::new(
+                                        bi_rect.x + bi_rect.w - 38.0,
+                                        bi_rect.y + 11.0,
+                                        26.0,
+                                        30.0,
+                                    );
+                                    let bh = hit_rect(ui, btn_r);
+                                    let dh = hit_rect(ui, del_r);
+                                    if bh.hovered || dh.hovered {
+                                        pointer_cursor = true;
+                                    }
+                                    let hv = self.anim_hover("bi_run", bh.hovered, dt, &mut animating);
+                                    let dv = self.anim_hover("bi_del", dh.hovered, dt, &mut animating);
+                                    {
+                                        let dl = ui.draw_list_mut();
+                                        dl.round_rect(
+                                            btn_r,
+                                            7.0,
+                                            lerp_color(Color::rgba(46, 46, 46, 255), Color::rgba(62, 62, 62, 255), hv),
+                                        );
+                                        if let Some(b) = self.brands.as_ref() {
+                                            b.draw_ui(
+                                                dl,
+                                                &b.trash,
+                                                del_r,
+                                                14.0,
+                                                lerp_color(FG_MUTED, COLOR_ERR_TEXT, dv),
+                                            );
+                                        }
+                                    }
+                                    ui.layout_root(
+                                        btn_r,
+                                        Style::row().fill().align(Align::Center).justify(Justify::Center),
+                                        |ui| {
+                                            ui.add(
+                                                Text::new(if is_run { "Unload" } else { "Load" })
+                                                    .role(TypeRole::Body)
+                                                    .color(FG_TEXT),
+                                            );
+                                        },
+                                    );
+                                    if bh.clicked {
+                                        if is_run {
+                                            crate::builtin::stop();
+                                        } else {
+                                            std::thread::spawn(|| {
+                                                let _ = crate::builtin::ensure_running();
+                                            });
+                                            animating = true;
+                                        }
+                                    } else if dh.clicked {
+                                        if crate::builtin::remove_files().is_ok() {
+                                            self.config.providers.retain(|p| {
+                                                p.display_name != crate::builtin::BUILTIN_PROVIDER_NAME
+                                            });
+                                            if self.selected_provider >= self.config.providers.len() {
+                                                self.selected_provider = 0;
+                                                self.selected_model = 0;
+                                            }
+                                            let _ = self.config.save();
+                                        }
+                                        animating = true;
+                                    }
+                                }
+                                crate::builtin::BuiltinStatus::Error(err) => {
+                                    let has_files = crate::builtin::is_model_downloaded();
+                                    let btn_r = Rect::new(
+                                        bi_rect.x + bi_rect.w - if has_files { 112.0 } else { 84.0 },
+                                        bi_rect.y + 11.0,
+                                        if has_files { 68.0 } else { 70.0 },
+                                        30.0,
+                                    );
+                                    let del_r = Rect::new(
+                                        bi_rect.x + bi_rect.w - 38.0,
+                                        bi_rect.y + 11.0,
+                                        26.0,
+                                        30.0,
+                                    );
+                                    let bh = hit_rect(ui, btn_r);
+                                    let dh = has_files.then(|| hit_rect(ui, del_r));
+                                    if bh.hovered || dh.as_ref().is_some_and(|d| d.hovered) {
+                                        pointer_cursor = true;
+                                    }
+                                    let hv = self.anim_hover("bi_retry", bh.hovered, dt, &mut animating);
+                                    let dv = self.anim_hover(
+                                        "bi_err_del",
+                                        dh.as_ref().is_some_and(|d| d.hovered),
+                                        dt,
+                                        &mut animating,
+                                    );
+                                    {
+                                        let dl = ui.draw_list_mut();
+                                        dl.round_rect(
+                                            btn_r,
+                                            7.0,
+                                            lerp_color(Color::rgba(46, 46, 46, 255), Color::rgba(62, 62, 62, 255), hv),
+                                        );
+                                        if has_files
+                                            && let Some(b) = self.brands.as_ref() {
+                                                b.draw_ui(
+                                                    dl,
+                                                    &b.trash,
+                                                    del_r,
+                                                    14.0,
+                                                    lerp_color(FG_MUTED, COLOR_ERR_TEXT, dv),
+                                                );
+                                            }
+                                    }
+                                    ui.layout_root(
+                                        btn_r,
+                                        Style::row().fill().align(Align::Center).justify(Justify::Center),
+                                        |ui| {
+                                            ui.add(Text::new("Retry").role(TypeRole::Body).color(FG_TEXT));
+                                        },
+                                    );
+                                    ui.layout_root(
+                                        Rect::new(bi_rect.x + 14.0, bi_rect.y + bi_h + 6.0, bi_rect.w - 28.0, 20.0),
+                                        Style::row().fill().align(Align::Center),
+                                        |ui| {
+                                            ui.add(Text::new(err).role(TypeRole::Caption).color(COLOR_ERR_TEXT));
+                                        },
+                                    );
+                                    if bh.clicked {
+                                        crate::builtin::start_download();
+                                        animating = true;
+                                    } else if dh.is_some_and(|d| d.clicked) {
+                                        if crate::builtin::remove_files().is_ok() {
+                                            self.config.providers.retain(|p| {
+                                                p.display_name != crate::builtin::BUILTIN_PROVIDER_NAME
+                                            });
+                                            if self.selected_provider >= self.config.providers.len() {
+                                                self.selected_provider = 0;
+                                                self.selected_model = 0;
+                                            }
+                                            let _ = self.config.save();
+                                        }
+                                        animating = true;
+                                    }
+                                }
+                            }
+                        } else if let Some(sel) = self.settings_prov_sel.filter(|&i| {
+                            self.config
+                                .providers
+                                .get(i)
+                                .map(|p| p.display_name != crate::builtin::BUILTIN_PROVIDER_NAME)
+                                .unwrap_or(false)
+                        }) {
+                            let p_name = self.config.providers[sel].display_name.clone();
+                            let p_url_before = self.config.providers[sel].base_url.clone();
+                            let p_brand = ModelBrand::detect_provider(&p_name, &p_url_before);
+                            let p_models: Vec<ModelRow> = self.config.providers[sel]
+                                .models
+                                .iter()
+                                .enumerate()
+                                .map(|(mi, m)| {
+                                    let lbl = m.display_name.clone().unwrap_or_else(|| m.id.clone());
+                                    // Origin lab only, not the provider's brand.
+                                    let mb = ModelBrand::detect(&m.id, m.display_name.as_deref());
+                                    (mi, lbl, mb, m.enabled)
+                                })
+                                .collect();
+                            let mut do_remove = false;
+                            let mut toggle_model: Option<usize> = None;
+
+                            // Header row with provider brand icon + name + trash icon button
+                            let hdr_y = det_rect.y;
+                            let hdr_ic = Rect::new(det_rect.x, hdr_y + 2.0, 20.0, 24.0);
+                            let rem_rect = Rect::new(det_rect.x + det_rect.w - 28.0, hdr_y, 28.0, 28.0);
+                            let rem_hit = hit_rect(ui, rem_rect);
+                            if rem_hit.hovered {
+                                pointer_cursor = true;
+                            }
+                            let rem_hov = self.anim_hover("prov_rem_ic", rem_hit.hovered, dt, &mut animating);
+                            {
+                                let dl = ui.draw_list_mut();
+                                if let (Some(brands), Some(b)) = (self.brands.as_ref(), p_brand) {
+                                    brands.draw(dl, b, hdr_ic, FG_TEXT);
+                                }
+                                if let Some(b) = self.brands.as_ref() {
+                                    b.draw_ui(
+                                        dl,
+                                        &b.trash,
+                                        rem_rect,
+                                        15.0,
+                                        lerp_color(FG_MUTED, COLOR_ERR_TEXT, rem_hov),
+                                    );
+                                }
+                            }
+                            if p_brand.is_none() {
+                                ui.icon_fit(hdr_ic, Icon::Box, 16, FG_TEXT, IconFit::Grid);
+                            }
+                            if rem_hit.clicked {
+                                do_remove = true;
+                            }
+                            ui.layout_root(
+                                Rect::new(det_rect.x + 28.0, hdr_y, det_rect.w - 64.0, 28.0),
+                                Style::row().fill().align(Align::Center),
+                                |ui| {
+                                    ui.add(Text::new(&p_name).role(TypeRole::Heading).color(FG_TEXT));
+                                },
+                            );
+
+                            // Base URL section (editable directly in place, zero extra container visuals)
+                            {
+                                let dl = ui.draw_list_mut();
+                                if let Some(b) = self.brands.as_ref() {
+                                    b.draw_ui(dl, &b.globe, Rect::new(det_rect.x, hdr_y + 42.0, 14.0, 16.0), 13.0, FG_MUTED);
+                                }
+                            }
+                            ui.layout_root(
+                                Rect::new(det_rect.x + 20.0, hdr_y + 42.0, det_rect.w - 20.0, 16.0),
+                                Style::row().fill().align(Align::Center),
+                                |ui| {
+                                    ui.add(Text::new("Base URL").role(TypeRole::Caption).color(FG_MUTED));
+                                },
+                            );
+                            let mut bare_url_style = Self::seamless_field_style(ui);
+                            bare_url_style.text_inset = 0.0;
+                            bare_url_style.caret_inset = 0.0;
+                            bare_url_style.text = FG_DIM;
+                            let url_rect = Rect::new(det_rect.x, hdr_y + 62.0, det_rect.w, 22.0);
+                            ui.text_field(
+                                "##prov_baseurl",
+                                url_rect,
+                                &mut self.config.providers[sel].base_url,
+                                bare_url_style,
+                            );
+                            if self.config.providers[sel].base_url != p_url_before {
+                                let _ = self.config.save();
+                            }
+
+                            // Models section: Enabled up top, Disabled below, each with a toggle switch
+                            let mut my = hdr_y + 98.0;
+                            let enabled_models: Vec<_> =
+                                p_models.iter().filter(|m| m.3).collect();
+                            let disabled_models: Vec<_> =
+                                p_models.iter().filter(|m| !m.3).collect();
+                            if p_models.is_empty() {
+                                {
+                                    let dl = ui.draw_list_mut();
+                                    if let Some(b) = self.brands.as_ref() {
+                                        b.draw_ui(dl, &b.cpu, Rect::new(det_rect.x, my, 14.0, 20.0), 13.0, FG_MUTED);
+                                    }
+                                }
+                                ui.layout_root(
+                                    Rect::new(det_rect.x + 20.0, my, det_rect.w - 20.0, 20.0),
+                                    Style::row().fill().align(Align::Center),
+                                    |ui| {
+                                        ui.add(Text::new("Models").role(TypeRole::Caption).color(FG_MUTED));
+                                    },
+                                );
+                                my += 26.0;
+                                ui.layout_root(
+                                    Rect::new(det_rect.x, my, det_rect.w, 26.0),
+                                    Style::row().fill().align(Align::Center),
+                                    |ui| {
+                                        ui.add(Text::new("No models configured").role(TypeRole::Body).color(FG_MUTED));
+                                    },
+                                );
+                            } else {
+                                let max_my = det_rect.y + det_rect.h - 32.0;
+                                let groups: [(&str, &Vec<&ModelRow>); 2] = [
+                                    ("Enabled", &enabled_models),
+                                    ("Disabled", &disabled_models),
+                                ];
+                                for (g_label, list) in groups {
+                                    if list.is_empty() || my > max_my {
+                                        continue;
+                                    }
+                                    {
+                                        let dl = ui.draw_list_mut();
+                                        if let Some(b) = self.brands.as_ref() {
+                                            b.draw_ui(dl, &b.cpu, Rect::new(det_rect.x, my, 14.0, 20.0), 13.0, FG_MUTED);
+                                        }
+                                    }
+                                    ui.layout_root(
+                                        Rect::new(det_rect.x + 20.0, my, det_rect.w - 20.0, 20.0),
+                                        Style::row().fill().align(Align::Center),
+                                        |ui| {
+                                            ui.add(Text::new(g_label).role(TypeRole::Caption).color(FG_MUTED));
+                                        },
+                                    );
+                                    my += 24.0;
+                                    for &(mi, ref mn, mb, is_en) in list.iter().copied() {
+                                        if my > max_my {
+                                            break;
+                                        }
+                                        let row_r = Rect::new(det_rect.x, my, det_rect.w, 30.0);
+                                        let ic_r = Rect::new(row_r.x, row_r.y, 20.0, row_r.h);
+                                        let sw_r = Rect::new(row_r.x + row_r.w - 32.0, row_r.y + 6.0, 32.0, 18.0);
+                                        let sw_hit = hit_rect(ui, sw_r);
+                                        if sw_hit.hovered {
+                                            pointer_cursor = true;
+                                        }
+                                        let sw_t = self.anim_hover(
+                                            &format!("mtog_{sel}_{mi}"),
+                                            is_en,
+                                            dt,
+                                            &mut animating,
+                                        );
+                                        let track_c = lerp_color(
+                                            Color::rgba(52, 52, 52, 255),
+                                            Color::rgba(232, 232, 232, 255),
+                                            sw_t,
+                                        );
+                                        let knob_c = lerp_color(
+                                            Color::rgba(160, 160, 160, 255),
+                                            Color::rgba(18, 18, 18, 255),
+                                            sw_t,
+                                        );
+                                        let knob_cx = sw_r.x + 9.0 + sw_t * 14.0;
+                                        {
+                                            let dl = ui.draw_list_mut();
+                                            dl.round_rect(
+                                                Rect::new(row_r.x - 6.0, row_r.y, row_r.w + 12.0, row_r.h),
+                                                7.0,
+                                                Color::rgba(32, 32, 32, 255),
+                                            );
+                                            if let (Some(brands), Some(b)) = (self.brands.as_ref(), mb) {
+                                                brands.draw(
+                                                    dl,
+                                                    b,
+                                                    ic_r,
+                                                    if is_en { FG_TEXT } else { FG_MUTED },
+                                                );
+                                            }
+                                            dl.round_rect(sw_r, 9.0, track_c);
+                                            dl.circle((knob_cx, sw_r.y + 9.0), 6.5, knob_c, 16);
+                                        }
+                                        if mb.is_none() {
+                                            ui.icon_fit(
+                                                ic_r,
+                                                Icon::Box,
+                                                14,
+                                                if is_en { FG_DIM } else { FG_MUTED },
+                                                IconFit::Grid,
+                                            );
+                                        }
+                                        ui.layout_root(
+                                            Rect::new(row_r.x + 26.0, row_r.y, row_r.w - 66.0, row_r.h),
+                                            Style::row().fill().align(Align::Center),
+                                            |ui| {
+                                                ui.add(
+                                                    Text::new(mn).role(TypeRole::Body).color(
+                                                        if is_en { FG_TEXT } else { FG_MUTED },
+                                                    ),
+                                                );
+                                            },
+                                        );
+                                        if sw_hit.clicked {
+                                            toggle_model = Some(mi);
+                                        }
+                                        my += 35.0;
+                                    }
+                                    my += 8.0;
+                                }
+                            }
+                            if let Some(mi) = toggle_model
+                                && let Some(m) = self.config.providers[sel].models.get_mut(mi) {
+                                    m.enabled = !m.enabled;
+                                    let _ = self.config.save();
+                                }
+                            if do_remove {
+                                self.config.providers.remove(sel);
+                                if self.selected_provider >= self.config.providers.len() {
+                                    self.selected_provider = 0;
+                                }
+                                self.settings_prov_sel = self
+                                    .config
+                                    .providers
+                                    .iter()
+                                    .enumerate()
+                                    .find(|(_, p)| p.display_name != crate::builtin::BUILTIN_PROVIDER_NAME)
+                                    .map(|(i, _)| i);
+                                let _ = self.config.save();
+                            }
+                        } else {
+                            ui.layout_root(det_rect, Style::column().fill().align(Align::Center).justify(Justify::Center), |ui| {
+                                ui.add(
+                                    Text::new("Select or add a provider")
+                                        .role(TypeRole::Body)
+                                        .color(FG_MUTED),
+                                );
+                            });
+                        }
+                    }
+                    _ => {
+                        // Skills & MCP tab: two clean cards with headers inside
+                        let skills_h = 112.0;
+                        let card1 = Rect::new(content_rect.x, content_rect.y, content_rect.w, skills_h);
+                        let card2 = Rect::new(
+                            content_rect.x,
+                            content_rect.y + skills_h + 14.0,
+                            content_rect.w,
+                            (content_rect.h - skills_h - 14.0).max(112.0),
+                        );
+                        {
+                            let dl = ui.draw_list_mut();
+                            for c in [card1, card2] {
+                                dl.round_rect(c, 10.0, Color::rgba(26, 26, 26, 255));
+                                dl.round_ring(c, 10.0, 1.0, Color::rgba(40, 40, 40, 255));
+                            }
+                        }
+                        ui.icon_fit(
+                            Rect::new(card1.x + 14.0, card1.y + 15.0, 18.0, 22.0),
+                            Icon::Folder,
+                            15,
+                            FG_DIM,
+                            IconFit::Grid,
+                        );
+                        ui.layout_root(
+                            Rect::new(card1.x + 38.0, card1.y + 14.0, card1.w - 54.0, 24.0),
+                            Style::row().fill().align(Align::Center),
+                            |ui| {
+                                ui.add(Text::new("Skills directories").role(TypeRole::Heading).color(FG_TEXT));
+                            },
+                        );
+                        ui.layout_root(
+                            Rect::new(card1.x + 16.0, card1.y + 46.0, card1.w - 32.0, card1.h - 58.0),
+                            Style::column().fill().gap(6.0),
+                            |ui| {
+                                if self.config.skills_dirs.is_empty() {
+                                    ui.add(Text::new("None configured").role(TypeRole::Body).color(FG_MUTED));
+                                } else {
+                                    for sd in &self.config.skills_dirs {
+                                        ui.add(Text::new(sd).role(TypeRole::Body).color(FG_DIM));
+                                    }
+                                }
+                            },
+                        );
+                        ui.icon_fit(
+                            Rect::new(card2.x + 14.0, card2.y + 15.0, 18.0, 22.0),
+                            Icon::Wrench,
+                            15,
+                            FG_DIM,
+                            IconFit::Grid,
+                        );
+                        ui.layout_root(
+                            Rect::new(card2.x + 38.0, card2.y + 14.0, card2.w - 54.0, 24.0),
+                            Style::row().fill().align(Align::Center),
+                            |ui| {
+                                ui.add(Text::new("MCP servers").role(TypeRole::Heading).color(FG_TEXT));
+                            },
+                        );
+                        ui.layout_root(
+                            Rect::new(card2.x + 16.0, card2.y + 46.0, card2.w - 32.0, card2.h - 58.0),
+                            Style::column().fill().gap(6.0),
+                            |ui| {
+                                if self.config.mcp_servers.is_empty() {
+                                    ui.add(Text::new("None configured").role(TypeRole::Body).color(FG_MUTED));
+                                } else {
+                                    for srv in &self.config.mcp_servers {
+                                        let line = format!("{}  ·  {}", srv.name, srv.command);
+                                        ui.add(
+                                            Text::new(&line).role(TypeRole::Body).color(if srv.enabled {
+                                                FG_TEXT
+                                            } else {
+                                                FG_MUTED
+                                            }),
+                                        );
+                                    }
+                                }
+                            },
+                        );
+                    }
+                }
+            }
+        }
+
+        // ---------- 7. Nested Add provider popup (custom providers with live auto-detected icon) ----------
+        if self.add_prov_t > 0.01 {
+            if self.show_add_provider && !top_blocking {
+                ui.set_input_rect(Some(ap_rect));
+            }
+            let ap_e = self.add_prov_t;
+            let live_brand =
+                ModelBrand::detect_provider(&self.draft_prov_name, &self.draft_prov_url);
+            {
+                let dl = ui.draw_list_mut();
+                dl.rect(screen, with_alpha(Color::rgba(0, 0, 0, 255), 0.72 * ap_e));
+                dl.round_rect(
+                    ap_rect,
+                    12.0,
+                    with_alpha(Color::rgba(22, 22, 22, 255), ap_e),
+                );
+                dl.round_ring(
+                    ap_rect,
+                    12.0,
+                    1.0,
+                    with_alpha(Color::rgba(48, 48, 48, 255), ap_e),
+                );
+                if let (Some(brands), Some(b)) = (self.brands.as_ref(), live_brand) {
+                    brands.draw(
+                        dl,
+                        b,
+                        Rect::new(ap_rect.x + 24.0, ap_rect.y + 22.0, 22.0, 24.0),
+                        with_alpha(FG_TEXT, ap_e),
+                    );
+                }
+            }
+
+            // Click outside closes only the Add provider popup
+            let inp = ui.input();
+            if self.show_add_provider && inp.mouse_pressed && !rect_contains(ap_rect, inp.mouse) {
+                self.show_add_provider = false;
+            }
+
+            if ap_e > 0.35 {
+                let title_x = if live_brand.is_some() {
+                    ap_rect.x + 52.0
+                } else {
+                    ap_rect.x + 24.0
+                };
+                ui.layout_root(
+                    Rect::new(title_x, ap_rect.y + 18.0, ap_rect.w - (title_x - ap_rect.x) - 24.0, 32.0),
+                    Style::column().fill().justify(Justify::Center),
+                    |ui| {
+                        ui.add(Text::new("Add provider").role(TypeRole::Heading).color(FG_TEXT));
+                    },
+                );
+
+                let form_rect = Rect::new(ap_rect.x + 24.0, ap_rect.y + 62.0, ap_rect.w - 48.0, ap_rect.h - 80.0);
+                let mut cancel_ap = false;
+                let mut save_ap = false;
+                let lbl_w = 104.0;
+                let field_x = form_rect.x + lbl_w;
+                let field_w = (form_rect.w - lbl_w).max(140.0);
+                let row_h = 30.0;
+                let row_step = 40.0;
+                let mut ry = form_rect.y;
+                let fields: [(&str, &str, &str, usize); 3] = [
+                    ("Display name", "##ap_name", "e.g. OpenAI API", 0),
+                    ("Base URL", "##ap_url", "https://api.openai.com/v1", 1),
+                    ("API key", "##ap_key", "Optional", 2),
+                ];
+                for (lbl, fid, ph, idx) in fields {
+                    ui.layout_root(
+                        Rect::new(form_rect.x, ry, lbl_w - 8.0, row_h),
+                        Style::row().fill().align(Align::Center),
+                        |ui| {
+                            ui.add(Text::new(lbl).role(TypeRole::Body).color(FG_DIM));
+                        },
+                    );
+                    let f_rect = Rect::new(field_x, ry, field_w, row_h);
+                    let buf = match idx {
+                        0 => &mut self.draft_prov_name,
+                        1 => &mut self.draft_prov_url,
+                        _ => &mut self.draft_prov_key,
+                    };
+                    let tf_style = if idx == 2 {
+                        ui.theme().text_field(FontId(0)).password(true)
+                    } else {
+                        ui.theme().text_field(FontId(0))
+                    };
+                    ui.text_field_with_placeholder(
+                        fid,
+                        f_rect,
+                        buf,
+                        ph,
+                        tf_style,
+                    );
+                    ry += row_step;
+                }
+                let btn_row = Rect::new(form_rect.x, form_rect.y + form_rect.h - 32.0, form_rect.w, 32.0);
+                ui.layout_root(
+                    btn_row,
+                    Style::row()
+                        .fill()
+                        .justify(Justify::End)
+                        .align(Align::Center)
+                        .gap(8.0),
+                    |ui| {
+                        if !self.settings_note.is_empty() {
+                            ui.add(
+                                Text::new(&self.settings_note)
+                                    .role(TypeRole::Caption)
+                                    .color(COLOR_ERR_TEXT),
+                            );
+                        }
+                        if ui.add(Button::new("Cancel").variant(ButtonVariant::Ghost)).clicked {
+                            cancel_ap = true;
+                        }
+                        if ui
+                            .add(Button::new("Add provider").variant(ButtonVariant::Primary))
+                            .clicked
+                        {
+                            save_ap = true;
+                        }
+                    },
+                );
+
+                if cancel_ap {
+                    self.show_add_provider = false;
+                    self.settings_note.clear();
+                } else if save_ap {
+                    if self.draft_prov_name.trim().is_empty() || self.draft_prov_url.trim().is_empty() {
+                        self.settings_note = "Name and base URL required".into();
+                    } else {
+                        let key = if self.draft_prov_key.trim().is_empty() {
+                            None
+                        } else {
+                            Some(self.draft_prov_key.trim().to_string())
+                        };
+                        let new_prov = ProviderConfig {
+                            display_name: self.draft_prov_name.trim().to_string(),
+                            base_url: self.draft_prov_url.trim().to_string(),
+                            api_key: key,
+                            models: Vec::new(),
+                            lifecycle: None,
+                        };
+                        let url_key = new_prov.base_url.clone();
+                        let pm_arc = Arc::clone(&self.pending_models);
+                        let waker = cx.waker();
+                        let fetch_prov = new_prov.clone();
+                        std::thread::spawn(move || {
+                            if let Ok(detected) = harness::fetch_models(&fetch_prov)
+                                && !detected.is_empty() {
+                                    if let Ok(mut pm) = pm_arc.lock() {
+                                        pm.push((url_key, detected));
+                                    }
+                                    waker.wake();
+                                }
+                        });
+                        self.config.providers.push(new_prov);
+                        self.settings_prov_sel = Some(self.config.providers.len() - 1);
+                        self.draft_prov_name.clear();
+                        self.draft_prov_url.clear();
+                        self.draft_prov_key.clear();
+                        self.draft_model_id.clear();
+                        self.settings_note.clear();
+                        let _ = self.config.save();
+                        self.show_add_provider = false;
+                    }
+                }
+            }
+        }
+
+        // ---------- 7. Delete confirmation popup ----------
+        if self.confirm_delete_t > 0.01 {
+            let cd_e = self.confirm_delete_t;
+            let cd_w = 380.0;
+            let cd_h = 152.0;
+            let cd_rect = Rect::new(
+                ((screen.w - cd_w) * 0.5).round(),
+                ((screen.h - cd_h) * 0.5).round(),
+                cd_w,
+                cd_h,
+            );
+            let cd_in_rect = ui.input().mouse;
+            let inside_cd = cd_in_rect.0 >= cd_rect.x
+                && cd_in_rect.0 <= cd_rect.x + cd_rect.w
+                && cd_in_rect.1 >= cd_rect.y
+                && cd_in_rect.1 <= cd_rect.y + cd_rect.h;
+            let dismiss_cd =
+                self.confirm_delete.is_some() && ui.input().mouse_pressed && !inside_cd;
+            {
+                let dl = ui.draw_list_mut();
+                dl.rect(screen, with_alpha(Color::rgba(0, 0, 0, 255), 0.68 * cd_e));
+                dl.round_rect(cd_rect, 12.0, with_alpha(Color::rgba(24, 24, 24, 255), cd_e));
+                dl.round_ring(cd_rect, 12.0, 1.0, with_alpha(Color::rgba(46, 46, 46, 255), cd_e));
+            }
+            ui.set_input_rect(Some(cd_rect));
+            let (title_txt, sub_txt) = match self.confirm_delete.as_ref() {
+                Some(ConfirmDelete::Project { name, .. }) => (
+                    "Delete project?".to_string(),
+                    format!("“{name}” and its threads will be removed."),
+                ),
+                Some(ConfirmDelete::Thread { title, .. }) => (
+                    "Delete thread?".to_string(),
+                    format!("“{title}” will be removed permanently."),
+                ),
+                None => (String::new(), String::new()),
+            };
+            ui.layout_root(
+                Rect::new(cd_rect.x + 22.0, cd_rect.y + 20.0, cd_rect.w - 44.0, 24.0),
+                Style::row().fill().align(Align::Center),
+                |ui| {
+                    ui.add(Text::new(&title_txt).role(TypeRole::Heading).color(with_alpha(FG_TEXT, cd_e)));
+                },
+            );
+            ui.layout_root(
+                Rect::new(cd_rect.x + 22.0, cd_rect.y + 48.0, cd_rect.w - 44.0, 36.0),
+                Style::column().fill(),
+                |ui| {
+                    ui.add(Text::new(&sub_txt).role(TypeRole::Body).color(with_alpha(FG_DIM, cd_e)).wrap(true));
+                },
+            );
+            let cancel_r = Rect::new(cd_rect.x + cd_rect.w - 178.0, cd_rect.y + cd_rect.h - 48.0, 74.0, 30.0);
+            let delete_r = Rect::new(cd_rect.x + cd_rect.w - 96.0, cd_rect.y + cd_rect.h - 48.0, 74.0, 30.0);
+            let cancel_hit = hit_rect(ui, cancel_r);
+            let delete_hit = hit_rect(ui, delete_r);
+            if cancel_hit.hovered || delete_hit.hovered {
+                pointer_cursor = true;
+            }
+            let ch = self.anim_hover("cd_cancel", cancel_hit.hovered, dt, &mut animating);
+            let dh = self.anim_hover("cd_delete", delete_hit.hovered, dt, &mut animating);
+            {
+                let dl = ui.draw_list_mut();
+                dl.round_rect(
+                    cancel_r,
+                    7.0,
+                    with_alpha(lerp_color(Color::rgba(36, 36, 36, 255), Color::rgba(48, 48, 48, 255), ch), cd_e),
+                );
+                dl.round_rect(
+                    delete_r,
+                    7.0,
+                    with_alpha(lerp_color(COLOR_ERR, Color::rgba(220, 62, 46, 255), dh), cd_e),
+                );
+            }
+            ui.layout_root(cancel_r, Style::row().fill().align(Align::Center).justify(Justify::Center), |ui| {
+                ui.add(Text::new("Cancel").role(TypeRole::Body).color(with_alpha(FG_TEXT, cd_e)));
+            });
+            ui.layout_root(delete_r, Style::row().fill().align(Align::Center).justify(Justify::Center), |ui| {
+                ui.add(Text::new("Delete").role(TypeRole::Body).color(with_alpha(FG_TEXT, cd_e)));
+            });
+            if delete_hit.clicked {
+                if let Some(cd) = self.confirm_delete.take() {
+                    match cd {
+                        ConfirmDelete::Project { id, .. } => self.store.delete_project(&id),
+                        ConfirmDelete::Thread { pid, tid, title } => {
+                            let pinned = self
+                                .store
+                                .projects
+                                .iter()
+                                .find(|p| p.id == pid)
+                                .and_then(|p| p.threads.iter().find(|t| t.id == tid))
+                                .map(|t| t.pinned)
+                                .unwrap_or(false);
+                            if let Some(y) = self.thr_y_anim.remove(&tid) {
+                                self.thr_exiting.push(ExitingThread {
+                                    pid: pid.clone(),
+                                    title,
+                                    pinned,
+                                    y,
+                                    started: Instant::now(),
+                                });
+                            }
+                            self.thr_appear.remove(&tid);
+                            self.store.delete_thread(&pid, &tid);
+                            animating = true;
+                        }
+                    }
+                    let _ = self.store.save();
+                }
+            } else if cancel_hit.clicked || dismiss_cd {
+                self.confirm_delete = None;
+            }
+            ui.set_input_rect(None);
+        }
+
+        // ---------- 8. Right-click context menu (clean text UI) ----------
+        if self.context_menu_t > 0.01
+            && let Some(cm) = self.context_menu.clone() {
+                let cm_e = self.context_menu_t;
+                let mw = 148.0;
+                let mh = 72.0;
+                let mx = cm.pos.0.clamp(8.0, (screen.w - mw - 8.0).max(8.0));
+                let my = cm.pos.1.clamp(8.0, (screen.h - mh - 8.0).max(8.0));
+                let mr = Rect::new(mx.round(), my.round(), mw, mh);
+                let mouse = ui.input().mouse;
+                let inside_cm = mouse.0 >= mr.x
+                    && mouse.0 <= mr.x + mr.w
+                    && mouse.1 >= mr.y
+                    && mouse.1 <= mr.y + mr.h;
+                let dismiss_cm = ui.input().nav.cancel
+                    || (ui.input().mouse_pressed && !inside_cm);
+
+                {
+                    let dl = ui.draw_list_mut();
+                    dl.round_rect(mr, 9.0, with_alpha(Color::rgba(26, 26, 26, 255), cm_e));
+                    dl.round_ring(mr, 9.0, 1.0, with_alpha(Color::rgba(46, 46, 46, 255), cm_e));
+                }
+                ui.set_input_rect(Some(mr));
+
+                let pinned_now = match &cm.target {
+                    ContextTarget::Project { pinned, .. } => *pinned,
+                    ContextTarget::Thread { pinned, .. } => *pinned,
+                };
+                let pin_lbl = if pinned_now { "Unpin" } else { "Pin" };
+                let pin_r = Rect::new(mr.x + 6.0, mr.y + 6.0, mr.w - 12.0, 28.0);
+                let del_r = Rect::new(mr.x + 6.0, mr.y + 38.0, mr.w - 12.0, 28.0);
+                let pin_hit = hit_rect(ui, pin_r);
+                let del_hit = hit_rect(ui, del_r);
+                if pin_hit.hovered || del_hit.hovered {
+                    pointer_cursor = true;
+                }
+                let ph = self.anim_hover("cm_pin", pin_hit.hovered, dt, &mut animating);
+                let dh = self.anim_hover("cm_del", del_hit.hovered, dt, &mut animating);
+                let pin_color = lerp_color(FG_DIM, Color::rgba(74, 222, 128, 255), ph);
+                let del_color = lerp_color(FG_DIM, COLOR_ERR_TEXT, dh);
+                {
+                    let dl = ui.draw_list_mut();
+                    if ph > 0.005 {
+                        dl.round_rect(pin_r, 6.0, with_alpha(Color::rgba(28, 44, 34, 255), ph * cm_e));
+                    }
+                    if dh > 0.005 {
+                        dl.round_rect(del_r, 6.0, with_alpha(Color::rgba(52, 24, 24, 255), dh * cm_e));
+                    }
+                    if let Some(b) = self.brands.as_ref() {
+                        b.draw_ui(
+                            dl,
+                            if pinned_now { &b.pin_filled } else { &b.pin },
+                            Rect::new(pin_r.x + 8.0, pin_r.y, 16.0, pin_r.h),
+                            13.0,
+                            with_alpha(pin_color, cm_e),
+                        );
+                        b.draw_ui(
+                            dl,
+                            &b.trash,
+                            Rect::new(del_r.x + 8.0, del_r.y, 16.0, del_r.h),
+                            13.0,
+                            with_alpha(del_color, cm_e),
+                        );
+                    }
+                }
+                ui.layout_root(
+                    Rect::new(pin_r.x + 30.0, pin_r.y, pin_r.w - 36.0, pin_r.h),
+                    Style::row().fill().align(Align::Center),
+                    |ui| {
+                        ui.add(Text::new(pin_lbl).role(TypeRole::Body).color(with_alpha(pin_color, cm_e)));
+                    },
+                );
+                ui.layout_root(
+                    Rect::new(del_r.x + 30.0, del_r.y, del_r.w - 36.0, del_r.h),
+                    Style::row().fill().align(Align::Center),
+                    |ui| {
+                        ui.add(Text::new("Delete").role(TypeRole::Body).color(with_alpha(del_color, cm_e)));
+                    },
+                );
+                if pin_hit.clicked {
+                    match cm.target {
+                        ContextTarget::Project { id, .. } => self.store.toggle_pin_project(&id),
+                        ContextTarget::Thread { pid, tid, .. } => self.store.toggle_pin_thread(&pid, &tid),
+                    }
+                    let _ = self.store.save();
+                    self.context_menu = None;
+                    animating = true;
+                } else if del_hit.clicked {
+                    self.confirm_delete = Some(match cm.target {
+                        ContextTarget::Project { id, name, .. } => ConfirmDelete::Project { id, name },
+                        ContextTarget::Thread { pid, tid, title, .. } => ConfirmDelete::Thread { pid, tid, title },
+                    });
+                    self.context_menu = None;
+                    animating = true;
+                } else if dismiss_cm {
+                    self.context_menu = None;
+                }
+                ui.set_input_rect(None);
+            }
+
+        // ---------- 9. Attachment media preview popup (images, animated GIFs, silent looping videos) ----------
+        if self.preview_media_t > 0.01 {
+            if let Some(mpath) = self.preview_media.clone() {
+                let pm_e = self.preview_media_t;
+                let animated_media = icons::is_animated_media(&mpath);
+                let gpu_ctx = cx.renderer().context();
+                let (box_rect, tex_opt) = if animated_media {
+                    let need_start = self
+                        .preview_player
+                        .as_ref()
+                        .map(|(p, _, _, _, _)| p != &mpath)
+                        .unwrap_or(true);
+                    if need_start {
+                        self.preview_player = None;
+                        if let Some(player) = icons::VideoPlayer::start(&mpath) {
+                            let (iw, ih) = (player.width, player.height);
+                            let init_tex = icons::load_preview_tex(gpu_ctx, &mpath)
+                                .map(|(t, _, _)| t)
+                                .unwrap_or_else(|| {
+                                    let blank = vec![0u8; iw as usize * ih as usize * 4];
+                                    Arc::new(dream::texture::GpuTexture::from_rgba8(
+                                        gpu_ctx,
+                                        "video/blank",
+                                        &blank,
+                                        iw,
+                                        ih,
+                                        dream::texture::TextureOptions {
+                                            format: dream::texture::TextureFormat::Srgb,
+                                            sampler: dream::texture::SamplerDesc::default(),
+                                            mip_levels: Some(1),
+                                        },
+                                    ))
+                                });
+                            self.preview_player = Some((mpath.clone(), player, init_tex, iw, ih));
+                        }
+                    }
+                    if let Some((_, ref player, ref mut tex, iw, ih)) = self.preview_player {
+                        if let Some(frame) = player.take_frame() {
+                            *tex = Arc::new(dream::texture::GpuTexture::from_rgba8(
+                                gpu_ctx,
+                                "video/frame",
+                                &frame,
+                                iw,
+                                ih,
+                                dream::texture::TextureOptions {
+                                    format: dream::texture::TextureFormat::Srgb,
+                                    sampler: dream::texture::SamplerDesc::default(),
+                                    mip_levels: Some(1),
+                                },
+                            ));
+                        }
+                        animating = true;
+                        let max_w = (screen.w - 96.0).max(240.0);
+                        let max_h = (screen.h - 96.0).max(180.0);
+                        let scale = (max_w / iw as f32).min(max_h / ih as f32).min(1.0);
+                        let dw = (iw as f32 * scale).round();
+                        let dh = (ih as f32 * scale).round();
+                        let r = Rect::new(
+                            ((screen.w - dw) * 0.5).round(),
+                            ((screen.h - dh) * 0.5).round(),
+                            dw,
+                            dh,
+                        );
+                        (r, Some(Arc::clone(tex)))
+                    } else {
+                        let r = Rect::new(
+                            ((screen.w - 380.0) * 0.5).round(),
+                            ((screen.h - 156.0) * 0.5).round(),
+                            380.0,
+                            156.0,
+                        );
+                        (r, None)
+                    }
+                } else {
+                    self.preview_player = None;
+                    let need_load = self
+                        .preview_tex
+                        .as_ref()
+                        .map(|(p, _, _, _)| p != &mpath)
+                        .unwrap_or(true);
+                    if need_load {
+                        self.preview_tex = icons::load_preview_tex(gpu_ctx, &mpath)
+                            .map(|(t, w, h)| (mpath.clone(), t, w, h));
+                    }
+                    if let Some((_, ref tex, iw, ih)) = self.preview_tex {
+                        let max_w = (screen.w - 96.0).max(240.0);
+                        let max_h = (screen.h - 96.0).max(180.0);
+                        let scale = (max_w / iw as f32).min(max_h / ih as f32).min(1.0);
+                        let dw = (iw as f32 * scale).round();
+                        let dh = (ih as f32 * scale).round();
+                        let r = Rect::new(
+                            ((screen.w - dw) * 0.5).round(),
+                            ((screen.h - dh) * 0.5).round(),
+                            dw,
+                            dh,
+                        );
+                        (r, Some(Arc::clone(tex)))
+                    } else {
+                        let r = Rect::new(
+                            ((screen.w - 380.0) * 0.5).round(),
+                            ((screen.h - 156.0) * 0.5).round(),
+                            380.0,
+                            156.0,
+                        );
+                        (r, None)
+                    }
+                };
+                let mouse = ui.input().mouse;
+                let inside = mouse.0 >= box_rect.x
+                    && mouse.0 <= box_rect.x + box_rect.w
+                    && mouse.1 >= box_rect.y
+                    && mouse.1 <= box_rect.y + box_rect.h;
+                let dismiss = ui.input().nav.cancel || (ui.input().mouse_pressed && !inside);
+                {
+                    let dl = ui.draw_list_mut();
+                    dl.rect(screen, with_alpha(Color::rgba(0, 0, 0, 255), 0.78 * pm_e));
+                }
+                ui.set_input_rect(Some(box_rect));
+                if let Some(tex) = tex_opt {
+                    let dl = ui.draw_list_mut();
+                    dl.image(box_rect, &tex, with_alpha(Color::rgba(255, 255, 255, 255), pm_e));
+                } else {
+                    let fname = std::path::Path::new(&mpath)
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| mpath.clone());
+                    {
+                        let dl = ui.draw_list_mut();
+                        dl.round_rect(box_rect, 12.0, with_alpha(Color::rgba(24, 24, 24, 255), pm_e));
+                        dl.round_ring(box_rect, 12.0, 1.0, with_alpha(Color::rgba(48, 48, 48, 255), pm_e));
+                    }
+                    ui.layout_root(
+                        Rect::new(box_rect.x + 24.0, box_rect.y + 24.0, box_rect.w - 48.0, 26.0),
+                        Style::row().fill().align(Align::Center),
+                        |ui| {
+                            ui.add(Text::new(&fname).role(TypeRole::Heading).color(with_alpha(FG_TEXT, pm_e)));
+                        },
+                    );
+                    let open_r = Rect::new(
+                        box_rect.x + box_rect.w - 134.0,
+                        box_rect.y + box_rect.h - 48.0,
+                        110.0,
+                        30.0,
+                    );
+                    let open_hit = hit_rect(ui, open_r);
+                    if open_hit.hovered {
+                        pointer_cursor = true;
+                    }
+                    let oh = self.anim_hover("pm_open", open_hit.hovered, dt, &mut animating);
+                    {
+                        let dl = ui.draw_list_mut();
+                        dl.round_rect(
+                            open_r,
+                            7.0,
+                            with_alpha(
+                                lerp_color(Color::rgba(42, 42, 42, 255), Color::rgba(58, 58, 58, 255), oh),
+                                pm_e,
+                            ),
+                        );
+                    }
+                    ui.layout_root(open_r, Style::row().fill().align(Align::Center).justify(Justify::Center), |ui| {
+                        ui.add(Text::new("Open video").role(TypeRole::Body).color(with_alpha(FG_TEXT, pm_e)));
+                    });
+                    if open_hit.clicked {
+                        let _ = std::process::Command::new("cmd")
+                            .args(["/C", "start", "", &mpath])
+                            .spawn();
+                        self.preview_media = None;
+                        self.preview_player = None;
+                    }
+                }
+                if dismiss {
+                    self.preview_media = None;
+                    self.preview_player = None;
+                }
+            }
+        } else if self.preview_player.is_some() {
+            self.preview_player = None;
+        }
+
+        if pointer_cursor {
+            ui.set_cursor(UiCursor::Pointer);
+        }
+        ui.set_input_rect(None);
+
+        if animating {
+            cx.request_animation_frame();
+        }
+    }
+}

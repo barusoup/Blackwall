@@ -1,0 +1,46 @@
+# Blackwall
+
+A desktop AI app in native Rust, built on [Dream](https://github.com/barusoup/Dream). You bring your own providers.
+
+## Features
+
+- Chat with any OpenAI-compatible provider you configure. No presets.
+- Streaming replies, reasoning traces, and tool calls. Built-in tools read and edit files, run commands, and search the web.
+- Skills (`SKILL.md` / `AGENTS.md`) and MCP servers are supported.
+- Optional built-in local model (NVIDIA Nemotron 3.5 Bolt E2B), downloaded on request.
+
+## Media uploads
+
+Attach images, GIFs, and video. Blackwall checks what the selected model can take as input:
+
+- Models with vision get images natively. Models with video input get video too.
+- Models that see images but not video view video through a frames tool that extracts timestamped stills.
+- Text-only models refuse media uploads up front.
+
+Uploads are copied into Blackwall-owned storage beside the thread (`threads/<id>/attachments/`). The original file stops mattering once attached, and the copy is deleted with the thread. Images, GIFs, and video are downscaled on first send to cut token cost.
+
+## Providers
+
+Add a provider in Settings: display name, base URL, optional API key. Model lists, reasoning levels, and input types (text, image, video, audio) are detected from the provider's `/models` endpoint when it reports them. If it does not, Blackwall guesses from the model name and otherwise assumes text-only.
+
+Local servers can use lifecycle hooks (`start_cmd`, `health_url`, `load_url`, `unload_url`, `shutdown_url`) if you do not want to manage them yourself.
+
+## Updates
+
+Updates are silent. The app checks GitHub releases in the background, downloads a newer build, verifies its checksum, and swaps to it. Your place is kept: active thread, composer draft, and model selection carry over, and a thread that was mid-reply resumes on its own.
+
+Set `BLACKWALL_NO_UPDATE=1` to turn updates off. Debug builds never update.
+
+Version numbers are `major.minor.hotfix` (for example `0.1.0`). A release carries `blackwall-windows-x64.exe` plus a `.sha256` file with its checksum.
+
+## Configuration
+
+Settings and threads live in `%APPDATA%\Blackwall` on Windows (`config.json`, `store.json`), or `~/.config/blackwall` elsewhere.
+
+Attachment copies live under the same directory in `threads/`.
+
+## Build
+
+```sh
+cargo run --release
+```

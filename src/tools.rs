@@ -1,0 +1,1699 @@
+use crate::skills::truncate_utf8;
+use serde_json::{json, Value};
+use std::collections::HashSet;
+use std::fs;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+const MAX_READ_LINES: usize = 250;
+const MAX_READ_BYTES: usize = 16_000;
+const MAX_READ_FILE_BYTES: u64 = 10 * 1024 * 1024;
+const MAX_SEARCH_FILE_BYTES: u64 = 2 * 1024 * 1024;
+const MAX_CMD_STREAM_BYTES: usize = 512 * 1024;
+const MAX_CMD_OUTPUT_BYTES: usize = 11_500;
+const CMD_HEAD_BYTES: usize = 3_000;
+const CMD_TAIL_BYTES: usize = 8_500;
+
+const IGNORED_DIRS: &[&str] = &[
+    ".git",
+    "target",
+    "node_modules",
+    ".venv",
+    "venv",
+    "dist",
+    "build",
+    "__pycache__",
+    ".next",
+    ".cache",
+    ".idea",
+    ".vscode",
+];
+
+/// Canonical 8-tool schema kept compact to minimize per-turn input tokens and
+/// preserve KV prefix caching.
+pub fn builtin_tools() -> Vec<Value> {
+    vec![
+        json!({
+            "type": "function",
+            "function": {
+                "name": "read_file",
+                "description": "Read a UTF-8 file with line numbers. Use start_line/end_line for large files.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": { "type": "string" },
+                        "start_line": { "type": "integer", "description": "1-based" },
+                        "end_line": { "type": "integer", "description": "1-based inclusive" }
+                    },
+                    "required": ["path"]
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "edit_file",
+                "description": "Replace exact text in an existing file. Prefer over write_file for edits.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": { "type": "string" },
+                        "old_text": { "type": "string", "description": "Unique text to replace" },
+                        "new_text": { "type": "string" },
+                        "replace_all": { "type": "boolean" }
+                    },
+                    "required": ["path", "old_text", "new_text"]
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "write_file",
+                "description": "Create or overwrite a full file (creates parent dirs).",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": { "type": "string" },
+                        "content": { "type": "string" }
+                    },
+                    "required": ["path", "content"]
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "search_files",
+                "description": "Search text across workspace files, returning path:line matches.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "pattern": { "type": "string" },
+                        "path": { "type": "string" },
+                        "glob": { "type": "string", "description": "e.g. *.rs" },
+                        "case_sensitive": { "type": "boolean" },
+                        "max_results": { "type": "integer" }
+                    },
+                    "required": ["pattern"]
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "find_files",
+                "description": "List or find workspace files (max_depth=1 acts like list_dir).",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": { "type": "string" },
+                        "pattern": { "type": "string", "description": "Name or glob filter" },
+                        "max_depth": { "type": "integer" },
+                        "max_results": { "type": "integer" }
+                    }
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "run_command",
+                "description": "Run a shell command in the workspace and return exit code and output.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "command": { "type": "string" },
+                        "cwd": { "type": "string" },
+                        "timeout_secs": { "type": "integer" }
+                    },
+                    "required": ["command"]
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "web_search",
+                "description": "Search web/docs/code/science/news; auto-reads top page (fetch_top: 0-2, default 1).",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "query": { "type": "string" },
+                        "profile": { "type": "string", "enum": ["balanced", "web", "code", "science", "news", "reference"] },
+                        "freshness": { "type": "string", "enum": ["day", "week", "month", "year"] },
+                        "domain": { "type": "string" },
+                        "max_results": { "type": "integer" },
+                        "fetch_top": { "type": "integer" }
+                    },
+                    "required": ["query"]
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "web_fetch",
+                "description": "Fetch a URL as readable text (cached; supports query focus and offset).",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "url": { "type": "string" },
+                        "query": { "type": "string" },
+                        "offset": { "type": "integer" },
+                        "max_chars": { "type": "integer" }
+                    },
+                    "required": ["url"]
+                }
+            }
+        }),
+    ]
+}
+
+pub fn is_read_only_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "read_file"
+            | "search_files"
+            | "find_files"
+            | "list_dir"
+            | "web_search"
+            | "web_fetch"
+            | "view_media_frames"
+    )
+}
+
+/// Tool definition for the frames tool, only offered to models that can see
+/// images but cannot take video natively (kept out of [`builtin_tools`] so
+/// other models never pay its schema tokens).
+pub fn view_frames_tool() -> Value {
+    json!({
+        "type": "function",
+        "function": {
+            "name": "view_media_frames",
+            "description": "View a video or animated GIF by extracting still frames (uniform over [start,end) seconds, default whole file). Returns the frames as images in order with their timestamps. Use this to understand video content when you cannot take video input directly, then call again with a narrower start/end window for detail.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Path to the video/GIF attachment (as given in the message)" },
+                    "count": { "type": "integer", "description": "Frames to extract, 1-24 (default 8)" },
+                    "start": { "type": "number", "description": "Window start in seconds (default 0)" },
+                    "end": { "type": "number", "description": "Window end in seconds (default: duration)" }
+                },
+                "required": ["path"]
+            }
+        }
+    })
+}
+
+pub fn format_tool_event(name: &str, args: &Value) -> String {
+    let short_path = |key: &str| {
+        args.get(key)
+            .and_then(Value::as_str)
+            .map(basename_or_short)
+            .unwrap_or(".")
+    };
+    match name {
+        "read_file" => {
+            let p = short_path("path");
+            match (
+                args.get("start_line").and_then(Value::as_u64),
+                args.get("end_line").and_then(Value::as_u64),
+            ) {
+                (Some(s), Some(e)) => format!("Read {p} ({s}-{e})"),
+                (Some(s), None) => format!("Read {p} ({s}+)"),
+                _ => format!("Read {p}"),
+            }
+        }
+        "edit_file" => format!("Edited {}", short_path("path")),
+        "write_file" => format!("Wrote {}", short_path("path")),
+        "find_files" | "list_dir" => match args.get("pattern").and_then(Value::as_str) {
+            Some(pat) if !pat.trim().is_empty() => format!("Found files ({pat})"),
+            _ => format!("Listed {}", short_path("path")),
+        },
+        "search_files" => {
+            let pat = args.get("pattern").and_then(Value::as_str).unwrap_or("");
+            format!("Searched: {}", clip_label(pat, 36))
+        }
+        "run_command" => {
+            let cmd = args.get("command").and_then(Value::as_str).unwrap_or("");
+            format!("Ran: {}", clip_label(cmd, 42))
+        }
+        "web_search" => {
+            let q = args.get("query").and_then(Value::as_str).unwrap_or("");
+            format!("Searched web: {}", clip_label(q, 38))
+        }
+        "view_media_frames" => {
+            let p = short_path("path");
+            match args.get("count").and_then(Value::as_u64) {
+                Some(c) => format!("Viewed {p} frames ({c})"),
+                None => format!("Viewed {p} frames"),
+            }
+        }
+        "web_fetch" => {
+            let u = args.get("url").and_then(Value::as_str).unwrap_or("");
+            let trimmed = u
+                .strip_prefix("https://")
+                .or_else(|| u.strip_prefix("http://"))
+                .unwrap_or(u);
+            format!("Fetched: {}", clip_label(trimmed, 42))
+        }
+        other => format!("Ran {other}"),
+    }
+}
+
+fn basename_or_short(p: &str) -> &str {
+    Path::new(p)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(p)
+}
+
+fn clip_label(s: &str, max_chars: usize) -> String {
+    let one_line: String = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    if one_line.chars().count() <= max_chars {
+        return one_line;
+    }
+    let mut out: String = one_line.chars().take(max_chars.saturating_sub(1)).collect();
+    out.push('…');
+    out
+}
+
+/// Per-turn state guarding against duplicate reads, repeated identical calls,
+/// and runaway empty web searches.
+#[derive(Debug, Default)]
+pub struct ToolSession {
+    read_slices: HashSet<(PathBuf, usize, usize)>,
+    call_cache: HashSet<(String, String)>,
+    consecutive_empty_searches: usize,
+}
+
+impl ToolSession {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn invalidate_mutations(&mut self) {
+        self.read_slices.clear();
+        self.call_cache.clear();
+    }
+
+    pub fn check_duplicate(&self, name: &str, args: &Value, project_dir: &str) -> Option<String> {
+        if name == "read_file" {
+            let p = args.get("path").and_then(Value::as_str)?;
+            let key = read_slice_key(p, args, project_dir);
+            if self.read_slices.contains(&key) {
+                let s = key.1;
+                let e = key.2;
+                let range = if e == usize::MAX {
+                    format!("from line {s}")
+                } else {
+                    format!("lines {s}-{e}")
+                };
+                return Some(format!(
+                    "[unchanged: already read {p} {range} above; use the content in context instead of re-reading]"
+                ));
+            }
+            return None;
+        }
+        if is_read_only_tool(name) {
+            let key = (name.to_string(), args.to_string());
+            if self.call_cache.contains(&key) {
+                return Some(format!(
+                    "[unchanged: already ran identical {name} call above; use the earlier result instead of repeating it]"
+                ));
+            }
+        }
+        None
+    }
+
+    pub fn record_outcome(
+        &mut self,
+        name: &str,
+        args: &Value,
+        project_dir: &str,
+        outcome: &mut ExecOutcome,
+    ) {
+        if matches!(name, "edit_file" | "write_file" | "run_command") {
+            self.invalidate_mutations();
+            return;
+        }
+        if !outcome.ok {
+            return;
+        }
+        if name == "read_file" {
+            if let Some(p) = args.get("path").and_then(Value::as_str) {
+                self.read_slices.insert(read_slice_key(p, args, project_dir));
+                if let Some((actual_s, actual_e)) = outcome.read_range {
+                    let norm = canonical_or_resolved(resolve_path(project_dir, p));
+                    self.read_slices.insert((norm, actual_s, actual_e));
+                }
+            }
+        } else if is_read_only_tool(name) {
+            self.call_cache.insert((name.to_string(), args.to_string()));
+        }
+
+        if name == "web_search"
+            && let Some(count) = outcome.search_count {
+                if count == 0 && !outcome.search_all_failed {
+                    self.consecutive_empty_searches += 1;
+                    let note = if self.consecutive_empty_searches == 1 {
+                        "\n[No results. Try one broader query or check local files; do not guess.]"
+                    } else {
+                        "\n[Still 0 results. Stop searching for this term and tell the user clearly that no verified source was found—do not guess or fabricate details.]"
+                    };
+                    outcome.output.push_str(note);
+                } else if count > 0 {
+                    self.consecutive_empty_searches = 0;
+                }
+            }
+    }
+}
+
+/// A still image produced by a tool (e.g. an extracted video frame) for the
+/// harness to attach to the tool-result message when the model can see.
+#[derive(Debug, Clone)]
+pub struct MediaImage {
+    pub path: PathBuf,
+    pub caption: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct ExecOutcome {
+    pub ok: bool,
+    pub output: String,
+    pub read_range: Option<(usize, usize)>,
+    pub search_count: Option<usize>,
+    pub search_all_failed: bool,
+    pub images: Vec<MediaImage>,
+}
+
+impl ExecOutcome {
+    fn ok(output: String) -> Self {
+        Self {
+            ok: true,
+            output,
+            read_range: None,
+            search_count: None,
+            search_all_failed: false,
+            images: Vec::new(),
+        }
+    }
+
+    fn err(msg: String) -> Self {
+        Self {
+            ok: false,
+            output: format!("error: {msg}"),
+            read_range: None,
+            search_count: None,
+            search_all_failed: false,
+            images: Vec::new(),
+        }
+    }
+}
+
+fn resolve_path(project_dir: &str, p: &str) -> PathBuf {
+    let path = Path::new(p);
+    if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        Path::new(project_dir).join(path)
+    }
+}
+
+fn canonical_or_resolved(p: PathBuf) -> PathBuf {
+    fs::canonicalize(&p).unwrap_or(p)
+}
+
+fn read_slice_key(p: &str, args: &Value, project_dir: &str) -> (PathBuf, usize, usize) {
+    let resolved = canonical_or_resolved(resolve_path(project_dir, p));
+    let start = args
+        .get("start_line")
+        .and_then(Value::as_u64)
+        .map(|n| n.max(1) as usize)
+        .unwrap_or(1);
+    let end = args
+        .get("end_line")
+        .and_then(Value::as_u64)
+        .map(|n| n.max(start as u64) as usize)
+        .unwrap_or(usize::MAX);
+    (resolved, start, end)
+}
+
+/// Execute a built-in tool without mutating session caches (safe for parallel read-only calls).
+pub fn exec_builtin_raw(
+    name: &str,
+    args: &Value,
+    project_dir: &str,
+    cancel: &AtomicBool,
+) -> ExecOutcome {
+    let res = match name {
+        "read_file" => return tool_read_file(args, project_dir),
+        "edit_file" => tool_edit_file(args, project_dir),
+        "write_file" => tool_write_file(args, project_dir),
+        "search_files" => tool_search_files(args, project_dir),
+        "find_files" => tool_find_files(args, project_dir, false),
+        "list_dir" => tool_find_files(args, project_dir, true),
+        "run_command" => tool_run_command(args, project_dir, cancel),
+        "web_search" => return tool_web_search(args),
+        "view_media_frames" => return tool_view_media_frames(args, project_dir, cancel),
+        "web_fetch" => tool_web_fetch(args),
+        other => Err(format!("unknown tool: {other}")),
+    };
+    match res {
+        Ok(out) => ExecOutcome::ok(out),
+        Err(e) => ExecOutcome::err(e),
+    }
+}
+
+fn tool_view_media_frames(args: &Value, project_dir: &str, cancel: &AtomicBool) -> ExecOutcome {
+    let Some(p) = args.get("path").and_then(Value::as_str) else {
+        return ExecOutcome::err("missing path".into());
+    };
+    let full = resolve_path(project_dir, p);
+    if !full.is_file() {
+        return ExecOutcome::err(format!("view_media_frames: file not found: {p}"));
+    }
+    let kind = crate::media::classify(&full);
+    if !matches!(kind, crate::media::MediaKind::Video | crate::media::MediaKind::Gif) {
+        return ExecOutcome::err(format!(
+            "view_media_frames: `{p}` is a {} file; this tool extracts frames from video/GIF attachments",
+            kind.label()
+        ));
+    }
+    if cancel.load(Ordering::SeqCst) {
+        return ExecOutcome::err("cancelled".into());
+    }
+    let full = crate::media::optimize_stored(&full);
+    let duration = crate::media::probe_duration_secs(&full).unwrap_or(0.0);
+    let count = args
+        .get("count")
+        .and_then(Value::as_u64)
+        .map(|n| (n as usize).clamp(1, 24))
+        .unwrap_or(8);
+    let start = args.get("start").and_then(Value::as_f64).unwrap_or(0.0).max(0.0);
+    let end = args.get("end").and_then(Value::as_f64);
+    if duration <= 0.0 && end.is_none() {
+        return ExecOutcome::err(format!(
+            "view_media_frames: could not determine the duration of `{p}`"
+        ));
+    }
+    let effective_end = end.unwrap_or(duration);
+    let times = crate::media::frame_times(duration, start, end, count);
+    match crate::media::extract_frames(&full, &times, start, effective_end, count) {
+        Ok(frames) => {
+            let stamps: Vec<String> = frames.iter().map(|f| format!("{:.1}s", f.time_secs)).collect();
+            let label = if kind == crate::media::MediaKind::Gif { "GIF" } else { "video" };
+            let output = format!(
+                "[{} frames from {} — {} frame(s) at {} in order. Treat this sequence as the {}'s content; call view_media_frames again with a narrower start/end window and higher count for detail on a moment.]",
+                label,
+                basename_or_short(p),
+                frames.len(),
+                stamps.join(", "),
+                label
+            );
+            let mut outcome = ExecOutcome::ok(output);
+            outcome.images = frames
+                .into_iter()
+                .map(|f| MediaImage {
+                    caption: format!("t={:.1}s", f.time_secs),
+                    path: f.path,
+                })
+                .collect();
+            outcome
+        }
+        Err(e) => ExecOutcome::err(e),
+    }
+}
+
+/// Execute a built-in tool with session duplicate guards and mutation cache invalidation.
+#[allow(dead_code)]
+pub fn exec_builtin(
+    name: &str,
+    args: &Value,
+    project_dir: &str,
+    cancel: &AtomicBool,
+    session: &mut ToolSession,
+) -> String {
+    if let Some(dup) = session.check_duplicate(name, args, project_dir) {
+        return dup;
+    }
+    let mut outcome = exec_builtin_raw(name, args, project_dir, cancel);
+    session.record_outcome(name, args, project_dir, &mut outcome);
+    outcome.output
+}
+
+fn tool_read_file(args: &Value, project_dir: &str) -> ExecOutcome {
+    let Some(p) = args.get("path").and_then(Value::as_str) else {
+        return ExecOutcome::err("missing path".into());
+    };
+    let full = resolve_path(project_dir, p);
+    let meta = match fs::metadata(&full) {
+        Ok(m) => m,
+        Err(e) => return ExecOutcome::err(format!("read_file: {e}")),
+    };
+    if meta.is_dir() {
+        return ExecOutcome::err(format!(
+            "read_file: `{p}` is a directory; use find_files with max_depth=1"
+        ));
+    }
+    if meta.len() > MAX_READ_FILE_BYTES {
+        return ExecOutcome::err(format!(
+            "read_file: `{p}` is too large ({} bytes); use search_files or run_command",
+            meta.len()
+        ));
+    }
+    let bytes = match fs::read(&full) {
+        Ok(b) => b,
+        Err(e) => return ExecOutcome::err(format!("read_file: {e}")),
+    };
+    let probe = &bytes[..bytes.len().min(1024)];
+    if probe.contains(&0) {
+        return ExecOutcome::err(format!("read_file: `{p}` appears to be a binary file"));
+    }
+    let text = match String::from_utf8(bytes) {
+        Ok(s) => s,
+        Err(_) => return ExecOutcome::err(format!("read_file: `{p}` is not valid UTF-8")),
+    };
+
+    let lines: Vec<&str> = text.lines().collect();
+    let total = lines.len();
+    if total == 0 {
+        let mut out = ExecOutcome::ok("[empty file]".into());
+        out.read_range = Some((1, 0));
+        return out;
+    }
+
+    let start = args
+        .get("start_line")
+        .and_then(Value::as_u64)
+        .map(|n| n.max(1) as usize)
+        .unwrap_or(1);
+    if start > total {
+        return ExecOutcome::ok(format!("[empty range: {p} has {total} lines]"));
+    }
+    let requested_end = args
+        .get("end_line")
+        .and_then(Value::as_u64)
+        .map(|n| (n as usize).clamp(start, total))
+        .unwrap_or(total);
+    let cap_end = requested_end.min(start.saturating_add(MAX_READ_LINES - 1));
+
+    let mut out = String::new();
+    let mut last_line = start - 1;
+    for (idx, line) in lines.iter().enumerate().take(cap_end).skip(start - 1) {
+        let line_no = idx + 1;
+        let row = format!("{line_no}| {line}");
+        let extra = if out.is_empty() { 0 } else { 1 };
+        if !out.is_empty() && out.len() + extra + row.len() > MAX_READ_BYTES {
+            break;
+        }
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        if row.len() > MAX_READ_BYTES {
+            out.push_str(truncate_utf8(&row, MAX_READ_BYTES));
+            out.push_str("...[line truncated]");
+            last_line = line_no;
+            break;
+        }
+        out.push_str(&row);
+        last_line = line_no;
+    }
+
+    if last_line < total || start > 1 {
+        if last_line < total {
+            out.push_str(&format!(
+                "\n[lines {start}-{last_line} of {total}; pass start_line/end_line to read more]"
+            ));
+        } else {
+            out.push_str(&format!("\n[lines {start}-{last_line} of {total}]"));
+        }
+    }
+
+    let mut outcome = ExecOutcome::ok(out);
+    outcome.read_range = Some((start, last_line));
+    outcome
+}
+
+fn tool_edit_file(args: &Value, project_dir: &str) -> Result<String, String> {
+    let p = args.get("path").and_then(Value::as_str).ok_or("missing path")?;
+    let old_text = args
+        .get("old_text")
+        .and_then(Value::as_str)
+        .ok_or("missing old_text")?;
+    let new_text = args
+        .get("new_text")
+        .and_then(Value::as_str)
+        .ok_or("missing new_text")?;
+    if old_text.is_empty() {
+        return Err("edit_file: old_text must not be empty".into());
+    }
+    let replace_all = args
+        .get("replace_all")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
+    let full = resolve_path(project_dir, p);
+    let raw = fs::read_to_string(&full).map_err(|e| format!("edit_file: {e}"))?;
+
+    let (work, needle, replacement, used_crlf) = if raw.contains(old_text) {
+        (raw.as_str(), old_text, new_text.to_string(), false)
+    } else if raw.contains("\r\n") || old_text.contains("\r\n") {
+        let norm_raw = raw.replace("\r\n", "\n");
+        let norm_old = old_text.replace("\r\n", "\n");
+        let norm_new = new_text.replace("\r\n", "\n");
+        let crlf = raw.contains("\r\n");
+        return apply_edit(
+            &full,
+            p,
+            &norm_raw,
+            &norm_old,
+            &norm_new,
+            replace_all,
+            crlf,
+        )
+        .map(|res| format!("{res}{}", code_verify_hint(project_dir, p)));
+    } else {
+        return Err(edit_not_found_msg(p, &raw, old_text));
+    };
+
+    let res = apply_edit(&full, p, work, needle, &replacement, replace_all, used_crlf)?;
+    Ok(format!("{res}{}", code_verify_hint(project_dir, p)))
+}
+
+fn apply_edit(
+    full: &Path,
+    display_path: &str,
+    content: &str,
+    old_text: &str,
+    new_text: &str,
+    replace_all: bool,
+    restore_crlf: bool,
+) -> Result<String, String> {
+    let matches: Vec<usize> = content.match_indices(old_text).map(|(i, _)| i).collect();
+    if matches.is_empty() {
+        return Err(edit_not_found_msg(display_path, content, old_text));
+    }
+    if matches.len() > 1 && !replace_all {
+        let lines: Vec<String> = matches
+            .iter()
+            .take(10)
+            .map(|&idx| line_number_at(content, idx).to_string())
+            .collect();
+        let more = if matches.len() > 10 { ", ..." } else { "" };
+        return Err(format!(
+            "edit_file: old_text matched {} places in {display_path} (lines {}{more}); include 1-2 surrounding lines or set replace_all=true",
+            matches.len(),
+            lines.join(", ")
+        ));
+    }
+
+    let updated = if replace_all {
+        content.replace(old_text, new_text)
+    } else {
+        let pos = matches[0];
+        let mut out = String::with_capacity(content.len() + new_text.len());
+        out.push_str(&content[..pos]);
+        out.push_str(new_text);
+        out.push_str(&content[pos + old_text.len()..]);
+        out
+    };
+
+    let final_bytes = if restore_crlf {
+        updated.replace('\n', "\r\n")
+    } else {
+        updated
+    };
+    fs::write(full, final_bytes).map_err(|e| format!("edit_file: {e}"))?;
+
+    if replace_all && matches.len() > 1 {
+        return Ok(format!(
+            "edited {display_path} ({} replacements)",
+            matches.len()
+        ));
+    }
+    let start_line = line_number_at(content, matches[0]);
+    let removed = old_text.lines().count().max(1);
+    let added = new_text.lines().count().max(1);
+    let end_line = start_line + removed.saturating_sub(1);
+    Ok(format!(
+        "edited {display_path} (lines {start_line}-{end_line}, +{added}/-{removed})"
+    ))
+}
+
+fn line_number_at(content: &str, byte_offset: usize) -> usize {
+    content[..byte_offset].bytes().filter(|&b| b == b'\n').count() + 1
+}
+
+fn edit_not_found_msg(display_path: &str, content: &str, old_text: &str) -> String {
+    let target = old_text
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if !target.is_empty() {
+        let hints: Vec<String> = content
+            .lines()
+            .enumerate()
+            .filter(|(_, line)| {
+                let t = line.trim().to_ascii_lowercase();
+                !t.is_empty() && (t.contains(&target) || target.contains(&t))
+            })
+            .take(5)
+            .map(|(i, line)| format!("  {}| {}", i + 1, clip_label(line, 120)))
+            .collect();
+        if !hints.is_empty() {
+            return format!(
+                "edit_file: old_text not found in {display_path}. Closest lines:\n{}",
+                hints.join("\n")
+            );
+        }
+    }
+    format!(
+        "edit_file: old_text not found in {display_path}; check the file with read_file and match whitespace exactly"
+    )
+}
+
+fn tool_write_file(args: &Value, project_dir: &str) -> Result<String, String> {
+    let p = args.get("path").and_then(Value::as_str).ok_or("missing path")?;
+    let content = args
+        .get("content")
+        .and_then(Value::as_str)
+        .ok_or("missing content")?;
+    let full = resolve_path(project_dir, p);
+    if let Some(parent) = full.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("write_file: {e}"))?;
+    }
+    fs::write(&full, content).map_err(|e| format!("write_file: {e}"))?;
+    let lines = content.lines().count();
+    Ok(format!(
+        "wrote {p} ({lines} lines, {} bytes){}",
+        content.len(),
+        code_verify_hint(project_dir, p)
+    ))
+}
+
+fn code_verify_hint(project_dir: &str, path: &str) -> String {
+    let full = resolve_path(project_dir, path);
+    let ext = full
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    if !matches!(
+        ext.as_str(),
+        "rs" | "py"
+            | "js"
+            | "mjs"
+            | "cjs"
+            | "ts"
+            | "tsx"
+            | "jsx"
+            | "go"
+            | "c"
+            | "cc"
+            | "cpp"
+            | "h"
+            | "hpp"
+            | "java"
+            | "rb"
+            | "sh"
+            | "ps1"
+            | "html"
+    ) {
+        return String::new();
+    }
+    let stem = full
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_string();
+    if stem.is_empty()
+        || stem.starts_with("test_")
+        || stem.ends_with("_test")
+        || stem.ends_with(".test")
+        || stem.ends_with(".spec")
+    {
+        return String::new();
+    }
+
+    let candidates = [
+        format!("test_{stem}.{ext}"),
+        format!("{stem}_test.{ext}"),
+        format!("{stem}.test.{ext}"),
+        format!("{stem}.spec.{ext}"),
+    ];
+    let mut dirs = Vec::new();
+    if let Some(parent) = full.parent() {
+        dirs.push(parent.to_path_buf());
+    }
+    let tests_dir = Path::new(project_dir).join("tests");
+    if !dirs.iter().any(|d| d == &tests_dir) {
+        dirs.push(tests_dir);
+    }
+
+    let root = Path::new(project_dir);
+    for dir in dirs {
+        for cand in &candidates {
+            let p = dir.join(cand);
+            if p.is_file() {
+                let rel = rel_display(root, &p);
+                return format!(" [tests: {rel} — run to verify]");
+            }
+        }
+    }
+    " [verify with run_command]".to_string()
+}
+
+fn is_ignored_dir(name: &str) -> bool {
+    IGNORED_DIRS.contains(&name)
+}
+
+fn glob_match(pattern: &str, text: &str) -> bool {
+    let pat = pattern.to_ascii_lowercase();
+    let txt = text.to_ascii_lowercase();
+    let p = pat.as_bytes();
+    let t = txt.as_bytes();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let mut star: Option<usize> = None;
+    let mut mark = 0usize;
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == b'?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == b'*' {
+            star = Some(pi);
+            pi += 1;
+            mark = ti;
+        } else if let Some(s) = star {
+            pi = s + 1;
+            mark += 1;
+            ti = mark;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == b'*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+fn matches_name_pattern(pattern: &str, rel_path: &str, file_name: &str) -> bool {
+    if pattern.contains('*') || pattern.contains('?') {
+        glob_match(pattern, file_name) || glob_match(pattern, rel_path)
+    } else {
+        let needle = pattern.to_ascii_lowercase();
+        file_name.to_ascii_lowercase().contains(&needle)
+            || rel_path.to_ascii_lowercase().contains(&needle)
+    }
+}
+
+fn rel_display(root: &Path, path: &Path) -> String {
+    path.strip_prefix(root)
+        .unwrap_or(path)
+        .to_string_lossy()
+        .replace('\\', "/")
+}
+
+fn collect_sorted_entries(dir: &Path) -> Vec<PathBuf> {
+    let Ok(rd) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut paths: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
+    paths.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
+    paths
+}
+
+fn tool_find_files(args: &Value, project_dir: &str, force_depth_one: bool) -> Result<String, String> {
+    let p = args.get("path").and_then(Value::as_str).unwrap_or(".");
+    let root = resolve_path(project_dir, p);
+    if !root.exists() {
+        return Err(format!("find_files: path not found: {p}"));
+    }
+    if root.is_file() {
+        return Ok(rel_display(Path::new(project_dir), &root));
+    }
+
+    let max_depth = if force_depth_one {
+        1
+    } else {
+        args.get("max_depth")
+            .and_then(Value::as_u64)
+            .map(|n| n.clamp(1, 8) as usize)
+            .unwrap_or(4)
+    };
+    let max_results = args
+        .get("max_results")
+        .and_then(Value::as_u64)
+        .map(|n| n.clamp(1, 250) as usize)
+        .unwrap_or(100);
+    let pattern = args
+        .get("pattern")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let mut out = Vec::new();
+    let mut truncated = 0usize;
+    let base = if root == Path::new(project_dir) {
+        root.as_path()
+    } else {
+        Path::new(project_dir)
+    };
+    walk_find(
+        &root,
+        base,
+        1,
+        max_depth,
+        pattern,
+        max_results,
+        &mut out,
+        &mut truncated,
+    );
+
+    if out.is_empty() {
+        return Ok(if let Some(pat) = pattern {
+            format!("[no files matching `{pat}` in {p}]")
+        } else {
+            format!("[empty directory: {p}]")
+        });
+    }
+    let mut text = out.join("\n");
+    if truncated > 0 {
+        text.push_str(&format!("\n[... +{truncated} more entries]"));
+    }
+    Ok(text)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn walk_find(
+    dir: &Path,
+    base: &Path,
+    depth: usize,
+    max_depth: usize,
+    pattern: Option<&str>,
+    max_results: usize,
+    out: &mut Vec<String>,
+    truncated: &mut usize,
+) {
+    for entry in collect_sorted_entries(dir) {
+        let name = entry
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("");
+        let is_dir = entry.is_dir();
+        if is_dir && depth > 1 && is_ignored_dir(name) {
+            continue;
+        }
+        let rel = rel_display(base, &entry);
+        let matched = match pattern {
+            Some(pat) => matches_name_pattern(pat, &rel, name),
+            None => true,
+        };
+
+        if is_dir {
+            if is_ignored_dir(name) && depth == 1 && max_depth == 1 {
+                if matched {
+                    push_entry(out, truncated, max_results, format!("{rel}/"));
+                }
+                continue;
+            }
+            if is_ignored_dir(name) {
+                continue;
+            }
+            let children_exist = fs::read_dir(&entry)
+                .ok()
+                .and_then(|mut r| r.next())
+                .is_some();
+            if (max_depth == 1 || !children_exist) && matched {
+                push_entry(out, truncated, max_results, format!("{rel}/"));
+            }
+            if depth < max_depth {
+                walk_find(
+                    &entry,
+                    base,
+                    depth + 1,
+                    max_depth,
+                    pattern,
+                    max_results,
+                    out,
+                    truncated,
+                );
+            }
+        } else if matched {
+            push_entry(out, truncated, max_results, rel);
+        }
+    }
+}
+
+fn push_entry(out: &mut Vec<String>, truncated: &mut usize, max_results: usize, item: String) {
+    if out.len() < max_results {
+        out.push(item);
+    } else {
+        *truncated += 1;
+    }
+}
+
+fn tool_search_files(args: &Value, project_dir: &str) -> Result<String, String> {
+    let pattern = args
+        .get("pattern")
+        .and_then(Value::as_str)
+        .ok_or("missing pattern")?;
+    if pattern.is_empty() {
+        return Err("search_files: pattern must not be empty".into());
+    }
+    let p = args.get("path").and_then(Value::as_str).unwrap_or(".");
+    let root = resolve_path(project_dir, p);
+    if !root.exists() {
+        return Err(format!("search_files: path not found: {p}"));
+    }
+    let glob = args
+        .get("glob")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let case_sensitive = args
+        .get("case_sensitive")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let max_results = args
+        .get("max_results")
+        .and_then(Value::as_u64)
+        .map(|n| n.clamp(1, 100) as usize)
+        .unwrap_or(40);
+    let needle = if case_sensitive {
+        pattern.to_string()
+    } else {
+        pattern.to_ascii_lowercase()
+    };
+
+    let base = Path::new(project_dir);
+    let mut matches = Vec::new();
+    let mut more = 0usize;
+    if root.is_file() {
+        search_one_file(
+            &root,
+            base,
+            &needle,
+            case_sensitive,
+            max_results,
+            &mut matches,
+            &mut more,
+        );
+    } else {
+        walk_search(
+            &root,
+            base,
+            glob,
+            &needle,
+            case_sensitive,
+            max_results,
+            &mut matches,
+            &mut more,
+        );
+    }
+
+    if matches.is_empty() {
+        return Ok(format!("[no matches for `{pattern}`]"));
+    }
+    let mut text = matches.join("\n");
+    if more > 0 {
+        text.push_str(&format!("\n[... +{more} more matches]"));
+    }
+    Ok(text)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn walk_search(
+    dir: &Path,
+    base: &Path,
+    glob: Option<&str>,
+    needle: &str,
+    case_sensitive: bool,
+    max_results: usize,
+    matches: &mut Vec<String>,
+    more: &mut usize,
+) {
+    for entry in collect_sorted_entries(dir) {
+        let name = entry.file_name().and_then(|s| s.to_str()).unwrap_or("");
+        if entry.is_dir() {
+            if is_ignored_dir(name) {
+                continue;
+            }
+            walk_search(
+                &entry,
+                base,
+                glob,
+                needle,
+                case_sensitive,
+                max_results,
+                matches,
+                more,
+            );
+        } else {
+            let rel = rel_display(base, &entry);
+            if let Some(g) = glob
+                && !glob_match(g, name) && !glob_match(g, &rel) {
+                    continue;
+                }
+            search_one_file(&entry, base, needle, case_sensitive, max_results, matches, more);
+        }
+    }
+}
+
+fn search_one_file(
+    file: &Path,
+    base: &Path,
+    needle: &str,
+    case_sensitive: bool,
+    max_results: usize,
+    matches: &mut Vec<String>,
+    more: &mut usize,
+) {
+    let Ok(meta) = fs::metadata(file) else {
+        return;
+    };
+    if meta.len() > MAX_SEARCH_FILE_BYTES {
+        return;
+    }
+    let Ok(bytes) = fs::read(file) else {
+        return;
+    };
+    if bytes[..bytes.len().min(1024)].contains(&0) {
+        return;
+    }
+    let Ok(text) = String::from_utf8(bytes) else {
+        return;
+    };
+    let rel = rel_display(base, file);
+    for (idx, line) in text.lines().enumerate() {
+        let hit = if case_sensitive {
+            line.contains(needle)
+        } else {
+            line.to_ascii_lowercase().contains(needle)
+        };
+        if hit {
+            if matches.len() < max_results {
+                matches.push(format!("{rel}:{}: {}", idx + 1, clip_label(line, 160)));
+            } else {
+                *more += 1;
+            }
+        }
+    }
+}
+
+fn read_stream_capped(mut stream: impl Read, cap: usize) -> (Vec<u8>, bool) {
+    let mut kept = Vec::new();
+    let mut buf = [0u8; 8192];
+    let mut truncated = false;
+    loop {
+        match stream.read(&mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                if kept.len() < cap {
+                    let room = cap - kept.len();
+                    let take = room.min(n);
+                    kept.extend_from_slice(&buf[..take]);
+                    if take < n {
+                        truncated = true;
+                    }
+                } else {
+                    truncated = true;
+                }
+            }
+        }
+    }
+    (kept, truncated)
+}
+
+/// Strip ANSI CSI and OSC escape sequences from shell output.
+pub fn strip_ansi(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\x1b' {
+            match chars.peek().copied() {
+                Some('[') => {
+                    chars.next();
+                    for c in chars.by_ref() {
+                        if ('@'..='~').contains(&c) {
+                            break;
+                        }
+                    }
+                }
+                Some(']') => {
+                    chars.next();
+                    while let Some(c) = chars.next() {
+                        if c == '\x07' {
+                            break;
+                        }
+                        if c == '\x1b' && chars.peek() == Some(&'\\') {
+                            chars.next();
+                            break;
+                        }
+                    }
+                }
+                Some(_) => {
+                    chars.next();
+                }
+                None => {}
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+/// Keep both the beginning (context) and end (compiler/test errors) when output is large.
+pub fn truncate_head_tail(s: &str, max_bytes: usize, head_bytes: usize, tail_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_string();
+    }
+    let head = truncate_utf8(s, head_bytes);
+    let mut tail_start = s.len().saturating_sub(tail_bytes);
+    while tail_start < s.len() && !s.is_char_boundary(tail_start) {
+        tail_start += 1;
+    }
+    let tail = &s[tail_start..];
+    let omitted = tail_start.saturating_sub(head.len());
+    format!("{head}\n... [omitted {omitted} bytes] ...\n{tail}")
+}
+
+fn tool_run_command(
+    args: &Value,
+    project_dir: &str,
+    cancel: &AtomicBool,
+) -> Result<String, String> {
+    let cmd_str = args
+        .get("command")
+        .and_then(Value::as_str)
+        .ok_or("missing command")?;
+    let work_dir = match args.get("cwd").and_then(Value::as_str).map(str::trim) {
+        Some(c) if !c.is_empty() => resolve_path(project_dir, c),
+        _ => PathBuf::from(project_dir),
+    };
+    let timeout_secs = args
+        .get("timeout_secs")
+        .and_then(Value::as_u64)
+        .map(|n| n.clamp(1, 300))
+        .unwrap_or(60);
+
+    #[cfg(windows)]
+    let mut cmd = {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let mut c = Command::new("powershell");
+        c.args(["-NoProfile", "-Command", cmd_str])
+            .creation_flags(CREATE_NO_WINDOW);
+        c
+    };
+    #[cfg(not(windows))]
+    let mut cmd = {
+        let mut c = Command::new("sh");
+        c.args(["-c", cmd_str]);
+        c
+    };
+
+    let mut child = cmd
+        .current_dir(&work_dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("run_command: {e}"))?;
+
+    // Drain stdout and stderr concurrently before waiting so >4KB pipes never deadlock on Windows.
+    let stdout_handle = child
+        .stdout
+        .take()
+        .map(|s| std::thread::spawn(move || read_stream_capped(s, MAX_CMD_STREAM_BYTES)));
+    let stderr_handle = child
+        .stderr
+        .take()
+        .map(|s| std::thread::spawn(move || read_stream_capped(s, MAX_CMD_STREAM_BYTES)));
+
+    let start = Instant::now();
+    let deadline = start + Duration::from_secs(timeout_secs);
+    let mut exit_code: Option<i32> = None;
+    let mut killed_reason: Option<String> = None;
+
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                exit_code = status.code();
+                break;
+            }
+            Ok(None) => {
+                if cancel.load(Ordering::SeqCst) {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    killed_reason = Some("[cancelled]".into());
+                    break;
+                }
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    killed_reason = Some(format!("[timed out after {timeout_secs}s]"));
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(e) => {
+                killed_reason = Some(format!("[wait failed: {e}]"));
+                break;
+            }
+        }
+    }
+
+    let (out_bytes, out_trunc) = stdout_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    let (err_bytes, err_trunc) = stderr_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+
+    let mut combined = String::new();
+    let stdout_str = strip_ansi(&String::from_utf8_lossy(&out_bytes));
+    let stderr_str = strip_ansi(&String::from_utf8_lossy(&err_bytes));
+    if !stdout_str.is_empty() {
+        combined.push_str(&stdout_str);
+    }
+    if out_trunc {
+        combined.push_str("\n[stdout capped at 512KB]");
+    }
+    if !stderr_str.is_empty() {
+        if !combined.is_empty() && !combined.ends_with('\n') {
+            combined.push('\n');
+        }
+        combined.push_str("[stderr]\n");
+        combined.push_str(&stderr_str);
+    }
+    if err_trunc {
+        combined.push_str("\n[stderr capped at 512KB]");
+    }
+
+    let body = if combined.trim().is_empty() {
+        "(no output)".to_string()
+    } else {
+        truncate_head_tail(&combined, MAX_CMD_OUTPUT_BYTES, CMD_HEAD_BYTES, CMD_TAIL_BYTES)
+    };
+
+    if let Some(reason) = killed_reason {
+        Ok(format!("{reason}\n{body}"))
+    } else {
+        let code = exit_code.unwrap_or(-1);
+        Ok(format!("exit_code: {code}\n{body}"))
+    }
+}
+
+fn tool_web_search(args: &Value) -> ExecOutcome {
+    let Some(query) = args.get("query").and_then(Value::as_str) else {
+        return ExecOutcome::err("missing query".into());
+    };
+    let max_results = args
+        .get("max_results")
+        .and_then(Value::as_u64)
+        .map(|n| n as usize)
+        .unwrap_or(5);
+    let fetch_top = args
+        .get("fetch_top")
+        .and_then(Value::as_u64)
+        .map(|n| n as usize)
+        .unwrap_or(1);
+    let opts = blackwall_search::SearchOptions {
+        query,
+        max_results,
+        profile: args.get("profile").and_then(Value::as_str),
+        freshness: args.get("freshness").and_then(Value::as_str),
+        domain: args.get("domain").and_then(Value::as_str),
+        fetch_top,
+        fetch_chars: 1600,
+    };
+    match blackwall_search::search_formatted(&opts) {
+        Ok(res) => ExecOutcome {
+            ok: true,
+            output: res.text,
+            read_range: None,
+            search_count: Some(res.count),
+            search_all_failed: res.all_sources_failed,
+            images: Vec::new(),
+        },
+        Err(e) => ExecOutcome::err(e),
+    }
+}
+
+fn tool_web_fetch(args: &Value) -> Result<String, String> {
+    let url = args.get("url").and_then(Value::as_str).ok_or("missing url")?;
+    let query = args.get("query").and_then(Value::as_str);
+    let offset = args
+        .get("offset")
+        .and_then(Value::as_u64)
+        .map(|n| n as usize)
+        .unwrap_or(0);
+    let max_chars = args
+        .get("max_chars")
+        .and_then(Value::as_u64)
+        .map(|n| n as usize)
+        .unwrap_or(4000);
+    blackwall_search::web_fetch_window(url, query, offset, max_chars)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn make_temp_dir(tag: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("bw_tools_{tag}_{nanos}"));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn read_file_lines_and_duplicate_guard_and_invalidation() {
+        let dir = make_temp_dir("read");
+        let content: String = (1..=300)
+            .map(|i| format!("line-{i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        fs::write(dir.join("big.txt"), content).unwrap();
+
+        let pdir = dir.to_string_lossy().into_owned();
+        let cancel = AtomicBool::new(false);
+        let mut session = ToolSession::new();
+
+        let first = exec_builtin("read_file", &json!({"path": "big.txt"}), &pdir, &cancel, &mut session);
+        assert!(first.starts_with("1| line-1\n"));
+        assert!(first.contains("250| line-250"));
+        assert!(first.contains("lines 1-250 of 300"));
+
+        let dup = exec_builtin("read_file", &json!({"path": "./big.txt"}), &pdir, &cancel, &mut session);
+        assert!(dup.starts_with("[unchanged: already read"));
+
+        let tail = exec_builtin(
+            "read_file",
+            &json!({"path": "big.txt", "start_line": 251, "end_line": 300}),
+            &pdir,
+            &cancel,
+            &mut session,
+        );
+        assert!(tail.starts_with("251| line-251"));
+        assert!(tail.contains("300| line-300"));
+
+        // Edit invalidates cached read slices.
+        let edited = exec_builtin(
+            "edit_file",
+            &json!({"path": "big.txt", "old_text": "line-1\n", "new_text": "LINE-ONE\n"}),
+            &pdir,
+            &cancel,
+            &mut session,
+        );
+        assert!(edited.contains("edited big.txt"));
+
+        let reread = exec_builtin("read_file", &json!({"path": "big.txt"}), &pdir, &cancel, &mut session);
+        assert!(reread.starts_with("1| LINE-ONE"));
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn edit_file_handles_crlf_ambiguity_and_closest_line_hint() {
+        let dir = make_temp_dir("edit");
+        fs::write(dir.join("crlf.txt"), "alpha\r\nbeta\r\ngamma\r\nbeta\r\n").unwrap();
+        let pdir = dir.to_string_lossy().into_owned();
+        let cancel = AtomicBool::new(false);
+        let mut session = ToolSession::new();
+
+        // Ambiguous match refused with line numbers.
+        let amb = exec_builtin(
+            "edit_file",
+            &json!({"path": "crlf.txt", "old_text": "beta", "new_text": "BETA"}),
+            &pdir,
+            &cancel,
+            &mut session,
+        );
+        assert!(amb.contains("matched 2 places"));
+        assert!(amb.contains("2, 4"));
+
+        // CRLF preserved when matching with LF context.
+        let ok = exec_builtin(
+            "edit_file",
+            &json!({"path": "crlf.txt", "old_text": "alpha\nbeta", "new_text": "alpha\nBETA"}),
+            &pdir,
+            &cancel,
+            &mut session,
+        );
+        assert!(ok.contains("edited crlf.txt"));
+        let disk = fs::read_to_string(dir.join("crlf.txt")).unwrap();
+        assert_eq!(disk, "alpha\r\nBETA\r\ngamma\r\nbeta\r\n");
+
+        // Closest-line hint on miss.
+        let miss = exec_builtin(
+            "edit_file",
+            &json!({"path": "crlf.txt", "old_text": "gamma_missing", "new_text": "x"}),
+            &pdir,
+            &cancel,
+            &mut session,
+        );
+        assert!(miss.contains("Closest lines:"));
+        assert!(miss.contains("3| gamma"));
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn find_and_search_files_ignore_build_dirs_and_binaries() {
+        let dir = make_temp_dir("find");
+        fs::create_dir_all(dir.join("src")).unwrap();
+        fs::create_dir_all(dir.join("target")).unwrap();
+        fs::write(dir.join("src").join("app.rs"), "fn main() { println!(\"HelloNeedle\"); }\n").unwrap();
+        fs::write(dir.join("src").join("bin.dat"), b"\x00\x01HelloNeedle").unwrap();
+        fs::write(dir.join("target").join("junk.rs"), "HelloNeedle").unwrap();
+
+        let pdir = dir.to_string_lossy().into_owned();
+        let cancel = AtomicBool::new(false);
+        let mut session = ToolSession::new();
+
+        let found = exec_builtin("find_files", &json!({"pattern": "*.rs"}), &pdir, &cancel, &mut session);
+        assert_eq!(found, "src/app.rs");
+
+        let hits = exec_builtin(
+            "search_files",
+            &json!({"pattern": "helloneedle", "glob": "*.rs"}),
+            &pdir,
+            &cancel,
+            &mut session,
+        );
+        assert!(hits.contains("src/app.rs:1:"));
+        assert!(!hits.contains("target/"));
+        assert!(!hits.contains("bin.dat"));
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn strip_ansi_and_head_tail_truncation_work() {
+        let colored = "\x1b[31merror\x1b[0m: \x1b]0;title\x07boom";
+        assert_eq!(strip_ansi(colored), "error: boom");
+
+        let big = format!("HEAD_MARK-{}-TAIL_MARK", "x".repeat(500));
+        let cut = truncate_head_tail(&big, 120, 40, 40);
+        assert!(cut.starts_with("HEAD_MARK-"));
+        assert!(cut.contains("[omitted "));
+        assert!(cut.ends_with("-TAIL_MARK"));
+    }
+
+    #[test]
+    fn run_command_reports_exit_code_and_timeout() {
+        let dir = make_temp_dir("cmd");
+        let pdir = dir.to_string_lossy().into_owned();
+        let cancel = AtomicBool::new(false);
+        let mut session = ToolSession::new();
+
+        #[cfg(windows)]
+        let fail_cmd = "Write-Output 'boom'; exit 7";
+        #[cfg(not(windows))]
+        let fail_cmd = "echo boom; exit 7";
+
+        let res = exec_builtin("run_command", &json!({"command": fail_cmd}), &pdir, &cancel, &mut session);
+        assert!(res.starts_with("exit_code: 7\n"), "got: {res}");
+        assert!(res.contains("boom"));
+
+        #[cfg(windows)]
+        let sleep_cmd = "Start-Sleep -Seconds 5";
+        #[cfg(not(windows))]
+        let sleep_cmd = "sleep 5";
+
+        let timed = exec_builtin(
+            "run_command",
+            &json!({"command": sleep_cmd, "timeout_secs": 1}),
+            &pdir,
+            &cancel,
+            &mut session,
+        );
+        assert!(timed.starts_with("[timed out after 1s]"), "got: {timed}");
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn consecutive_empty_search_nudges_escalate() {
+        let mut session = ToolSession::new();
+        let mut o1 = ExecOutcome {
+            ok: true,
+            output: "Search \"x\" (0 results):".into(),
+            read_range: None,
+            search_count: Some(0),
+            search_all_failed: false,
+            images: Vec::new(),
+        };
+        session.record_outcome("web_search", &json!({"query": "x"}), ".", &mut o1);
+        assert!(o1.output.contains("Try one broader query"));
+
+        let mut o2 = ExecOutcome {
+            ok: true,
+            output: "Search \"y\" (0 results):".into(),
+            read_range: None,
+            search_count: Some(0),
+            search_all_failed: false,
+            images: Vec::new(),
+        };
+        session.record_outcome("web_search", &json!({"query": "y"}), ".", &mut o2);
+        assert!(o2.output.contains("Stop searching"));
+    }
+
+    #[test]
+    fn code_verify_hint_detects_sibling_tests_and_skips_non_code() {
+        let dir = make_temp_dir("hints");
+        fs::write(dir.join("billing.py"), "def f(): pass\n").unwrap();
+        fs::write(dir.join("test_billing.py"), "import unittest\n").unwrap();
+        fs::write(dir.join("stats.py"), "print(1)\n").unwrap();
+        fs::write(dir.join("notes.md"), "# notes\n").unwrap();
+
+        let pdir = dir.to_string_lossy().into_owned();
+        assert_eq!(
+            code_verify_hint(&pdir, "billing.py"),
+            " [tests: test_billing.py — run to verify]"
+        );
+        assert_eq!(
+            code_verify_hint(&pdir, "stats.py"),
+            " [verify with run_command]"
+        );
+        assert_eq!(code_verify_hint(&pdir, "notes.md"), "");
+        assert_eq!(code_verify_hint(&pdir, "test_billing.py"), "");
+
+        let _ = fs::remove_dir_all(dir);
+    }
+}

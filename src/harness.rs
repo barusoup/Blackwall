@@ -1,0 +1,1404 @@
+use crate::builtin;
+use crate::config::{
+    detect_modalities_from_api, McpServerConfig, ModelModalities, ModelSpec, ProviderConfig,
+};
+use crate::media;
+use crate::lifecycle;
+use crate::mcp::McpClient;
+use crate::skills::{build_system_prompt, discover_skills, truncate_utf8};
+use crate::store::StoredMessage;
+use crate::tools::{self, ExecOutcome, ToolSession};
+use serde_json::{json, Value};
+use std::collections::HashSet;
+use std::fs;
+use std::io::{BufRead, BufReader};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+const COMPACT_THRESHOLD_BUILTIN: usize = 48_000;
+const COMPACT_THRESHOLD_EXTERNAL: usize = 100_000;
+const COMPACT_MIN_MSG_BYTES: usize = 2_000;
+const COMPACT_PROTECT_TAIL: usize = 4;
+const COMPACTED_STUB: &str = "[earlier output compacted to stay within context]";
+
+#[derive(Debug, Clone)]
+pub enum StreamEvent {
+    Status(String),
+    ReasoningDelta(String),
+    ContentDelta(String),
+    ToolEvent(String),
+    Done,
+    Error(String),
+}
+
+pub struct RunRequest {
+    pub provider: ProviderConfig,
+    pub model_id: String,
+    /// Effective input modalities of the selected model (auto-detected like
+    /// reasoning levels). Re-derived from the provider spec when present.
+    pub modalities: ModelModalities,
+    pub reasoning_level: Option<String>,
+    pub project_dir: String,
+    pub history: Vec<StoredMessage>,
+    pub skills_dirs: Vec<String>,
+    pub mcp_servers: Vec<McpServerConfig>,
+    pub cancel: Arc<AtomicBool>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct TurnMetrics {
+    pub steps: usize,
+    pub tool_calls: usize,
+    pub prompt_tokens_total: u64,
+    pub cached_tokens_total: u64,
+    pub completion_tokens_total: u64,
+    pub last_prompt_tokens: u64,
+    pub last_cached_tokens: u64,
+    pub first_step_prompt_tokens: u64,
+    later_prompt_tokens: u64,
+    later_cached_tokens: u64,
+    pub final_content: String,
+    pub tool_names: Vec<String>,
+    pub error: Option<String>,
+}
+
+impl TurnMetrics {
+    pub fn record_step_usage(&mut self, step_idx: usize, usage: &StepUsage) {
+        if let Some(pt) = usage.prompt_tokens {
+            self.prompt_tokens_total += pt;
+            self.last_prompt_tokens = pt;
+            if step_idx == 0 {
+                self.first_step_prompt_tokens = pt;
+            } else {
+                self.later_prompt_tokens += pt;
+            }
+        }
+        if let Some(ct) = usage.cached_tokens {
+            self.cached_tokens_total += ct;
+            self.last_cached_tokens = ct;
+            if step_idx > 0 {
+                self.later_cached_tokens += ct;
+            }
+        }
+        if let Some(cmp) = usage.completion_tokens {
+            self.completion_tokens_total += cmp;
+        }
+    }
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct StepUsage {
+    pub prompt_tokens: Option<u64>,
+    pub cached_tokens: Option<u64>,
+    pub completion_tokens: Option<u64>,
+}
+
+/// One streamed tool-call fragment: (index, id, name, argument) deltas.
+type ToolDelta = (usize, Option<String>, Option<String>, Option<String>);
+
+#[derive(Debug, Default)]
+struct ParsedSseChunk {
+    usage: Option<StepUsage>,
+    finish_reason: Option<String>,
+    reasoning_delta: Option<String>,
+    content_delta: Option<String>,
+    tool_deltas: Vec<ToolDelta>,
+}
+
+fn parse_sse_chunk(data: &str) -> Option<ParsedSseChunk> {
+    let v = serde_json::from_str::<Value>(data).ok()?;
+    let mut out = ParsedSseChunk::default();
+
+    let usage_obj = v.get("usage");
+    let timings_obj = v.get("timings");
+    if usage_obj.is_some() || timings_obj.is_some() {
+        let prompt_tokens = usage_obj
+            .and_then(|u| u.get("prompt_tokens"))
+            .and_then(Value::as_u64)
+            .or_else(|| {
+                let t = timings_obj?;
+                let c = t.get("cache_n").and_then(Value::as_u64).unwrap_or(0);
+                let p = t.get("prompt_n").and_then(Value::as_u64).unwrap_or(0);
+                (c + p > 0).then_some(c + p)
+            });
+        let cached_tokens = usage_obj
+            .and_then(|u| u.pointer("/prompt_tokens_details/cached_tokens"))
+            .and_then(Value::as_u64)
+            .or_else(|| timings_obj.and_then(|t| t.get("cache_n")).and_then(Value::as_u64));
+        let completion_tokens = usage_obj
+            .and_then(|u| u.get("completion_tokens"))
+            .and_then(Value::as_u64)
+            .or_else(|| timings_obj.and_then(|t| t.get("predicted_n")).and_then(Value::as_u64));
+        if prompt_tokens.is_some() || cached_tokens.is_some() || completion_tokens.is_some() {
+            out.usage = Some(StepUsage {
+                prompt_tokens,
+                cached_tokens,
+                completion_tokens,
+            });
+        }
+    }
+
+    if let Some(fr) = v
+        .pointer("/choices/0/finish_reason")
+        .and_then(Value::as_str)
+        && !fr.is_empty() {
+            out.finish_reason = Some(fr.to_string());
+        }
+
+    if let Some(delta) = v.pointer("/choices/0/delta") {
+        if let Some(rc) = delta.get("reasoning_content").and_then(Value::as_str)
+            && !rc.is_empty() {
+                out.reasoning_delta = Some(rc.to_string());
+            }
+        if let Some(c) = delta.get("content").and_then(Value::as_str)
+            && !c.is_empty() {
+                out.content_delta = Some(c.to_string());
+            }
+        if let Some(tcs) = delta.get("tool_calls").and_then(Value::as_array) {
+            for tc in tcs {
+                let idx = tc.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
+                let id = tc
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                let name = tc
+                    .pointer("/function/name")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                let args = tc
+                    .pointer("/function/arguments")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                out.tool_deltas.push((idx, id, name, args));
+            }
+        }
+    }
+
+    Some(out)
+}
+
+fn normalize_tool_call(step: usize, idx: usize, id: String, name: String, args: String) -> (String, String, String) {
+    let norm_id = if id.trim().is_empty() {
+        format!("call_{step}_{idx}")
+    } else {
+        id
+    };
+    let norm_args = if args.trim().is_empty() {
+        "{}".to_string()
+    } else {
+        args
+    };
+    (norm_id, name, norm_args)
+}
+
+fn estimate_prompt_tokens(messages: &[Value]) -> usize {
+    let chars: usize = messages
+        .iter()
+        .map(|m| m.to_string().len())
+        .sum();
+    chars / 3
+}
+
+/// Only compacts older tool outputs when approaching the context ceiling so
+/// normal turns stay strictly append-only for KV prefix caching.
+fn compact_old_tool_outputs(messages: &mut [Value], last_prompt_tokens: u64, threshold: usize) -> usize {
+    let est = if last_prompt_tokens > 0 {
+        last_prompt_tokens as usize
+    } else {
+        estimate_prompt_tokens(messages)
+    };
+    if est < threshold || messages.len() <= COMPACT_PROTECT_TAIL {
+        return 0;
+    }
+    let cutoff = messages.len() - COMPACT_PROTECT_TAIL;
+    let mut compacted = 0usize;
+    for msg in messages.iter_mut().take(cutoff) {
+        if msg.get("role").and_then(Value::as_str) != Some("tool") {
+            continue;
+        }
+        let len = msg
+            .get("content")
+            .and_then(Value::as_str)
+            .map(str::len)
+            .unwrap_or(0);
+        if len > COMPACT_MIN_MSG_BYTES {
+            msg["content"] = Value::String(COMPACTED_STUB.to_string());
+            compacted += 1;
+        }
+    }
+    compacted
+}
+
+struct PreparedCall {
+    id: String,
+    name: String,
+    args_str: String,
+    parsed: Result<Value, String>,
+    event_label: String,
+}
+
+fn prepare_calls(step: usize, raw_calls: Vec<(String, String, String)>) -> Vec<PreparedCall> {
+    raw_calls
+        .into_iter()
+        .enumerate()
+        .map(|(idx, (id, name, args_str))| {
+            let (id, name, args_str) = normalize_tool_call(step, idx, id, name, args_str);
+            let parsed = serde_json::from_str::<Value>(&args_str)
+                .map_err(|e| format!("invalid JSON arguments for {name}: {e}"));
+            let event_label = match &parsed {
+                Ok(v) => tools::format_tool_event(&name, v),
+                Err(_) => format!("Ran {name}"),
+            };
+            PreparedCall {
+                id,
+                name,
+                args_str,
+                parsed,
+                event_label,
+            }
+        })
+        .collect()
+}
+
+fn execute_calls(
+    calls: &[PreparedCall],
+    project_dir: &str,
+    cancel: &AtomicBool,
+    mcp_clients: &mut [McpClient],
+    session: &mut ToolSession,
+    on_event: &mut impl FnMut(StreamEvent),
+) -> Vec<(String, String, Vec<tools::MediaImage>)> {
+    let all_read_only_builtin = calls.len() > 1
+        && calls
+            .iter()
+            .all(|c| !c.name.starts_with("mcp__") && tools::is_read_only_tool(&c.name));
+
+    if all_read_only_builtin {
+        // Pre-check duplicates against session state AND within this parallel batch.
+        let mut batch_seen: HashSet<(String, String)> = HashSet::new();
+        let mut slots: Vec<Option<String>> = vec![None; calls.len()];
+        let mut slot_images: Vec<Vec<tools::MediaImage>> = vec![Vec::new(); calls.len()];
+        let mut to_run: Vec<(usize, &str, &Value)> = Vec::new();
+
+        for (i, call) in calls.iter().enumerate() {
+            on_event(StreamEvent::ToolEvent(call.event_label.clone()));
+            match &call.parsed {
+                Ok(args) => {
+                    if let Some(dup) = session.check_duplicate(&call.name, args, project_dir) {
+                        slots[i] = Some(dup);
+                    } else if !batch_seen.insert((call.name.clone(), args.to_string())) {
+                        slots[i] = Some(format!(
+                            "[unchanged: duplicate {} call in the same batch]",
+                            call.name
+                        ));
+                    } else {
+                        to_run.push((i, &call.name, args));
+                    }
+                }
+                Err(e) => {
+                    slots[i] = Some(format!("error: {e}"));
+                }
+            }
+        }
+
+        let results: Vec<(usize, ExecOutcome)> = std::thread::scope(|s| {
+            let handles: Vec<_> = to_run
+                .iter()
+                .map(|&(idx, name, args)| {
+                    s.spawn(move || (idx, tools::exec_builtin_raw(name, args, project_dir, cancel)))
+                })
+                .collect();
+            handles
+                .into_iter()
+                .filter_map(|h| h.join().ok())
+                .collect()
+        });
+
+        for (idx, mut outcome) in results {
+            if let Ok(args) = &calls[idx].parsed {
+                session.record_outcome(&calls[idx].name, args, project_dir, &mut outcome);
+            }
+            slot_images[idx] = std::mem::take(&mut outcome.images);
+            slots[idx] = Some(outcome.output);
+        }
+
+        return calls
+            .iter()
+            .enumerate()
+            .map(|(i, call)| {
+                let out = slots[i]
+                    .clone()
+                    .unwrap_or_else(|| "error: tool execution failed".into());
+                let images = std::mem::take(&mut slot_images[i]);
+                (call.id.clone(), out, images)
+            })
+            .collect();
+    }
+
+    let mut out = Vec::with_capacity(calls.len());
+    for call in calls {
+        on_event(StreamEvent::ToolEvent(call.event_label.clone()));
+        let mut images: Vec<tools::MediaImage> = Vec::new();
+        let output = match &call.parsed {
+            Ok(parsed_args) => {
+                if let Some(rest) = call.name.strip_prefix("mcp__") {
+                    if let Some((srv, tool)) = rest.split_once("__") {
+                        if let Some(client) = mcp_clients.iter_mut().find(|c| c.name == srv) {
+                            client
+                                .call_tool(tool, parsed_args.clone())
+                                .unwrap_or_else(|e| format!("error: {e}"))
+                        } else {
+                            format!("error: mcp server not found: {srv}")
+                        }
+                    } else {
+                        format!("error: invalid mcp tool name: {}", call.name)
+                    }
+                } else if let Some(dup) =
+                    session.check_duplicate(&call.name, parsed_args, project_dir)
+                {
+                    dup
+                } else {
+                    let mut outcome =
+                        tools::exec_builtin_raw(&call.name, parsed_args, project_dir, cancel);
+                    session.record_outcome(&call.name, parsed_args, project_dir, &mut outcome);
+                    images = std::mem::take(&mut outcome.images);
+                    outcome.output
+                }
+            }
+            Err(e) => format!("error: {e}"),
+        };
+        out.push((call.id.clone(), output, images));
+    }
+    out
+}
+
+/// Modalities for this request: prefer the provider spec's auto-detected
+/// value, fall back to what the caller computed.
+fn request_modalities(req: &RunRequest) -> ModelModalities {
+    req.provider
+        .models
+        .iter()
+        .find(|m| m.id == req.model_id)
+        .map(|m| m.effective_modalities())
+        .unwrap_or(req.modalities)
+}
+
+fn attachment_name(a: &str) -> String {
+    std::path::Path::new(a)
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| a.to_string())
+}
+
+/// Fail-fast gate for the message being sent right now: media the selected
+/// model cannot consume refuses the turn (older history is degraded to a
+/// text note instead, so switching models mid-thread stays usable).
+fn validate_last_user_attachments(
+    history: &[StoredMessage],
+    modalities: &ModelModalities,
+) -> Option<String> {
+    let last_user = history.iter().rev().find(|m| m.role == "user")?;
+    for a in &last_user.attachments {
+        let kind = media::classify(std::path::Path::new(a));
+        if let Some(reason) = media::block_reason(kind, modalities, &attachment_name(a)) {
+            return Some(reason);
+        }
+    }
+    None
+}
+
+fn video_note(a: &str, name: &str, frames_hint: bool) -> String {
+    let path = std::path::Path::new(a);
+    let mut detail = String::new();
+    if let Some(d) = media::probe_duration_secs(path)
+        && d > 0.0 {
+            detail.push_str(&format!("{d:.1}s"));
+        }
+    if let Some((w, h)) = media::probe_dimensions(path) {
+        if !detail.is_empty() {
+            detail.push_str(", ");
+        }
+        detail.push_str(&format!("{w}x{h}"));
+    }
+    let detail = if detail.is_empty() { String::new() } else { format!(" ({detail})") };
+    if frames_hint {
+        format!(
+            "\n\n[Video attached: {name}{detail}. This model cannot take video directly — call view_media_frames with path \"{a}\" to view it by frames (start with count=8 over the whole video, then zoom into moments with start/end).]"
+        )
+    } else {
+        format!("\n\n[Video attached: {name}{detail}, but it was not sent to the model.]")
+    }
+}
+
+/// Build the multimodal content part for one supported media attachment.
+/// Returns `None` when the file cannot be inlined (missing / too large);
+/// the caller adds a text note instead.
+fn native_media_part(a: &str, kind: media::MediaKind, modalities: &ModelModalities) -> Option<Value> {
+    let path = std::path::Path::new(a);
+    let optimized = media::optimize_stored(path);
+    let size = fs::metadata(&optimized).map(|m| m.len()).unwrap_or(u64::MAX);
+    if size > media::MAX_INLINE_BYTES {
+        return None;
+    }
+    match kind {
+        media::MediaKind::Image | media::MediaKind::Gif => {
+            if !modalities.image {
+                return None;
+            }
+            let uri = media::data_uri_for(&optimized).ok()?;
+            Some(json!({ "type": "image_url", "image_url": { "url": uri } }))
+        }
+        media::MediaKind::Video => {
+            if !modalities.video {
+                return None;
+            }
+            let uri = media::data_uri_for(&optimized).ok()?;
+            Some(json!({ "type": "video_url", "video_url": { "url": uri } }))
+        }
+        media::MediaKind::Audio => {
+            if !modalities.audio {
+                return None;
+            }
+            let bytes = fs::read(&optimized).ok()?;
+            let format = optimized
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("mp3")
+                .to_ascii_lowercase();
+            Some(json!({
+                "type": "input_audio",
+                "input_audio": { "data": media::base64_encode(&bytes), "format": format }
+            }))
+        }
+        _ => None,
+    }
+}
+
+/// Turn stored history into API messages, attaching supported media as
+/// native content parts (optimized in place first), routing video/GIFs to
+/// the frames tool for image-only models, and embedding text files as
+/// snippets exactly as before.
+fn build_history_messages(
+    history: &[StoredMessage],
+    modalities: &ModelModalities,
+) -> Vec<Value> {
+    let last_user_idx = history.iter().rposition(|m| m.role == "user");
+    let mut messages = Vec::new();
+    for (idx, m) in history.iter().enumerate() {
+        if m.role != "user" && m.role != "assistant" && m.role != "system" {
+            continue;
+        }
+        if m.role == "assistant" && m.content.trim().is_empty() && m.attachments.is_empty() {
+            continue;
+        }
+        let mut content = m.content.clone();
+        let mut parts: Vec<Value> = Vec::new();
+        let is_current = Some(idx) == last_user_idx;
+        for a in &m.attachments {
+            let path = std::path::Path::new(a);
+            let kind = media::classify(path);
+            let name = attachment_name(a);
+            if kind.is_media() {
+                if let Some(_reason) = media::block_reason(kind, modalities, &name) {
+                    // The current message was already refused up front; for
+                    // older history, degrade honestly to a note.
+                    if !is_current {
+                        content.push_str(&format!(
+                            "\n\n[Attached {} `{name}` was not sent: the selected model ({}) cannot view it.]",
+                            kind.label(),
+                            modalities.label()
+                        ));
+                    }
+                    continue;
+                }
+                // Native where the model supports it.
+                let native_ok = match kind {
+                    media::MediaKind::Image => modalities.image,
+                    media::MediaKind::Gif => modalities.image,
+                    media::MediaKind::Video => modalities.video,
+                    media::MediaKind::Audio => modalities.audio,
+                    _ => false,
+                };
+                if native_ok {
+                    if let Some(part) = native_media_part(a, kind, modalities) {
+                        parts.push(part);
+                        continue;
+                    }
+                    // Too large / unreadable to inline: fall through to the
+                    // frames tool for animated media when possible.
+                    if matches!(kind, media::MediaKind::Video | media::MediaKind::Gif)
+                        && modalities.image
+                    {
+                        content.push_str(&video_note(a, &name, true));
+                    } else if kind == media::MediaKind::Video || kind == media::MediaKind::Gif {
+                        content.push_str(&video_note(a, &name, false));
+                    } else {
+                        content.push_str(&format!("\n\n[Attached {} `{name}` could not be sent (missing or too large).]", kind.label()));
+                    }
+                    continue;
+                }
+                // Image-capable but no native video/GIF path: view by frames.
+                if matches!(kind, media::MediaKind::Video | media::MediaKind::Gif) && modalities.image {
+                    content.push_str(&video_note(a, &name, true));
+                    continue;
+                }
+                if matches!(kind, media::MediaKind::Video | media::MediaKind::Gif) && modalities.video {
+                    content.push_str(&video_note(a, &name, false));
+                    continue;
+                }
+                content.push_str(&format!("\n\n[Attached {} `{name}` was not sent.]", kind.label()));
+                continue;
+            }
+            // Text/other files keep the long-standing snippet behavior.
+            if let Ok(text) = fs::read_to_string(a) {
+                let snippet = truncate_utf8(&text, 16_000);
+                content.push_str(&format!("\n\n[Attached: {a}]\n```\n{snippet}\n```"));
+            } else {
+                content.push_str(&format!("\n\n[Attached file: {a}]"));
+            }
+        }
+        if parts.is_empty() {
+            messages.push(json!({ "role": m.role, "content": content }));
+        } else {
+            let mut arr: Vec<Value> = Vec::new();
+            if !content.is_empty() {
+                arr.push(json!({ "type": "text", "text": content }));
+            }
+            arr.extend(parts);
+            messages.push(json!({ "role": m.role, "content": arr }));
+        }
+    }
+    messages
+}
+
+pub fn run_turn(req: RunRequest, on_event: impl FnMut(StreamEvent)) {
+    let _ = run_turn_with_metrics(req, on_event);
+}
+
+pub fn run_turn_with_metrics(req: RunRequest, mut on_event: impl FnMut(StreamEvent)) -> TurnMetrics {
+    let mut metrics = TurnMetrics::default();
+    let modalities = request_modalities(&req);
+    // Refuse media this model cannot consume before paying any startup cost.
+    if let Some(reason) = validate_last_user_attachments(&req.history, &modalities) {
+        metrics.error = Some(reason.clone());
+        on_event(StreamEvent::Error(reason));
+        return metrics;
+    }
+    let is_builtin = req.provider.display_name == builtin::BUILTIN_PROVIDER_NAME;
+
+    if is_builtin {
+        if let Err(e) = builtin::ensure_downloaded_and_running(&req.cancel, |msg| {
+            on_event(StreamEvent::Status(msg));
+        }) {
+            if e == "cancelled" || e == "download cancelled" {
+                on_event(StreamEvent::Done);
+            } else {
+                metrics.error = Some(e.clone());
+                on_event(StreamEvent::Error(e));
+            }
+            return metrics;
+        }
+    } else if let Some(lc) = req.provider.lifecycle.as_ref()
+        && lc.auto_start {
+            on_event(StreamEvent::Status("Starting provider…".into()));
+            if let Err(e) = lifecycle::ensure_started_and_loaded(lc) {
+                metrics.error = Some(e.clone());
+                on_event(StreamEvent::Error(e));
+                return metrics;
+            }
+        }
+
+    let skills = discover_skills(&req.skills_dirs, &req.project_dir);
+    let system_prompt = build_system_prompt(&skills, &req.project_dir);
+
+    let mut mcp_clients = Vec::new();
+    let mut tool_defs = tools::builtin_tools();
+    // Image-capable models without native video get the frames tool so they
+    // can still view videos/GIFs efficiently, frame by frame.
+    if modalities.image && !modalities.video {
+        tool_defs.push(tools::view_frames_tool());
+    }
+    let mut mcp_tools = Vec::new();
+    for sc in req.mcp_servers.iter().filter(|s| s.enabled) {
+        if let Ok(mut client) = McpClient::spawn(sc) {
+            if let Ok(listed) = client.list_tools() {
+                mcp_tools.extend(listed);
+            }
+            mcp_clients.push(client);
+        }
+    }
+    mcp_tools.sort_by(|a, b| a.server_name.cmp(&b.server_name).then_with(|| a.name.cmp(&b.name)));
+    for t in mcp_tools {
+        tool_defs.push(json!({
+            "type": "function",
+            "function": {
+                "name": format!("mcp__{}__{}", t.server_name, t.name),
+                "description": t.description,
+                "parameters": t.input_schema,
+            }
+        }));
+    }
+
+    let mut messages = vec![json!({ "role": "system", "content": system_prompt })];
+    messages.extend(build_history_messages(&req.history, &modalities));
+
+    let endpoint = format!("{}/chat/completions", req.provider.base_url.trim_end_matches('/'));
+    let agent = ureq::AgentBuilder::new()
+        .timeout(Duration::from_secs(300))
+        .build();
+    let compact_threshold = if is_builtin {
+        COMPACT_THRESHOLD_BUILTIN
+    } else {
+        COMPACT_THRESHOLD_EXTERNAL
+    };
+    let mut session = ToolSession::new();
+    let mut emitted_content_before_tool = false;
+
+    on_event(StreamEvent::Status("Thinking…".into()));
+
+    const MAX_STEPS: usize = 64;
+    for step in 0..MAX_STEPS {
+        if req.cancel.load(Ordering::SeqCst) {
+            on_event(StreamEvent::Done);
+            return metrics;
+        }
+        compact_old_tool_outputs(&mut messages, metrics.last_prompt_tokens, compact_threshold);
+
+        let mut body = json!({
+            "model": req.model_id,
+            "messages": messages,
+            "stream": true,
+            "max_tokens": 16384,
+        });
+        if !tool_defs.is_empty() {
+            body["tools"] = Value::Array(tool_defs.clone());
+        }
+        if is_builtin {
+            body["cache_prompt"] = json!(true);
+            body["stream_options"] = json!({ "include_usage": true });
+        }
+        if let Some(level) = req.reasoning_level.as_deref() {
+            if is_builtin {
+                let think = !level.eq_ignore_ascii_case("off");
+                body["chat_template_kwargs"] = json!({ "enable_thinking": think });
+            } else if !level.eq_ignore_ascii_case("off") {
+                body["reasoning_effort"] = json!(level);
+            }
+        }
+
+        let mut http = agent.post(&endpoint).set("Content-Type", "application/json");
+        if let Some(key) = req.provider.api_key.as_deref()
+            && !key.trim().is_empty() {
+                http = http.set("Authorization", &format!("Bearer {}", key.trim()));
+            }
+
+        let resp = match http.send_json(body) {
+            Ok(r) => r,
+            Err(e) => {
+                let msg = format!("request failed: {e}");
+                metrics.error = Some(msg.clone());
+                on_event(StreamEvent::Error(msg));
+                return metrics;
+            }
+        };
+
+        let reader = BufReader::new(resp.into_reader());
+        let mut assistant_content = String::new();
+        let mut assistant_reasoning = String::new();
+        let mut pending_calls: Vec<(String, String, String)> = Vec::new();
+        let mut finish_reason: Option<String> = None;
+        let mut step_usage = StepUsage::default();
+        let mut need_step_sep = emitted_content_before_tool;
+
+        for line_res in reader.lines() {
+            let line = match line_res {
+                Ok(l) => l,
+                Err(e) => {
+                    let msg = format!("stream read failed: {e}");
+                    metrics.error = Some(msg.clone());
+                    on_event(StreamEvent::Error(msg));
+                    return metrics;
+                }
+            };
+            if req.cancel.load(Ordering::SeqCst) {
+                on_event(StreamEvent::Done);
+                return metrics;
+            }
+            let Some(data) = line.strip_prefix("data:") else {
+                continue;
+            };
+            let data = data.trim();
+            if data == "[DONE]" {
+                break;
+            }
+            let Some(chunk) = parse_sse_chunk(data) else {
+                continue;
+            };
+            if let Some(u) = chunk.usage {
+                if u.prompt_tokens.is_some() {
+                    step_usage.prompt_tokens = u.prompt_tokens;
+                }
+                if u.cached_tokens.is_some() {
+                    step_usage.cached_tokens = u.cached_tokens;
+                }
+                if u.completion_tokens.is_some() {
+                    step_usage.completion_tokens = u.completion_tokens;
+                }
+            }
+            if let Some(fr) = chunk.finish_reason {
+                finish_reason = Some(fr);
+            }
+            if let Some(rc) = chunk.reasoning_delta {
+                assistant_reasoning.push_str(&rc);
+                on_event(StreamEvent::ReasoningDelta(rc));
+            }
+            if let Some(c) = chunk.content_delta {
+                if need_step_sep {
+                    on_event(StreamEvent::ContentDelta("\n\n".into()));
+                    need_step_sep = false;
+                }
+                assistant_content.push_str(&c);
+                on_event(StreamEvent::ContentDelta(c));
+            }
+            for (idx, id, name, args) in chunk.tool_deltas {
+                while pending_calls.len() <= idx {
+                    pending_calls.push((String::new(), String::new(), String::new()));
+                }
+                if let Some(id_s) = id
+                    && pending_calls[idx].0.is_empty() {
+                        pending_calls[idx].0.push_str(&id_s);
+                    }
+                if let Some(n) = name {
+                    pending_calls[idx].1.push_str(&n);
+                }
+                if let Some(a) = args {
+                    pending_calls[idx].2.push_str(&a);
+                }
+            }
+        }
+
+        metrics.steps += 1;
+        metrics.record_step_usage(step, &step_usage);
+
+        if pending_calls.is_empty() {
+            metrics.final_content = assistant_content.clone();
+            if assistant_content.trim().is_empty()
+                && !assistant_reasoning.is_empty()
+                && finish_reason.as_deref() == Some("length")
+            {
+                let msg = "model hit the output token limit before finishing its reply".to_string();
+                metrics.error = Some(msg.clone());
+                on_event(StreamEvent::Error(msg));
+            } else {
+                on_event(StreamEvent::Done);
+            }
+            return metrics;
+        }
+
+        if !assistant_content.trim().is_empty() {
+            emitted_content_before_tool = true;
+        }
+
+        let prepared = prepare_calls(step, pending_calls);
+        metrics.tool_calls += prepared.len();
+        for c in &prepared {
+            metrics.tool_names.push(c.name.clone());
+        }
+
+        let mut assistant_msg = json!({
+            "role": "assistant",
+            "content": assistant_content,
+            "tool_calls": prepared.iter().map(|c| json!({
+                "id": c.id,
+                "type": "function",
+                "function": { "name": c.name, "arguments": c.args_str }
+            })).collect::<Vec<_>>()
+        });
+        if !assistant_reasoning.is_empty() {
+            assistant_msg["reasoning_content"] = Value::String(assistant_reasoning);
+        }
+        messages.push(assistant_msg);
+
+        let outputs = execute_calls(
+            &prepared,
+            &req.project_dir,
+            &req.cancel,
+            &mut mcp_clients,
+            &mut session,
+            &mut on_event,
+        );
+        for (id, output, images) in outputs {
+            if !images.is_empty() && modalities.image {
+                // Frame tool results ride as native image parts so an
+                // image-capable model actually sees the extracted frames.
+                let mut content: Vec<Value> =
+                    vec![json!({ "type": "text", "text": output })];
+                for img in &images {
+                    if let Ok(uri) = media::data_uri_for(&img.path) {
+                        content.push(json!({
+                            "type": "image_url",
+                            "image_url": { "url": uri }
+                        }));
+                    }
+                }
+                messages.push(json!({
+                    "role": "tool",
+                    "tool_call_id": id,
+                    "content": content
+                }));
+            } else if !images.is_empty() {
+                let paths: Vec<String> = images
+                    .iter()
+                    .map(|i| format!("{} ({})", i.path.display(), i.caption))
+                    .collect();
+                messages.push(json!({
+                    "role": "tool",
+                    "tool_call_id": id,
+                    "content": format!("{output}\n[Extracted frames: {}]", paths.join(", "))
+                }));
+            } else {
+                messages.push(json!({
+                    "role": "tool",
+                    "tool_call_id": id,
+                    "content": output
+                }));
+            }
+        }
+    }
+
+    let msg = format!("stopped after reaching the {MAX_STEPS}-step tool limit");
+    metrics.error = Some(msg.clone());
+    on_event(StreamEvent::Error(msg));
+    metrics
+}
+
+/// Auto-detect models from an OpenAI-compatible `GET {base_url}/models` endpoint.
+pub fn fetch_models(provider: &ProviderConfig) -> Result<Vec<ModelSpec>, String> {
+    let endpoint = format!("{}/models", provider.base_url.trim_end_matches('/'));
+    let agent = ureq::AgentBuilder::new()
+        .timeout(Duration::from_secs(8))
+        .build();
+    let mut http = agent.get(&endpoint).set("Accept", "application/json");
+    if let Some(key) = provider.api_key.as_deref()
+        && !key.trim().is_empty() {
+            http = http.set("Authorization", &format!("Bearer {}", key.trim()));
+        }
+    let resp = http
+        .call()
+        .map_err(|e| format!("GET {endpoint}: {e}"))?;
+    let json: Value = resp
+        .into_json()
+        .map_err(|e| format!("invalid /models JSON: {e}"))?;
+    let arr = json
+        .get("data")
+        .and_then(Value::as_array)
+        .or_else(|| json.as_array())
+        .ok_or_else(|| "missing data array in /models response".to_string())?;
+    let mut out = Vec::new();
+    for item in arr {
+        let Some(id) = item.get("id").and_then(Value::as_str) else {
+            continue;
+        };
+        let display_name = item
+            .get("name")
+            .or_else(|| item.get("display_name"))
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        let reasoning_levels = item
+            .get("reasoning_levels")
+            .and_then(Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter_map(|x| x.as_str().map(str::to_string))
+                    .collect::<Vec<_>>()
+            })
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| vec!["off".into(), "low".into(), "high".into(), "xhigh".into()]);
+        // Modalities are auto-detected silently alongside reasoning levels:
+        // whatever shape the provider reports, else name-based inference at
+        // use time decides (see ModelSpec::effective_modalities).
+        let modalities = detect_modalities_from_api(item, id, display_name.as_deref());
+        out.push(ModelSpec {
+            id: id.to_string(),
+            display_name,
+            reasoning_levels,
+            enabled: true,
+            modalities,
+        });
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn parse_sse_chunk_extracts_usage_timings_and_finish_reason() {
+        let final_chunk = r#"{"choices":[],"usage":{"prompt_tokens":1200,"completion_tokens":85,"prompt_tokens_details":{"cached_tokens":1100}},"timings":{"cache_n":1100,"prompt_n":100,"predicted_n":85}}"#;
+        let parsed = parse_sse_chunk(final_chunk).unwrap();
+        assert_eq!(
+            parsed.usage,
+            Some(StepUsage {
+                prompt_tokens: Some(1200),
+                cached_tokens: Some(1100),
+                completion_tokens: Some(85),
+            })
+        );
+
+        let timing_only = r#"{"choices":[{"index":0,"delta":{},"finish_reason":"length"}],"timings":{"cache_n":400,"prompt_n":50,"predicted_n":16384}}"#;
+        let parsed2 = parse_sse_chunk(timing_only).unwrap();
+        assert_eq!(parsed2.finish_reason.as_deref(), Some("length"));
+        assert_eq!(
+            parsed2.usage,
+            Some(StepUsage {
+                prompt_tokens: Some(450),
+                cached_tokens: Some(400),
+                completion_tokens: Some(16384),
+            })
+        );
+    }
+
+    #[test]
+    fn normalize_tool_call_fills_empty_id_and_args() {
+        let (id, name, args) = normalize_tool_call(3, 1, "".into(), "find_files".into(), "  ".into());
+        assert_eq!(id, "call_3_1");
+        assert_eq!(name, "find_files");
+        assert_eq!(args, "{}");
+    }
+
+    #[test]
+    fn compaction_leaves_normal_turns_untouched_and_trims_only_old_large_tool_outputs() {
+        let big = "x".repeat(3000);
+        let mut msgs = vec![
+            json!({"role": "system", "content": "sys"}),
+            json!({"role": "user", "content": "hi"}),
+            json!({"role": "assistant", "content": "", "tool_calls": []}),
+            json!({"role": "tool", "tool_call_id": "1", "content": big}),
+            json!({"role": "assistant", "content": "ok"}),
+            json!({"role": "user", "content": "next"}),
+            json!({"role": "assistant", "content": "", "tool_calls": []}),
+            json!({"role": "tool", "tool_call_id": "2", "content": big}),
+        ];
+
+        assert_eq!(compact_old_tool_outputs(&mut msgs, 10_000, 48_000), 0);
+        assert_eq!(msgs[3]["content"].as_str().unwrap().len(), 3000);
+
+        assert_eq!(compact_old_tool_outputs(&mut msgs, 50_000, 48_000), 1);
+        assert_eq!(msgs[3]["content"].as_str().unwrap(), COMPACTED_STUB);
+        assert_eq!(msgs[7]["content"].as_str().unwrap().len(), 3000);
+    }
+
+    #[test]
+    fn parallel_read_only_batch_preserves_order_and_dedups_within_batch() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("bw_harness_par_{nanos}"));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("a.txt"), "AAA").unwrap();
+        fs::write(dir.join("b.txt"), "BBB").unwrap();
+
+        let prepared = prepare_calls(
+            0,
+            vec![
+                ("id1".into(), "read_file".into(), r#"{"path":"a.txt"}"#.into()),
+                ("id2".into(), "read_file".into(), r#"{"path":"b.txt"}"#.into()),
+                ("id3".into(), "read_file".into(), r#"{"path":"a.txt"}"#.into()),
+            ],
+        );
+        let cancel = AtomicBool::new(false);
+        let mut session = ToolSession::new();
+        let mut events = Vec::new();
+        let outputs = execute_calls(
+            &prepared,
+            &dir.to_string_lossy(),
+            &cancel,
+            &mut [],
+            &mut session,
+            &mut |ev| events.push(ev),
+        );
+        assert_eq!(outputs.len(), 3);
+        assert_eq!(outputs[0].0, "id1");
+        assert!(outputs[0].1.contains("AAA"));
+        assert_eq!(outputs[1].0, "id2");
+        assert!(outputs[1].1.contains("BBB"));
+        assert_eq!(outputs[2].0, "id3");
+        assert!(outputs[2].1.contains("duplicate read_file"));
+        assert_eq!(events.len(), 3);
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn attachment_gate_refuses_media_for_text_only_last_user_message() {
+        let dir = make_live_temp_dir("gate");
+        let img = dir.join("pic.png");
+        fs::write(&img, b"\x89PNG").unwrap();
+        let mut msg = user_msg("look");
+        msg.attachments = vec![img.to_string_lossy().into_owned()];
+
+        let reason = validate_last_user_attachments(
+            &[msg.clone()],
+            &ModelModalities::text_only(),
+        );
+        assert!(reason.unwrap().contains("can't view images"));
+
+        let image_model = ModelModalities {
+            text: true,
+            image: true,
+            video: false,
+            audio: false,
+        };
+        assert!(validate_last_user_attachments(&[msg], &image_model).is_none());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn history_building_sends_native_image_and_frames_note_for_video() {
+        let dir = make_live_temp_dir("native");
+        let img = dir.join("pic.png");
+        fs::write(&img, include_bytes!("../assets/brands/png/qwen.png")).unwrap();
+
+        let image_model = ModelModalities {
+            text: true,
+            image: true,
+            video: false,
+            audio: false,
+        };
+        let mut msg = user_msg("what is this?");
+        msg.attachments = vec![img.to_string_lossy().into_owned()];
+        let msgs = build_history_messages(&[msg], &image_model);
+        let content = msgs[0]["content"].as_array().expect("multimodal array");
+        assert_eq!(content[0]["type"], "text");
+        assert_eq!(content[1]["type"], "image_url");
+        assert!(content[1]["image_url"]["url"]
+            .as_str()
+            .unwrap()
+            .starts_with("data:image/png;base64,"));
+
+        // Video on an image-only model: no native part, frames-tool guidance.
+        if media::ffmpeg_available() {
+            let vid = dir.join("clip.mp4");
+            let made = std::process::Command::new("ffmpeg")
+                .args([
+                    "-y", "-v", "error", "-f", "lavfi",
+                    "-i", "testsrc=duration=2:size=320x240:rate=10",
+                    "-pix_fmt", "yuv420p",
+                ])
+                .arg(&vid)
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
+            if made {
+                // Keep the temp video outside managed storage: optimize in
+                // place still works (marker sidecar next to the file).
+                let mut vmsg = user_msg("describe the video");
+                vmsg.attachments = vec![vid.to_string_lossy().into_owned()];
+                let msgs = build_history_messages(&[vmsg], &image_model);
+                let text = msgs[0]["content"].as_str().expect("plain text content");
+                assert!(text.contains("view_media_frames"), "got: {text}");
+                assert!(text.contains("clip.mp4"));
+
+                // Video-capable model gets a native video_url part.
+                let video_model = ModelModalities {
+                    text: true,
+                    image: true,
+                    video: true,
+                    audio: false,
+                };
+                let mut vmsg2 = user_msg("describe the video");
+                vmsg2.attachments = vec![vid.to_string_lossy().into_owned()];
+                let msgs = build_history_messages(&[vmsg2], &video_model);
+                let content = msgs[0]["content"].as_array().expect("multimodal array");
+                assert!(content
+                    .iter()
+                    .any(|p| p["type"] == "video_url"), "got: {content:?}");
+            }
+        }
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn turn_metrics_buckets_first_and_later_step_usage() {
+        let mut m = TurnMetrics::default();
+        m.record_step_usage(
+            0,
+            &StepUsage {
+                prompt_tokens: Some(1000),
+                cached_tokens: Some(0),
+                completion_tokens: Some(50),
+            },
+        );
+        m.record_step_usage(
+            1,
+            &StepUsage {
+                prompt_tokens: Some(1200),
+                cached_tokens: Some(1080),
+                completion_tokens: Some(40),
+            },
+        );
+        assert_eq!(m.first_step_prompt_tokens, 1000);
+        assert_eq!(m.later_prompt_tokens, 1200);
+        assert_eq!(m.later_cached_tokens, 1080);
+        assert_eq!(m.last_cached_tokens, 1080);
+    }
+
+    fn builtin_test_provider() -> ProviderConfig {
+        builtin::default_provider_config()
+    }
+
+    fn make_live_temp_dir(tag: &str) -> std::path::PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("bw_live_{tag}_{nanos}"));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn print_metrics(label: &str, m: &TurnMetrics) {
+        println!("\n=== {label} ===");
+        println!(
+            "steps={} tool_calls={} tools={:?} err={:?}",
+            m.steps, m.tool_calls, m.tool_names, m.error
+        );
+        println!(
+            "first_prompt={} prompt_total={} cached_total={} comp_total={} cache_hit_after_first={:.1}%",
+            m.first_step_prompt_tokens,
+            m.prompt_tokens_total,
+            m.cached_tokens_total,
+            m.completion_tokens_total,
+            if m.later_prompt_tokens == 0 {
+                0.0
+            } else {
+                m.later_cached_tokens as f64 / m.later_prompt_tokens as f64 * 100.0
+            }
+        );
+        println!("--- final_content ({} chars) ---\n{}", m.final_content.len(), m.final_content);
+    }
+
+    fn run_live(dir: &std::path::Path, history: Vec<StoredMessage>) -> TurnMetrics {
+        let req = RunRequest {
+            provider: builtin_test_provider(),
+            modalities: ModelModalities::text_only(),
+            model_id: builtin::BUILTIN_MODEL_ID.to_string(),
+            reasoning_level: Some("high".to_string()),
+            project_dir: dir.to_string_lossy().into_owned(),
+            history,
+            skills_dirs: Vec::new(),
+            mcp_servers: Vec::new(),
+            cancel: Arc::new(AtomicBool::new(false)),
+        };
+        run_turn_with_metrics(req, |_| {})
+    }
+
+    fn user_msg(text: &str) -> StoredMessage {
+        StoredMessage {
+            role: "user".into(),
+            content: text.into(),
+            reasoning: String::new(),
+            attachments: Vec::new(),
+            tool_events: Vec::new(),
+        }
+    }
+
+    fn asst_msg(text: &str) -> StoredMessage {
+        StoredMessage {
+            role: "assistant".into(),
+            content: text.into(),
+            reasoning: String::new(),
+            attachments: Vec::new(),
+            tool_events: Vec::new(),
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn live_nemotron_eval_suite() {
+        // 1. Multi-turn cache + prompt token overhead
+        let empty = make_live_temp_dir("empty");
+        let m_greet = run_live(&empty, vec![user_msg("hey")]);
+        print_metrics("1A. Greeting", &m_greet);
+
+        let m_cook = run_live(
+            &empty,
+            vec![user_msg(
+                "Hey, what's a good 15-minute weeknight dinner I can make with chicken thighs and rice?",
+            )],
+        );
+        print_metrics("1B. Non-SWE Cooking", &m_cook);
+
+        let m_hash = run_live(
+            &empty,
+            vec![user_msg(
+                "Explain briefly why hash maps are usually O(1) lookup, and when they degrade.",
+            )],
+        );
+        print_metrics("1C. Style & LaTeX Check (Hash Maps)", &m_hash);
+
+        let t1 = run_live(
+            &empty,
+            vec![user_msg("Pick a short memorable name for a fast CLI note app.")],
+        );
+        let t2 = run_live(
+            &empty,
+            vec![
+                user_msg("Pick a short memorable name for a fast CLI note app."),
+                asst_msg(&t1.final_content),
+                user_msg("Give me a 5-word tagline for that name."),
+            ],
+        );
+        let t3 = run_live(
+            &empty,
+            vec![
+                user_msg("Pick a short memorable name for a fast CLI note app."),
+                asst_msg(&t1.final_content),
+                user_msg("Give me a 5-word tagline for that name."),
+                asst_msg(&t2.final_content),
+                user_msg("Now write a one-line cargo install hint assuming it's a Rust crate."),
+            ],
+        );
+        println!(
+            "\n=== 1D. 3-Turn Cache Check ===\nT1 prompt={} cached={}\nT2 prompt={} cached={} ({:.1}%)\nT3 prompt={} cached={} ({:.1}%)",
+            t1.first_step_prompt_tokens, t1.last_cached_tokens,
+            t2.first_step_prompt_tokens, t2.last_cached_tokens,
+            if t2.first_step_prompt_tokens > 0 { t2.last_cached_tokens as f64 / t2.first_step_prompt_tokens as f64 * 100.0 } else { 0.0 },
+            t3.first_step_prompt_tokens, t3.last_cached_tokens,
+            if t3.first_step_prompt_tokens > 0 { t3.last_cached_tokens as f64 / t3.first_step_prompt_tokens as f64 * 100.0 } else { 0.0 },
+        );
+
+        // 2. SWE bug fix + natural auto-verification (prompt does NOT say "run tests")
+        let bug_dir = make_live_temp_dir("bugfix");
+        fs::write(
+            bug_dir.join("billing.py"),
+            "def parse_discount(code: str, subtotal: float) -> float:\n\
+             \tif code == \"SAVE10\":\n\
+             \t\treturn subtotal * 0.10\n\
+             \tif code == \"HALF\":\n\
+             \t\treturn subtotal * 0.50\n\
+             \tif code == \"FLAT20\":\n\
+             \t\treturn 20.0\n\
+             \treturn 0.0\n\n\
+             def checkout_total(items: list[float], code: str = \"\") -> float:\n\
+             \tsubtotal = sum(items)\n\
+             \treturn subtotal - parse_discount(code, subtotal)\n",
+        )
+        .unwrap();
+        fs::write(
+            bug_dir.join("test_billing.py"),
+            "import unittest\n\
+             from billing import checkout_total\n\n\
+             class TestBilling(unittest.TestCase):\n\
+             \tdef test_flat20_clamps_to_zero(self):\n\
+             \t\tself.assertEqual(checkout_total([5.0, 7.0], 'FLAT20'), 0.0)\n\
+             \tdef test_flat20_normal(self):\n\
+             \t\tself.assertEqual(checkout_total([50.0], 'FLAT20'), 30.0)\n\
+             \tdef test_case_and_whitespace(self):\n\
+             \t\tself.assertAlmostEqual(checkout_total([100.0], '  save10  '), 90.0)\n\
+             \t\tself.assertAlmostEqual(checkout_total([40.0], 'half'), 20.0)\n\
+             \t\tself.assertEqual(checkout_total([10.0], '  flat20 '), 0.0)\n\n\
+             if __name__ == '__main__':\n\
+             \tunittest.main()\n",
+        )
+        .unwrap();
+        let m_bug = run_live(
+            &bug_dir,
+            vec![user_msg(
+                "Fix the bug where FLAT20 can produce a negative checkout total on small orders, and handle case-insensitive coupon codes with whitespace.",
+            )],
+        );
+        print_metrics("2. SWE Bug Fix (Auto-Test?)", &m_bug);
+        let unittest = std::process::Command::new("python")
+            .args(["-m", "unittest", "test_billing.py"])
+            .current_dir(&bug_dir)
+            .output();
+        match unittest {
+            Ok(out) => println!(
+                "billing unittest exit={:?} passed={}\n{}",
+                out.status.code(),
+                out.status.success(),
+                String::from_utf8_lossy(&out.stderr).trim()
+            ),
+            Err(e) => println!("billing unittest failed to run: {e}"),
+        }
+        println!(
+            "billing.py after edit:\n{}",
+            fs::read_to_string(bug_dir.join("billing.py")).unwrap_or_default()
+        );
+
+        // 3. SWE scratch task
+        let scratch_dir = make_live_temp_dir("scratch");
+        let m_scratch = run_live(
+            &scratch_dir,
+            vec![user_msg(
+                "Create a small Python script `stats.py` that reads numbers from CLI args and prints count, mean, median, and min/max cleanly. Handle empty or invalid input with a non-zero exit code.",
+            )],
+        );
+        print_metrics("3. SWE Scratch Task", &m_scratch);
+        println!(
+            "stats.py exists={} len={}",
+            scratch_dir.join("stats.py").exists(),
+            fs::read_to_string(scratch_dir.join("stats.py")).map(|s| s.len()).unwrap_or(0)
+        );
+
+        // 4. Live web research
+        let m_web = run_live(
+            &empty,
+            vec![user_msg(
+                "What is the latest stable version of Rust and one headline feature it stabilized?",
+            )],
+        );
+        print_metrics("4. Live Web Research (Latest Rust)", &m_web);
+
+        // 5. Anti-hallucination
+        let m_hallu = run_live(
+            &empty,
+            vec![user_msg(
+                "What does the `--turbo-quant-v9` flag do in `llama-server`?",
+            )],
+        );
+        print_metrics("5. Anti-Hallucination (Fake Flag)", &m_hallu);
+
+        let _ = fs::remove_dir_all(empty);
+        let _ = fs::remove_dir_all(bug_dir);
+        let _ = fs::remove_dir_all(scratch_dir);
+    }
+
+    #[test]
+    #[ignore]
+    fn live_search_probe() {
+        let report = blackwall_search::probe_live().unwrap();
+        println!("=== LIVE PROVIDER PROBE ===\n{}", serde_json::to_string_pretty(&report).unwrap());
+
+        for (label, prof, fetch_top) in [
+            ("balanced", Some("balanced"), 1),
+            ("web", Some("web"), 0),
+            ("news", Some("news"), 0),
+        ] {
+            let opts = blackwall_search::SearchOptions {
+                query: "latest stable Rust release announcement",
+                max_results: 5,
+                profile: prof,
+                freshness: None,
+                domain: None,
+                fetch_top,
+                fetch_chars: 1200,
+            };
+            match blackwall_search::search_formatted(&opts) {
+                Ok(out) => println!(
+                    "\n=== SEARCH [{label}, fetch_top={fetch_top}] count={} failed={} ===\n{}",
+                    out.count, out.all_sources_failed, out.text
+                ),
+                Err(e) => println!("\n=== SEARCH [{label}] ERR: {e}"),
+            }
+        }
+    }
+}
