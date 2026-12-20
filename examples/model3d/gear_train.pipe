@@ -1,0 +1,14 @@
+# Two meshing gears + bracket plate with bolt holes (print-ready STL/GLB).
+g1 = gear(module=0.18, teeth=18, thickness=0.3, bore=0.35) | mat("steel", roughness=0.35)
+g2 = gear(module=0.18, teeth=12, thickness=0.3, bore=0.28)
+  | move(0.18 * (18 + 12) / 2, 0, 0) | rot(0, 0, 180 / 12) | mat("copper", roughness=0.4)
+plate = box(4.6, 1.4, 0.18, z0=-0.15)
+  | cut(cyl(0.09, 0.4, segs=20), at=[(-2.0, 0.45, 0), (-2.0, -0.45, 0), (2.0, 0.45, 0), (2.0, -0.45, 0)])
+  | mat(color=(0.3, 0.32, 0.35), metallic=0.8, roughness=0.5)
+axle1 = cyl(0.16, 0.8, segs=24) | mat("steel")
+axle2 = cyl(0.13, 0.8, segs=24, at=(2.7, 0, 0)) | mat("steel")
+
+world(color=(0.4, 0.42, 0.46), strength=0.5)
+light("area", at=(-2.5, -3, 4.5), look=(1, 0, 0), power=380, size=2.5)
+camera((1.2, -4.6, 3.2), (1.2, 0, 0.2), fov=42)
+render(size=(960, 640), spp=40)

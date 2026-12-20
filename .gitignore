@@ -3,3 +3,4 @@ packaging/stage/
 .cargo/
 .DS_Store
 *.log
+out/

@@ -142,7 +142,8 @@ Workspace & code:
 - Inspect first with find_files, search_files, and targeted read_file ranges (batch independent reads in parallel); never re-read unchanged context.
 - Use edit_file for edits (matching existing indentation/style); use write_file for new files or small full rewrites.
 - Write clean, idiomatic, optimized code with minimal imports and brief comments only for non-obvious intent.
-- After code changes, run existing tests or a smoke test with run_command when a runtime exists; fix failures before replying.";
+- After code changes, run existing tests or a smoke test with run_command when a runtime exists; fix failures before replying.
+- 3D models, renders, textures and animation: use the model3d tool (action=spec first if unsure; eval returns watertight/volume/bbox checks per part plus a preview image when you can see images).";
 
 pub fn build_system_prompt(skills: &[Skill], project_dir: &str) -> String {
     let date = today_utc_ymd();

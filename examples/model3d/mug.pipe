@@ -1,0 +1,17 @@
+# Ceramic mug on a walnut table, morning window light.
+table_top = box(3.2, 2.2, 0.08, z0=0.72) | mat("wood", color=(0.42, 0.28, 0.16), roughness=0.7)
+leg = box(0.09, 0.09, 0.72, z0=0) | mat("wood", color=(0.36, 0.24, 0.14), roughness=0.8)
+table = table_top | add(leg, at=[(1.45, 0.95, 0), (1.45, -0.95, 0), (-1.45, 0.95, 0), (-1.45, -0.95, 0)])
+
+body = cyl(0.32, 0.55, segs=48, z0=0.8)
+  | cut(cyl(0.28, 0.62, segs=48, z0=0.84))
+handle = arc_tube(center=(0.3, 0, 1.07), rx=0.2, rz=0.14, start=-90, end=90, r=0.035, segs=20)
+mug = body | add(handle) | mat("ceramic", color=(0.85, 0.25, 0.2))
+
+coffee = cyl(0.27, 0.02, segs=48, z0=1.28) | mat(color=(0.16, 0.09, 0.05), roughness=0.15)
+
+world(color=(0.55, 0.58, 0.62), strength=0.55)
+light("area", at=(-2.2, -1.6, 3.2), look=(0, 0, 0.9), power=260, size=2.2, color=(1.0, 0.92, 0.8))
+light("point", at=(1.8, 1.4, 2.4), power=26, color=(0.75, 0.85, 1.0))
+camera((1.7, -2.1, 1.7), (0, 0, 0.95), fov=38)
+render(size=(960, 720), spp=48, transparent=false)

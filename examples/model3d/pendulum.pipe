@@ -1,0 +1,10 @@
+# Animation: pendulum swings while the camera circles once. Render with frames=48 fps=24.
+swing = 35 * cos(radians(180 * t))
+stand = box(0.12, 0.12, 2.2, at=(-0.9, 0, 0), z0=0) + box(0.12, 0.12, 2.2, at=(0.9, 0, 0), z0=0) + box(1.92, 0.12, 0.12, at=(0, 0, 2.2)) | mat("steel", roughness=0.35)
+pendulum = sphere(0.22, segs=32, rings=20, at=(0, 0, 0.6)) + cyl(0.015, 1.6, segs=10, at=(0, 0, 0.6), z0=0) | rot(swing, 0, 0, origin=(0, 0, 2.2)) | mat("gold", roughness=0.25)
+base = box(2.4, 0.9, 0.08, z0=-0.08) | mat("plastic", color=(0.35, 0.37, 0.42))
+world(color=(0.3, 0.32, 0.36), strength=0.45)
+a = 360 * frame / frames
+camera((4.6 * sin(radians(a)), -4.6 * cos(radians(a)), 1.9), (0, 0, 1.0), fov=38)
+light("area", at=(-2.2, -2.6, 3.6), look=(0, 0, 1), size=2.0, power=200)
+render(size=(640, 480), spp=16, frames=48, fps=24)

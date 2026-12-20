@@ -1,9 +1,9 @@
 [workspace]
-members = [".", "crates/blackwall-search"]
+members = [".", "crates/blackwall-search", "crates/blackwall-3d"]
 
 [package]
 name = "blackwall"
-version = "0.1.2"
+version = "0.2.0"
 edition = "2024"
 description = "Native Rust agent harness and Dream UI desktop app with user-managed providers, skills, and MCP."
 license-file = "LICENSE"
@@ -11,6 +11,7 @@ license-file = "LICENSE"
 [dependencies]
 dream = { git = "https://github.com/barusoup/Dream.git" }
 blackwall-search = { path = "crates/blackwall-search" }
+blackwall-3d = { path = "crates/blackwall-3d" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 ureq = { version = "2", features = ["json"] }

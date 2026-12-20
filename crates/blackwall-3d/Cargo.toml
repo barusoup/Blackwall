@@ -1,0 +1,20 @@
+[package]
+name = "blackwall-3d"
+version = "0.1.0"
+edition = "2024"
+description = "Native agent-first 3D modeling, materials, animation and path-traced rendering for Blackwall."
+license-file = "../../LICENSE"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+
+[[bin]]
+name = "bw3d"
+path = "src/main.rs"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+strip = true

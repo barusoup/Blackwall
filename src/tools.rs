@@ -170,6 +170,37 @@ pub fn builtin_tools() -> Vec<Value> {
                 }
             }
         }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "model3d",
+                "description": "Native 3D modeling/rendering/animation engine. action=spec (topic?) returns the compact DSL spec; eval (source or path, vars, out, render, preview, last, frames, fps) builds parts, returns per-part checks (WT=watertight, vol, bbox) and writes GLB/STL/OBJ/PNG/GIF; batch (scripts{name:source}, sets[vars], out_dir, ext) builds many variants in one call; inspect (path) reports a mesh file; texture (kind, out, size, seed) bakes color+normal+roughness PNGs. Call spec first if unsure of the DSL.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "action": { "type": "string", "enum": ["spec", "eval", "batch", "inspect", "texture"] },
+                        "topic": { "type": "string", "description": "spec topic: core|materials|anim|scene|ops" },
+                        "source": { "type": "string", "description": "DSL script (eval/batch)" },
+                        "path": { "type": "string", "description": "script or mesh path (eval/inspect)" },
+                        "vars": { "type": "object", "description": "top-level var overrides {name: value}" },
+                        "out": { "type": "string", "description": "output file .glb/.stl/.obj (eval)" },
+                        "render": { "type": ["string", "boolean"], "description": "PNG/GIF output path, or true for a preview next to out/script" },
+                        "preview": { "type": "boolean", "description": "fast low-res render (480px, 8 spp)" },
+                        "last": { "type": "boolean", "description": "export only the last part (default: whole scene)" },
+                        "frames": { "type": "integer", "description": "animation frames (re-runs script with t/frame set)" },
+                        "fps": { "type": "integer" },
+                        "scripts": { "type": "object", "description": "batch: {name: source}" },
+                        "sets": { "type": "array", "description": "batch: list of vars objects" },
+                        "out_dir": { "type": "string" },
+                        "ext": { "type": "string", "description": "batch export extension: glb|stl|obj" },
+                        "kind": { "type": "string", "description": "texture shader kind (wood, marble, brick, noise...)" },
+                        "size": { "type": "integer", "description": "texture/render size" },
+                        "seed": { "type": "number" }
+                    },
+                    "required": ["action"]
+                }
+            }
+        }),
     ]
 }
 
@@ -261,6 +292,23 @@ pub fn format_tool_event(name: &str, args: &Value) -> String {
                 .unwrap_or(u);
             format!("Fetched: {}", clip_label(trimmed, 42))
         }
+        "model3d" => {
+            let act = args.get("action").and_then(Value::as_str).unwrap_or("spec");
+            match act {
+                "spec" => "3D spec".to_string(),
+                "inspect" => format!("Inspected {}", short_path("path")),
+                "texture" => "Baked 3D texture".to_string(),
+                "batch" => "Built 3D batch".to_string(),
+                _ => {
+                    let o = args.get("out").and_then(Value::as_str).unwrap_or("");
+                    if o.is_empty() {
+                        "Built 3D model".to_string()
+                    } else {
+                        format!("Built {}", basename_or_short(o))
+                    }
+                }
+            }
+        }
         other => format!("Ran {other}"),
     }
 }
@@ -320,7 +368,7 @@ impl ToolSession {
             }
             return None;
         }
-        if is_read_only_tool(name) {
+        if is_read_only_tool(name) || name == "model3d" {
             let key = (name.to_string(), args.to_string());
             if self.call_cache.contains(&key) {
                 return Some(format!(
@@ -353,7 +401,7 @@ impl ToolSession {
                     self.read_slices.insert((norm, actual_s, actual_e));
                 }
             }
-        } else if is_read_only_tool(name) {
+        } else if is_read_only_tool(name) || name == "model3d" {
             self.call_cache.insert((name.to_string(), args.to_string()));
         }
 
@@ -462,6 +510,7 @@ pub fn exec_builtin_raw(
         "web_search" => return tool_web_search(args),
         "view_media_frames" => return tool_view_media_frames(args, project_dir, cancel),
         "web_fetch" => tool_web_fetch(args),
+        "model3d" => return tool_model3d(args, project_dir, cancel),
         other => Err(format!("unknown tool: {other}")),
     };
     match res {
@@ -1466,6 +1515,418 @@ fn tool_web_fetch(args: &Value) -> Result<String, String> {
     blackwall_search::web_fetch_window(url, query, offset, max_chars)
 }
 
+
+fn model3d_vars(args: &Value) -> std::collections::HashMap<String, blackwall_3d::dsl::Value> {
+    let mut out = std::collections::HashMap::new();
+    if let Some(obj) = args.get("vars").and_then(Value::as_object) {
+        for (k, v) in obj {
+            let val = match v {
+                Value::Number(n) => blackwall_3d::dsl::Value::Num(n.as_f64().unwrap_or(0.0)),
+                Value::String(s) => blackwall_3d::dsl::Value::Str(s.clone()),
+                Value::Bool(b) => blackwall_3d::dsl::Value::Bool(*b),
+                _ => continue,
+            };
+            out.insert(k.clone(), val);
+        }
+    }
+    out
+}
+
+fn tool_model3d(args: &Value, project_dir: &str, cancel: &AtomicBool) -> ExecOutcome {
+    use blackwall_3d::dsl::{eval_script, EvalOpts};
+    use blackwall_3d::render::RenderOpts;
+    let action = args.get("action").and_then(Value::as_str).unwrap_or("spec");
+    match action {
+        "spec" => {
+            let topic = args.get("topic").and_then(Value::as_str);
+            ExecOutcome::ok(blackwall_3d::spec::spec_text(topic))
+        }
+        "inspect" => {
+            let Some(p) = args.get("path").and_then(Value::as_str) else {
+                return ExecOutcome::err("model3d inspect: missing path".into());
+            };
+            match blackwall_3d::inspect_file(&resolve_path(project_dir, p)) {
+                Ok(r) => ExecOutcome::ok(r),
+                Err(e) => ExecOutcome::err(e),
+            }
+        }
+        "texture" => {
+            let kind = args.get("kind").and_then(Value::as_str).unwrap_or("wood");
+            let out_dir_s = args.get("out").and_then(Value::as_str).unwrap_or("textures");
+            let out_dir = resolve_path(project_dir, out_dir_s);
+            let size = args.get("size").and_then(Value::as_u64).unwrap_or(512) as u32;
+            let seed = args.get("seed").and_then(Value::as_f64).unwrap_or(1.0);
+            match blackwall_3d::texture::bake_texture(kind, &out_dir, kind, size, [0.62, 0.47, 0.32], seed) {
+                Ok(set) => ExecOutcome::ok(format!(
+                    "baked {kind} texture set:\ncolor={}\nnormal={}\nrough={}",
+                    rel_display(Path::new(project_dir), &set.color),
+                    rel_display(Path::new(project_dir), &set.normal),
+                    rel_display(Path::new(project_dir), &set.roughness)
+                )),
+                Err(e) => ExecOutcome::err(e),
+            }
+        }
+        "eval" | "render" => {
+            // source or path
+            let (source, script_path): (String, Option<PathBuf>) =
+                match args.get("source").and_then(Value::as_str) {
+                    Some(src) => (src.to_string(), None),
+                    None => match args.get("path").and_then(Value::as_str) {
+                        Some(pth) => {
+                            let full = resolve_path(project_dir, pth);
+                            match fs::read_to_string(&full) {
+                                Ok(t) => (t, Some(full)),
+                                Err(e) => {
+                                    return ExecOutcome::err(format!("model3d eval: read {pth}: {e}"))
+                                }
+                            }
+                        }
+                        None => {
+                            return ExecOutcome::err(
+                                "model3d eval: needs source or path (call action=spec first if unsure)"
+                                    .into(),
+                            )
+                        }
+                    },
+                };
+            let base_dir: PathBuf = script_path
+                .as_ref()
+                .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+                .unwrap_or_else(|| PathBuf::from(project_dir));
+            let vars = model3d_vars(args);
+            let frames_req = args.get("frames").and_then(Value::as_u64).unwrap_or(0) as usize;
+            let fps = args.get("fps").and_then(Value::as_u64).unwrap_or(24) as f64;
+            let preview = args.get("preview").and_then(Value::as_bool).unwrap_or(false);
+            let out_arg = args.get("out").and_then(Value::as_str).map(|s| s.to_string());
+            let render_arg = args.get("render").cloned();
+            let last_only = args.get("last").and_then(Value::as_bool).unwrap_or(false);
+
+            // helper to eval for a given frame context
+            let eval_one = |t: f64, frame: i64, frames: i64| -> Result<blackwall_3d::dsl::EvalResult, String> {
+                let mut opts = EvalOpts {
+                    vars: vars.clone(),
+                    t,
+                    frame,
+                    frames,
+                    fps,
+                    base_dir: base_dir.clone(),
+                };
+                let _ = &mut opts;
+                eval_script(&source, opts).map_err(|e| e.to_string())
+            };
+
+            let total_frames = if frames_req > 0 { frames_req } else { 1 };
+            // first eval to learn scene/render settings + checks
+            let first = match eval_one(0.0, 0, total_frames as i64) {
+                Ok(r) => r,
+                Err(e) => return ExecOutcome::err(e),
+            };
+            let frames_eff = if frames_req > 0 {
+                total_frames
+            } else {
+                first.render_frames.max(1) as usize
+            };
+            let fps_eff = if args.get("fps").is_some() { fps } else { first.render_fps };
+            let base = base_dir.clone();
+
+            let mut lines: Vec<String> = Vec::new();
+            lines.push(blackwall_3d::check_report(&first.scene));
+
+            // persist the script next to outputs when source was inline (editable artifact)
+            if script_path.is_none() {
+                let stem = out_arg
+                    .as_ref()
+                    .map(|o| {
+                        Path::new(o)
+                            .file_stem()
+                            .map(|s| s.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| "model".into())
+                    })
+                    .unwrap_or_else(|| "model".to_string());
+                let pipe_path = base.join(format!("{stem}.pipe"));
+                let _ = fs::write(&pipe_path, &source);
+            }
+
+            // export
+            if let Some(out_s) = &out_arg {
+                let out_path = resolve_path(project_dir, out_s);
+                let mut sc = first.scene.clone();
+                if last_only {
+                    if let Some(last) = sc.parts.last() {
+                        let l = last.clone();
+                        sc.parts = vec![l];
+                    }
+                }
+                let ext = out_path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .unwrap_or("glb")
+                    .to_ascii_lowercase();
+                let res = match ext.as_str() {
+                    "stl" => blackwall_3d::export::export_stl(&sc, &out_path),
+                    "obj" => blackwall_3d::export::export_obj(&sc, &out_path),
+                    _ => blackwall_3d::export::export_glb(&sc, &out_path),
+                };
+                match res {
+                    Ok(n) => lines.push(format!(
+                        "wrote {} ({n} bytes)",
+                        rel_display(Path::new(project_dir), &out_path)
+                    )),
+                    Err(e) => return ExecOutcome::err(e),
+                }
+            }
+
+            // render path resolution
+            let render_path: Option<PathBuf> = match &render_arg {
+                Some(Value::String(s)) if !s.trim().is_empty() => {
+                    Some(resolve_path(project_dir, s))
+                }
+                Some(Value::Bool(true)) => {
+                    let stem = out_arg
+                        .as_ref()
+                        .map(|o| {
+                            Path::new(o)
+                                .file_stem()
+                                .map(|s| s.to_string_lossy().into_owned())
+                                .unwrap_or_else(|| "preview".into())
+                        })
+                        .unwrap_or_else(|| "preview".to_string());
+                    Some(base.join(format!("{stem}_preview.png")))
+                }
+                _ => None,
+            };
+
+            let mut images: Vec<MediaImage> = Vec::new();
+            if frames_eff > 1 {
+                if cancel.load(Ordering::SeqCst) {
+                    return ExecOutcome::err("cancelled".into());
+                }
+                // animation frames
+                let (rw, rh) = if preview {
+                    (480, 360)
+                } else {
+                    (
+                        (first.scene.render_size.0).min(960),
+                        (first.scene.render_size.1).min(720),
+                    )
+                };
+                let spp: u32 = if preview { 8 } else { 16 };
+                let mut frame_imgs: Vec<blackwall_3d::pngio::Image> = Vec::new();
+                let mut frame_paths: Vec<PathBuf> = Vec::new();
+                for f in 0..frames_eff {
+                    if cancel.load(Ordering::SeqCst) {
+                        return ExecOutcome::err("cancelled".into());
+                    }
+                    let t = f as f64 / fps_eff.max(1.0);
+                    let r = match eval_one(t, f as i64, frames_eff as i64) {
+                        Ok(r) => r,
+                        Err(e) => return ExecOutcome::err(e),
+                    };
+                    let img = blackwall_3d::render::render_scene(
+                        &r.scene,
+                        &RenderOpts {
+                            width: rw,
+                            height: rh,
+                            spp,
+                            ..Default::default()
+                        },
+                        &base,
+                    );
+                    frame_imgs.push(img);
+                    frame_paths.push(base.join(format!("frame_{f:03}.png")));
+                }
+                // write outputs
+                let gif_path = render_path.clone().filter(|p| {
+                    p.extension()
+                        .and_then(|e| e.to_str())
+                        .map(|e| e.eq_ignore_ascii_case("gif"))
+                        .unwrap_or(false)
+                });
+                if let Some(gp) = &gif_path {
+                    match blackwall_3d::gif::write_gif(&frame_imgs, fps_eff as u32, &gp) {
+                        Ok(n) => lines.push(format!(
+                            "wrote {} ({n} bytes, {} frames @ {}fps)",
+                            rel_display(Path::new(project_dir), &gp),
+                            frames_eff,
+                            fps_eff as u32
+                        )),
+                        Err(e) => return ExecOutcome::err(e),
+                    }
+                } else {
+                    // numbered PNG frames next to requested render path or in out dir
+                    let dir = render_path
+                        .as_ref()
+                        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+                        .unwrap_or_else(|| base.clone());
+                    let _ = fs::create_dir_all(&dir);
+                    for (i, img) in frame_imgs.iter().enumerate() {
+                        let fp = dir.join(format!("frame_{i:03}.png"));
+                        let _ = blackwall_3d::pngio::write_png(img, &fp);
+                        frame_paths[i] = fp;
+                    }
+                    lines.push(format!(
+                        "wrote {} PNG frames to {}",
+                        frames_eff,
+                        rel_display(Path::new(project_dir), &dir)
+                    ));
+                }
+                // attach first/middle/last stills for vision models
+                for (idx, label) in [
+                    (0usize, "first"),
+                    (frames_eff / 2, "middle"),
+                    (frames_eff - 1, "last"),
+                ] {
+                    let fp = base.join(format!("frame_{idx:03}.png"));
+                    let _ = label;
+                    // frame PNGs may live in gif case only in memory; write stills for attachment
+                    if !fp.exists() {
+                        let _ = blackwall_3d::pngio::write_png(&frame_imgs[idx], &fp);
+                    }
+                    images.push(MediaImage {
+                        path: fp,
+                        caption: format!("frame {idx}/{frames_eff}"),
+                    });
+                }
+                if gif_path.is_none() && render_path.is_none() {
+                    lines.push("note: pass render=\"clip.gif\" for a looping GIF".into());
+                }
+            } else if let Some(rp) = render_path {
+                if cancel.load(Ordering::SeqCst) {
+                    return ExecOutcome::err("cancelled".into());
+                }
+                let (rw, rh, spp) = if preview {
+                    (480, 360, 8)
+                } else {
+                    (
+                        first.scene.render_size.0,
+                        first.scene.render_size.1,
+                        first.scene.render_spp.min(64),
+                    )
+                };
+                let img = blackwall_3d::render::render_scene(
+                    &first.scene,
+                    &RenderOpts {
+                        width: rw,
+                        height: rh,
+                        spp,
+                        ..Default::default()
+                    },
+                    &base,
+                );
+                match blackwall_3d::pngio::write_png(&img, &rp) {
+                    Ok(n) => {
+                        lines.push(format!(
+                            "rendered {} ({n} bytes, {rw}x{rh} spp={spp})",
+                            rel_display(Path::new(project_dir), &rp)
+                        ));
+                        images.push(MediaImage {
+                            path: rp,
+                            caption: "render".into(),
+                        });
+                    }
+                    Err(e) => return ExecOutcome::err(e),
+                }
+            }
+
+            let mut outcome = ExecOutcome::ok(lines.join("\n"));
+            outcome.images = images;
+            outcome
+        }
+        "batch" => {
+            use blackwall_3d::dsl::{eval_script, EvalOpts};
+            let Some(scripts) = args.get("scripts").and_then(Value::as_object) else {
+                return ExecOutcome::err("model3d batch: missing scripts {name: source}".into());
+            };
+            let out_dir_s = args.get("out_dir").and_then(Value::as_str).unwrap_or(".");
+            let out_dir = resolve_path(project_dir, out_dir_s);
+            let ext = args.get("ext").and_then(Value::as_str).unwrap_or("glb");
+            let sets: Vec<Value> = args
+                .get("sets")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_else(|| vec![json!({})]);
+            if let Err(e) = fs::create_dir_all(&out_dir) {
+                return ExecOutcome::err(format!("model3d batch: {e}"));
+            }
+            let base = PathBuf::from(project_dir);
+            let mut lines: Vec<String> = Vec::new();
+            let mut total = 0usize;
+            for (name, src_v) in scripts {
+                let Some(source) = src_v.as_str() else {
+                    lines.push(format!("{name}: error: source must be a string"));
+                    continue;
+                };
+                for (si, set) in sets.iter().enumerate() {
+                    if cancel.load(Ordering::SeqCst) {
+                        return ExecOutcome::err("cancelled".into());
+                    }
+                    total += 1;
+                    if total > 64 {
+                        lines.push("... stopped at 64 models".into());
+                        break;
+                    }
+                    let label = if sets.len() > 1 {
+                        format!("{name}_{si}")
+                    } else {
+                        name.clone()
+                    };
+                    let mut vars: std::collections::HashMap<String, blackwall_3d::dsl::Value> =
+                        std::collections::HashMap::new();
+                    if let Some(obj) = set.as_object() {
+                        for (k, v) in obj {
+                            let val = match v {
+                                Value::Number(n) => {
+                                    blackwall_3d::dsl::Value::Num(n.as_f64().unwrap_or(0.0))
+                                }
+                                Value::String(s) => blackwall_3d::dsl::Value::Str(s.clone()),
+                                Value::Bool(b) => blackwall_3d::dsl::Value::Bool(*b),
+                                _ => continue,
+                            };
+                            vars.insert(k.clone(), val);
+                        }
+                    }
+                    // also merge top-level vars
+                    for (k, v) in model3d_vars(args) {
+                        vars.entry(k).or_insert(v);
+                    }
+                    let opts = EvalOpts {
+                        vars,
+                        base_dir: base.clone(),
+                        ..Default::default()
+                    };
+                    match eval_script(source, opts) {
+                        Err(e) => lines.push(format!("{label}: error {e}")),
+                        Ok(r) => {
+                            let out_path = out_dir.join(format!("{label}.{ext}"));
+                            let res = match ext {
+                                "stl" => blackwall_3d::export::export_stl(&r.scene, &out_path),
+                                "obj" => blackwall_3d::export::export_obj(&r.scene, &out_path),
+                                _ => blackwall_3d::export::export_glb(&r.scene, &out_path),
+                            };
+                            let report = blackwall_3d::check_report(&r.scene);
+                            let first_line = report.lines().next().unwrap_or("").trim_start_matches("- ");
+                            match res {
+                                Ok(n) => lines.push(format!(
+                                    "{label}: ok {first_line} -> {} ({n} bytes)",
+                                    out_path.file_name().unwrap_or_default().to_string_lossy()
+                                )),
+                                Err(e) => lines.push(format!("{label}: error {e}")),
+                            }
+                            for w in &r.scene.warnings {
+                                lines.push(format!("{label}: warning {w}"));
+                            }
+                        }
+                    }
+                }
+            }
+            ExecOutcome::ok(lines.join("\n"))
+        }
+        other => ExecOutcome::err(format!(
+            "model3d: unknown action '{other}' (use spec|eval|batch|inspect|texture)"
+        )),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1479,6 +1940,43 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("bw_tools_{tag}_{nanos}"));
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn model3d_spec_eval_and_inspect() {
+        let dir = make_temp_dir("model3d");
+        let pdir = dir.to_string_lossy().into_owned();
+        let cancel = AtomicBool::new(false);
+        let spec = exec_builtin(
+            "model3d",
+            &json!({"action": "spec"}),
+            &pdir,
+            &cancel,
+            &mut ToolSession::new(),
+        );
+        assert!(spec.contains("box(") && spec.contains("bevel"), "spec: {spec}");
+        let src = "plate = box(4.0, 2.0, 0.4, z0=0) | cut(cyl(0.5, 0.6, segs=32, at=(0,0,0.2))) | mat(\"steel\")\ncamera((3,-4,2.5),(0,0,0),fov=38)\nlight(\"area\", at=(-3,-4,5), look=(0,0,0), power=800, size=3)\nrender(size=(480,360), spp=8)\n";
+        let out = exec_builtin(
+            "model3d",
+            &json!({"action": "eval", "source": src, "out": "plate.glb", "render": "plate.png"}),
+            &pdir,
+            &cancel,
+            &mut ToolSession::new(),
+        );
+        assert!(out.contains("plate:"), "eval: {out}");
+        assert!(out.contains("WT=ok") || out.contains("WT=near"), "eval checks: {out}");
+        assert!(dir.join("plate.glb").is_file(), "glb written");
+        assert!(dir.join("plate.png").is_file(), "png written");
+        assert!(dir.join("plate.pipe").is_file(), "script persisted");
+        let insp = exec_builtin(
+            "model3d",
+            &json!({"action": "inspect", "path": "plate.glb"}),
+            &pdir,
+            &cancel,
+            &mut ToolSession::new(),
+        );
+        assert!(insp.contains("GLB"), "inspect: {insp}");
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
