@@ -1,0 +1,48 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install Inno Setup
+        shell: pwsh
+        run: choco install innosetup -y --no-progress
+
+      - name: Build release assets
+        shell: pwsh
+        run: ./packaging/build-installer.ps1
+
+      - name: Publish GitHub release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $version = (Select-String -Path Cargo.toml -Pattern '^version = "([^"]+)"' | Select-Object -First 1).Matches.Groups[1].Value
+          $tag = "v$version"
+          $assets = @(
+            "target/release-installer/blackwall-windows-x64.exe",
+            "target/release-installer/blackwall-windows-x64.exe.sha256",
+            "target/release-installer/Blackwall-$version-Setup.exe",
+            "target/release-installer/Blackwall-$version-Setup.exe.sha256"
+          )
+          if (gh release view $tag --repo $env:GITHUB_REPOSITORY 2>$null) {
+            gh release upload $tag @assets --repo $env:GITHUB_REPOSITORY --clobber
+          } else {
+            $notes = "Blackwall $version. Run Blackwall-$version-Setup.exe to install, or take the portable blackwall-windows-x64.exe."
+            gh release create $tag @assets --repo $env:GITHUB_REPOSITORY --title "Blackwall $version" --notes $notes
+          }

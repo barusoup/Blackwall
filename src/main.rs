@@ -6,6 +6,7 @@ mod harness;
 mod lifecycle;
 mod mcp;
 mod media;
+mod shortcut;
 mod skills;
 mod store;
 mod tools;
@@ -32,6 +33,9 @@ fn blackwall_theme() -> Theme {
 }
 
 fn main() -> Result<(), RunError> {
+    // Installed layouts get their Start Menu shortcut back if it went
+    // missing (portable updates and the old setup could leave none).
+    shortcut::ensure_installed_shortcut();
     let app = ui::BlackwallApp::new();
     let mut opts = AppOptions::new("Blackwall (Alpha)")
         .size(1240.0, 800.0)
