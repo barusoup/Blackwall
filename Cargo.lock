@@ -31,7 +31,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ee2b2e91eb5db869ce567ad25f44ac14e1e3d1017d9866214b4314c108909860"
 dependencies = [
  "cfg-if",
- "getrandom 0.3.4",
  "getrandom 0.4.4",
  "once_cell",
  "serde",
@@ -394,7 +393,7 @@ checksum = "3ded4057c258ba199e2d26386d3af3780957ecaee6c4ef4041c6b4b8b97c0b06"
 
 [[package]]
 name = "blackwall"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "blackwall-3d",
  "blackwall-search",
@@ -900,7 +899,7 @@ checksum = "d8b14ccef22fc6f5a8f4d7d768562a182c04ce9a3b3157b91390b52ddfdf1a76"
 [[package]]
 name = "dream"
 version = "0.1.0"
-source = "git+https://github.com/barusoup/Dream.git#df77b827163fb2d72dd203fd807390d550c2e9d5"
+source = "git+https://github.com/barusoup/Dream.git#3fadecc93477698af0c65dc8bdd4a19d2fc417a1"
 dependencies = [
  "ash",
  "ash-window",
@@ -3279,7 +3278,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.3.4",
+ "getrandom 0.4.4",
  "once_cell",
  "rustix 1.1.6",
  "windows-sys 0.61.2",

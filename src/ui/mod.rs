@@ -3011,7 +3011,7 @@ impl UiApp for BlackwallApp {
                         let max_scroll = (new_h - max_input_h).max(0.0);
                         let cursor_byte =
                             Self::clamp_char_boundary(&self.composer_text, self.composer_cursor);
-                        let (_, mut cy, _) = ui.wrapped_caret(
+                        let (_, cy, _) = ui.wrapped_caret(
                             &self.composer_text,
                             cursor_byte,
                             body_st_composer.font,
@@ -3019,10 +3019,6 @@ impl UiApp for BlackwallApp {
                             text_w,
                             body_st_composer.line_height,
                         );
-                        // Dream's wrapped_caret double-advances when prefix ends with '\n'.
-                        if self.composer_text[..cursor_byte].ends_with('\n') {
-                            cy = (cy - composer_line_h).max(0.0);
-                        }
                         if cy < self.composer_scroll {
                             self.composer_scroll = cy;
                         } else if cy + composer_line_h > self.composer_scroll + max_input_h {
@@ -3072,7 +3068,7 @@ impl UiApp for BlackwallApp {
             if self.composer_focused && !modal_open {
                 let cursor_byte =
                     Self::clamp_char_boundary(&self.composer_text, self.composer_cursor);
-                let (mut cx_off, mut cy_off, _) = ui.wrapped_caret(
+                let (cx_off, cy_off, _) = ui.wrapped_caret(
                     &self.composer_text,
                     cursor_byte,
                     body_st_composer.font,
@@ -3080,11 +3076,6 @@ impl UiApp for BlackwallApp {
                     text_w,
                     body_st_composer.line_height,
                 );
-                // Dream's wrapped_caret double-advances when prefix ends with '\n'.
-                if self.composer_text[..cursor_byte].ends_with('\n') {
-                    cy_off = (cy_off - composer_line_h).max(0.0);
-                    cx_off = 0.0;
-                }
                 let caret_x = (input_rect.x + cx_off).round();
                 let caret_y = input_rect.y + cy_off - self.composer_scroll + 1.0;
                 let caret_h = (composer_line_h - 3.0).max(12.0);
