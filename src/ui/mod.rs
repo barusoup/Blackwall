@@ -1379,10 +1379,15 @@ impl UiApp for BlackwallApp {
 
         // Title label positioned cleanly next to toggle button
         ui.layout_root(
-            Rect::new(screen.x + 42.0, screen.y, 180.0, HEADER_HEIGHT),
-            Style::row().fill().align(Align::Center),
+            Rect::new(screen.x + 42.0, screen.y, 260.0, HEADER_HEIGHT),
+            Style::row().fill().align(Align::Center).gap(8.0),
             |ui| {
                 ui.add(Text::new("Blackwall (Alpha)").role(TypeRole::Body).color(FG_DIM));
+                ui.add(
+                    Text::new(concat!("v", env!("CARGO_PKG_VERSION")))
+                        .role(TypeRole::Caption)
+                        .color(FG_MUTED),
+                );
             },
         );
 
