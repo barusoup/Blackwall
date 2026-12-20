@@ -2,14 +2,40 @@ use std::fs;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-const MAX_SKILL_BYTES: usize = 6000;
+pub(crate) const MAX_SKILL_BYTES: usize = 6000;
+pub(crate) const MANAGED_META_FILE: &str = ".blackwall-skill.json";
 
 /// Skills shipped with Blackwall itself. Always first (and stable) so the
 /// static prompt prefix stays cache-friendly; user/project skills follow.
-const BUILTIN_SKILLS: &[(&str, &str)] = &[(
-    "builtin/mcp-servers",
-    include_str!("../assets/skills/mcp-servers/SKILL.md"),
-)];
+const BUILTIN_SKILLS: &[(&str, &str)] = &[
+    (
+        "builtin/mcp-servers",
+        include_str!("../assets/skills/mcp-servers/SKILL.md"),
+    ),
+    (
+        "builtin/skill-manager",
+        include_str!("../assets/skills/skill-manager/SKILL.md"),
+    ),
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SkillOrigin {
+    Builtin,
+    Project,
+    Configured,
+    Managed,
+}
+
+impl SkillOrigin {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Builtin => "builtin",
+            Self::Project => "project",
+            Self::Configured => "configured",
+            Self::Managed => "managed",
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct Skill {
@@ -17,6 +43,7 @@ pub struct Skill {
     #[allow(dead_code)]
     pub path: String,
     pub content: String,
+    pub origin: SkillOrigin,
 }
 
 pub fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
@@ -68,13 +95,14 @@ fn os_label() -> &'static str {
 
 /// Discovers `AGENTS.md` and `SKILL.md` files inside the project root and configured
 /// skills directories, keeping ordering deterministic for prompt cache stability.
-pub fn discover_skills(skills_dirs: &[String], project_dir: &str) -> Vec<Skill> {
+pub fn discover_skills(skills_dirs: &[String], project_dir: &str, managed_dir: &Path) -> Vec<Skill> {
     let mut found: Vec<Skill> = BUILTIN_SKILLS
         .iter()
         .map(|(name, content)| Skill {
             name: (*name).to_string(),
-            path: format!("builtin:{name}"),
+            path: (*name).to_string(),
             content: (*content).to_string(),
+            origin: SkillOrigin::Builtin,
         })
         .collect();
     let project_root = Path::new(project_dir);
@@ -86,51 +114,81 @@ pub fn discover_skills(skills_dirs: &[String], project_dir: &str) -> Vec<Skill> 
                 name: format!("project/{name}"),
                 path: p.to_string_lossy().into_owned(),
                 content: text,
+                origin: SkillOrigin::Project,
             });
         }
     }
 
     for dir in skills_dirs {
-        let root = Path::new(dir);
-        let Ok(entries) = fs::read_dir(root) else {
-            continue;
-        };
-        let mut dir_skills = Vec::new();
-        for entry in entries.flatten() {
-            let p = entry.path();
-            if p.is_file() && p.extension().and_then(|e| e.to_str()) == Some("md") {
-                if let Ok(text) = fs::read_to_string(&p) {
-                    let name = p
-                        .file_stem()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or("skill")
-                        .to_string();
-                    dir_skills.push(Skill {
-                        name,
-                        path: p.to_string_lossy().into_owned(),
-                        content: text,
-                    });
-                }
-            } else if p.is_dir() {
-                let sm = p.join("SKILL.md");
-                if let Ok(text) = fs::read_to_string(&sm) {
-                    let name = p
-                        .file_name()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or("skill")
-                        .to_string();
-                    dir_skills.push(Skill {
-                        name,
-                        path: sm.to_string_lossy().into_owned(),
-                        content: text,
-                    });
-                }
+        for skill in collect_dir(Path::new(dir), SkillOrigin::Configured, false) {
+            if !found.iter().any(|s| s.path == skill.path) {
+                found.push(skill);
             }
         }
-        dir_skills.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.path.cmp(&b.path)));
-        found.extend(dir_skills);
+    }
+    for skill in collect_dir(managed_dir, SkillOrigin::Managed, true) {
+        if !found.iter().any(|s| s.path == skill.path) {
+            found.push(skill);
+        }
     }
     found
+}
+
+fn collect_dir(root: &Path, origin: SkillOrigin, managed: bool) -> Vec<Skill> {
+    let Ok(entries) = fs::read_dir(root) else {
+        return Vec::new();
+    };
+    let mut skills = Vec::new();
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.is_file() && p.extension().and_then(|e| e.to_str()) == Some("md") {
+            if let Ok(text) = fs::read_to_string(&p) {
+                let name = p
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("skill")
+                    .to_string();
+                skills.push(Skill {
+                    name,
+                    path: p.to_string_lossy().into_owned(),
+                    content: text,
+                    origin,
+                });
+            }
+        } else if p.is_dir() {
+            let sm = p.join("SKILL.md");
+            if managed && !managed_enabled(&p) {
+                continue;
+            }
+            if let Ok(text) = fs::read_to_string(&sm) {
+                let name = p
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("skill")
+                    .to_string();
+                skills.push(Skill {
+                    name,
+                    path: sm.to_string_lossy().into_owned(),
+                    content: text,
+                    origin,
+                });
+            }
+        }
+    }
+    skills.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.path.cmp(&b.path)));
+    skills
+}
+
+/// A managed skill can be temporarily disabled by its metadata sidecar;
+/// missing/malformed metadata means enabled (e.g. hand-authored directories).
+fn managed_enabled(dir: &Path) -> bool {
+    let Ok(text) = fs::read_to_string(dir.join(MANAGED_META_FILE)) else {
+        return true;
+    };
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
+        return true;
+    };
+    value.get("enabled").and_then(serde_json::Value::as_bool) != Some(false)
 }
 
 const CORE_SYSTEM_PROMPT: &str = "\
@@ -217,6 +275,7 @@ mod tests {
     fn discover_skills_sorts_deterministically() {
         let proj = temp_dir("proj");
         let sdir = temp_dir("sdir");
+        let managed = temp_dir("managed");
         fs::write(proj.join("SKILL.md"), "proj skill").unwrap();
         fs::write(proj.join("AGENTS.md"), "proj agents").unwrap();
         fs::write(sdir.join("zeta.md"), "z").unwrap();
@@ -227,12 +286,14 @@ mod tests {
         let skills = discover_skills(
             &[sdir.to_string_lossy().into_owned()],
             &proj.to_string_lossy(),
+            &managed,
         );
         let names: Vec<&str> = skills.iter().map(|s| s.name.as_str()).collect();
         assert_eq!(
             names,
             vec![
                 "builtin/mcp-servers",
+                "builtin/skill-manager",
                 "project/AGENTS.md",
                 "project/SKILL.md",
                 "alpha",
@@ -241,9 +302,11 @@ mod tests {
             ]
         );
         assert!(skills[0].content.contains("manage_mcp"));
+        assert!(skills[1].content.contains("manage_skills"));
 
         let _ = fs::remove_dir_all(proj);
         let _ = fs::remove_dir_all(sdir);
+        let _ = fs::remove_dir_all(managed);
     }
 
     #[test]

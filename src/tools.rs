@@ -192,6 +192,25 @@ pub fn builtin_tools() -> Vec<Value> {
         json!({
             "type": "function",
             "function": {
+                "name": "manage_skills",
+                "description": "Manage Blackwall's own persistent skills live, no restart. list all skills (builtin/project/configured/managed plus loaded/enabled/path/description/source); get content; add a skill from Markdown `content` or a GitHub/raw `url`; update it; remove it; enable/disable it; reload rescans. Managed skills are injected into your system prompt automatically on the next model step. Only origin=managed skills are writable. Prefer concise self-contained SKILL.md under 6000 bytes; check prompt_truncated in the result.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "action": { "type": "string", "enum": ["list", "get", "add", "update", "remove", "enable", "disable", "reload"] },
+                        "name": { "type": "string", "description": "Skill name: 1-64 ASCII letters/digits/_/-/.; for add can be derived from content frontmatter or URL" },
+                        "content": { "type": "string", "description": "Full SKILL.md Markdown (YAML frontmatter with name/description recommended). Use for add/update." },
+                        "url": { "type": "string", "description": "HTTP(S) URL to a raw Markdown SKILL.md; github.com/.../blob/... URLs are converted to raw automatically. Use instead of content for add/update." },
+                        "source": { "type": "string", "description": "Optional attribution URL stored with the skill (does not fetch)." },
+                        "enabled": { "type": "boolean", "description": "Whether the managed skill is injected (default true on add)." }
+                    },
+                    "required": ["action"]
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
                 "name": "model3d",
                 "description": "Native 3D modeling/rendering/animation engine. action=spec (topic?) returns the compact DSL spec; eval (source or path, vars, out, render, preview, last, frames, fps) builds parts, returns per-part checks (WT=watertight, vol, bbox) and writes GLB/STL/OBJ/PNG/GIF; batch (scripts{name:source}, sets[vars], out_dir, ext) builds many variants in one call; inspect (path) reports a mesh file; texture (kind, out, size, seed) bakes color+normal+roughness PNGs. Call spec first if unsure of the DSL.",
                 "parameters": {
@@ -318,6 +337,13 @@ pub fn format_tool_event(name: &str, args: &Value) -> String {
                 _ => format!("MCP {act}"),
             }
         }
+        "manage_skills" => {
+            let act = args.get("action").and_then(Value::as_str).unwrap_or("list");
+            match args.get("name").and_then(Value::as_str) {
+                Some(n) if !n.trim().is_empty() => format!("Skill {act}: {}", clip_label(n, 32)),
+                _ => format!("Skills {act}"),
+            }
+        }
         "model3d" => {
             let act = args.get("action").and_then(Value::as_str).unwrap_or("spec");
             match act {
@@ -371,7 +397,7 @@ impl ToolSession {
         Self::default()
     }
 
-    fn invalidate_mutations(&mut self) {
+    pub fn invalidate_mutations(&mut self) {
         self.read_slices.clear();
         self.call_cache.clear();
     }

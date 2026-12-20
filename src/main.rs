@@ -7,6 +7,7 @@ mod lifecycle;
 mod mcp;
 mod media;
 mod shortcut;
+mod skill_manager;
 mod skills;
 mod store;
 mod tools;

@@ -8,6 +8,7 @@ A desktop AI app in native Rust, built on [Dream](https://github.com/barusoup/Dr
 - Streaming replies, reasoning traces, and tool calls. Built-in tools read and edit files, run commands, and search the web.
 - Skills (`SKILL.md` / `AGENTS.md`) and MCP servers are supported.
 - Live MCP management: a built-in `mcp-servers` skill and `manage_mcp` tool let the agent add, update, enable/disable, reload, or remove Blackwall's own MCP servers mid-conversation. Changes persist to config, only affected servers restart, external config edits auto-reload, and newly added `mcp__<server>__<tool>` tools are usable on the next step without restarting the app.
+- Live skill management: a built-in `skill-manager` skill and `manage_skills` tool let the agent inspect, author, import from GitHub/raw URLs, update, enable/disable, reload, or remove its own managed skills. Skills live under Blackwall's data directory, are re-read from disk before every model step, and new or edited skills enter the system prompt immediately without restarting the app; built-in, project, and user-configured skills stay read-only.
 - Native 3D engine (`model3d` tool): agents model parts with exact booleans, bevels, gears/threads, procedural PBR materials and textures, animation, and a built-in path tracer - exporting GLB/STL/OBJ, PNG previews and GIFs. Every part comes back with watertight/volume/bbox checks so the agent can self-correct. See `examples/model3d/` and ask the agent for `model3d` action `spec`.
 - Optional built-in local model (NVIDIA Nemotron 3.5 Bolt E2B), downloaded on request.
 

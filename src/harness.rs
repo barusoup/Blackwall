@@ -5,7 +5,8 @@ use crate::config::{
 use crate::media;
 use crate::lifecycle;
 use crate::mcp::McpManager;
-use crate::skills::{build_system_prompt, discover_skills, truncate_utf8};
+use crate::skill_manager::SkillsManager;
+use crate::skills::{build_system_prompt, truncate_utf8};
 use crate::store::StoredMessage;
 use crate::tools::{self, ExecOutcome, ToolSession};
 use serde_json::{json, Value};
@@ -269,6 +270,7 @@ fn execute_calls(
     project_dir: &str,
     cancel: &AtomicBool,
     mcp_manager: &McpManager,
+    skill_manager: &SkillsManager,
     session: &mut ToolSession,
     on_event: &mut impl FnMut(StreamEvent),
 ) -> Vec<(String, String, Vec<tools::MediaImage>)> {
@@ -345,7 +347,13 @@ fn execute_calls(
         let mut images: Vec<tools::MediaImage> = Vec::new();
         let output = match &call.parsed {
             Ok(parsed_args) => {
-                if call.name == "manage_mcp" {
+                if call.name == "manage_skills" {
+                    let result = skill_manager.manage(parsed_args);
+                    if result.is_ok() {
+                        session.invalidate_mutations();
+                    }
+                    result.unwrap_or_else(|e| format!("error: {e}"))
+                } else if call.name == "manage_mcp" {
                     mcp_manager
                         .manage(parsed_args)
                         .unwrap_or_else(|e| format!("error: {e}"))
@@ -612,9 +620,7 @@ pub fn run_turn_with_metrics(req: RunRequest, mut on_event: impl FnMut(StreamEve
             }
         }
 
-    let skills = discover_skills(&req.skills_dirs, &req.project_dir);
-    let system_prompt = build_system_prompt(&skills, &req.project_dir);
-
+    let skill_manager = SkillsManager::new(req.skills_dirs.clone(), req.project_dir.clone());
     let mcp_manager = Arc::clone(&req.mcp_manager);
     mcp_manager.sync_from_disk();
     let mut tool_defs = tools::builtin_tools();
@@ -625,7 +631,10 @@ pub fn run_turn_with_metrics(req: RunRequest, mut on_event: impl FnMut(StreamEve
     }
     let base_tool_count = tool_defs.len();
 
-    let mut messages = vec![json!({ "role": "system", "content": system_prompt })];
+    let mut messages = vec![json!({
+        "role": "system",
+        "content": build_system_prompt(&skill_manager.active(), &req.project_dir)
+    })];
     messages.extend(build_history_messages(&req.history, &modalities));
 
     let endpoint = format!("{}/chat/completions", req.provider.base_url.trim_end_matches('/'));
@@ -652,6 +661,12 @@ pub fn run_turn_with_metrics(req: RunRequest, mut on_event: impl FnMut(StreamEve
         // turn), so rebuild their tool definitions before every model step.
         tool_defs.truncate(base_tool_count);
         tool_defs.extend(mcp_manager.tool_definitions());
+        // Likewise re-read skills from disk before every step: `manage_skills`
+        // additions/edits and external SKILL.md changes apply immediately.
+        let fresh_prompt = build_system_prompt(&skill_manager.active(), &req.project_dir);
+        if messages[0]["content"].as_str() != Some(fresh_prompt.as_str()) {
+            messages[0]["content"] = Value::String(fresh_prompt);
+        }
         compact_old_tool_outputs(&mut messages, metrics.last_prompt_tokens, compact_threshold);
 
         let mut body = json!({
@@ -814,6 +829,7 @@ pub fn run_turn_with_metrics(req: RunRequest, mut on_event: impl FnMut(StreamEve
             &req.project_dir,
             &req.cancel,
             &mcp_manager,
+            &skill_manager,
             &mut session,
             &mut on_event,
         );
@@ -1002,11 +1018,17 @@ mod tests {
         let cancel = AtomicBool::new(false);
         let mut session = ToolSession::new();
         let mut events = Vec::new();
+        let skill_manager = SkillsManager::with_root(
+            dir.join("skills"),
+            Vec::new(),
+            dir.to_string_lossy().into_owned(),
+        );
         let outputs = execute_calls(
             &prepared,
             &dir.to_string_lossy(),
             &cancel,
             &McpManager::in_memory(Vec::new()),
+            &skill_manager,
             &mut session,
             &mut |ev| events.push(ev),
         );
