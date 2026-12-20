@@ -51,6 +51,6 @@ cargo run --release
 
 ## License
 
-Source-available under the Blackwall Source License. See [LICENSE](LICENSE) for the full terms.
+Source-available under the [Blackwall License, Version 1.1](LICENSE). See [LICENSE](LICENSE) for the full terms.
 
-Short version: you can fork Blackwall, edit it, and publish your own version. Public forks must credit Blackwall by barusoup (https://github.com/barusoup/Blackwall), stay open under the same license, and cannot be sold or offered for money.
+Short version: you can fork Blackwall, edit it, and publish your own version. Public forks must credit Blackwall by barusoup (https://github.com/barusoup/Blackwall), stay public in source form under the same license, and cannot be sold or offered for money. You may not charge anyone to use it, and you may not lock any feature behind a paywall.

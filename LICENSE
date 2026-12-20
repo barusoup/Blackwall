@@ -1,6 +1,7 @@
-The Blackwall Source License, Version 1.0
+The Blackwall License, Version 1.1
 
 Copyright (c) 2026 barusoup
+Original project: Blackwall by barusoup, https://github.com/barusoup/Blackwall
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to use,
@@ -12,7 +13,10 @@ conditions below. "Fork" means any modified version of the Software.
 
 Any public repository, distribution, or user-facing presentation of the
 Software or a fork of it must give explicit and prominent credit to the
-original project: Blackwall by barusoup, https://github.com/barusoup/Blackwall
+original project:
+
+    Blackwall by barusoup
+    https://github.com/barusoup/Blackwall
 
 Credit must appear in the fork's README or equivalent front page, and in any
 user interface or listing through which the Software or the fork is offered.
@@ -25,15 +29,22 @@ source form, under this License or under terms that preserve at least the
 same permissions and conditions. No part of the Software or of a fork may be
 published or distributed under proprietary or closed-source terms.
 
-3. No commercial distribution
+3. No paywalls
 
 You may not sell, rent, lease, license for a fee, or otherwise distribute the
 Software or any fork of it for money or other consideration. You may not
-offer the Software or a fork as a paid product, or as a paid hosted or remote
+charge money for anyone to use the Software or a fork, and you may not offer
+the Software or a fork as a paid product, or as a paid hosted or remote
 service.
 
+You may not lock any feature of the Software or a fork behind a paywall.
+Every feature that is available to any user must be available to every user
+without payment, a paid plan, a subscription, a license key, or any other
+paid or gated condition.
+
 Using the Software or a fork internally, including within a business, is not
-distribution under this section.
+distribution under this section. Accepting voluntary donations is allowed,
+if no feature or access is given in exchange for them.
 
 4. No endorsement
 
