@@ -569,12 +569,16 @@ mod tests {
         assert_eq!(Version::parse("v1.2.3"), Version::parse("1.2.3"));
         assert!(Version::parse("0.2.0").unwrap() > Version::parse("0.1.9").unwrap());
         assert!(Version::parse("1.0.0").unwrap() > Version::parse("0.99.99").unwrap());
-        assert_eq!(Version::parse("v0.1.0"), current_version_or_010());
+        assert_eq!(
+            Version::parse("v0.1.0"),
+            Some(Version {
+                major: 0,
+                minor: 1,
+                patch: 0
+            })
+        );
+        assert_eq!(Version::parse(CURRENT_VERSION), Some(current_version()));
         assert!(Version::parse("not-a-version").is_none());
         assert!(Version::parse("1.2.x").is_none());
-    }
-
-    fn current_version_or_010() -> Option<Version> {
-        Version::parse(CURRENT_VERSION)
     }
 }

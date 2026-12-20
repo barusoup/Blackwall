@@ -532,6 +532,8 @@ pub struct BrandIcons {
     pub brain: Arc<GpuTexture>,
     pub globe: Arc<GpuTexture>,
     pub cpu: Arc<GpuTexture>,
+    /// Lucide "search" icon (ISC licensed, see assets/icons/lucide-notice.txt).
+    pub search: Arc<GpuTexture>,
     pub pin: Arc<GpuTexture>,
     pub pin_filled: Arc<GpuTexture>,
     pub trash: Arc<GpuTexture>,
@@ -558,6 +560,7 @@ impl BrandIcons {
             brain: load_png_tex(ctx, "ui/brain", include_bytes!("../../assets/icons/png/brain.png")),
             globe: load_png_tex(ctx, "ui/globe", include_bytes!("../../assets/icons/png/globe.png")),
             cpu: load_png_tex(ctx, "ui/cpu", include_bytes!("../../assets/icons/png/cpu.png")),
+            search: load_png_tex(ctx, "ui/search", include_bytes!("../../assets/icons/png/search.png")),
             pin: load_png_tex(ctx, "ui/pin", include_bytes!("../../assets/icons/png/pin.png")),
             pin_filled: load_png_tex(ctx, "ui/pin-filled", include_bytes!("../../assets/icons/png/pin_filled.png")),
             trash: load_png_tex(ctx, "ui/trash", include_bytes!("../../assets/icons/png/trash.png")),

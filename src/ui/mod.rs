@@ -200,6 +200,8 @@ pub struct BlackwallApp {
     model_menu_open: bool,
     model_menu_t: f32,
     model_menu_tab: usize,
+    model_menu_provider_scroll: f32,
+    model_menu_model_scroll: f32,
     reasoning_menu_open: bool,
     reasoning_menu_t: f32,
     reasoning_slider_t: f32,
@@ -218,6 +220,8 @@ pub struct BlackwallApp {
     draft_prov_url: String,
     draft_prov_key: String,
     draft_model_id: String,
+    model_search: String,
+    model_search_provider: Option<usize>,
     settings_note: String,
     window_maximized: bool,
 }
@@ -329,6 +333,8 @@ impl BlackwallApp {
             model_menu_open: false,
             model_menu_t: 0.0,
             model_menu_tab: selected_provider,
+            model_menu_provider_scroll: 0.0,
+            model_menu_model_scroll: 0.0,
             reasoning_menu_open: false,
             reasoning_menu_t: 0.0,
             reasoning_slider_t: selected_reasoning as f32,
@@ -347,6 +353,8 @@ impl BlackwallApp {
             draft_prov_url: String::new(),
             draft_prov_key: String::new(),
             draft_model_id: String::new(),
+            model_search: String::new(),
+            model_search_provider: None,
             settings_note: String::new(),
             window_maximized: false,
         }
@@ -3435,6 +3443,34 @@ impl UiApp for BlackwallApp {
                 let right_x = popup_x + rail_w;
                 let right_w = popup_w - rail_w;
 
+                // Both panes scroll: the wheel goes to whichever side is
+                // hovered (provider rail left, model list right).
+                let pane_top = popup_y + 8.0;
+                let pane_h = popup_h - 16.0;
+                let max_provider_scroll =
+                    (group_labels.len() as f32 * 36.0 - pane_h).max(0.0);
+                let max_model_scroll = (items.len() as f32 * 34.0 - pane_h).max(0.0);
+                self.model_menu_provider_scroll =
+                    self.model_menu_provider_scroll.clamp(0.0, max_provider_scroll);
+                self.model_menu_model_scroll =
+                    self.model_menu_model_scroll.clamp(0.0, max_model_scroll);
+                if self.model_menu_open {
+                    let inp_s = ui.input().clone();
+                    let delta = inp_s.wheel * 2.6 + inp_s.wheel_precise;
+                    if delta.abs() > 0.01 && rect_contains(popup_rect, inp_s.mouse) {
+                        if inp_s.mouse.0 < right_x {
+                            self.model_menu_provider_scroll =
+                                (self.model_menu_provider_scroll - delta)
+                                    .clamp(0.0, max_provider_scroll);
+                        } else {
+                            self.model_menu_model_scroll =
+                                (self.model_menu_model_scroll - delta)
+                                    .clamp(0.0, max_model_scroll);
+                        }
+                        animating = true;
+                    }
+                }
+
                 // Click outside dismisses popup (still draws the frame so fade-out never blinks)
                 let inp = ui.input();
                 if was_model_open
@@ -3466,9 +3502,19 @@ impl UiApp for BlackwallApp {
                     }
 
                     // Draw left icon rail (no side tag, no '+' button)
-                    let mut ry = popup_y + 8.0;
+                    ui.draw_list_mut().push_clip(Rect::new(
+                        popup_x + 1.0,
+                        popup_y + 2.0,
+                        rail_w - 2.0,
+                        popup_h - 4.0,
+                    ));
+                    let mut ry = popup_y + 8.0 - self.model_menu_provider_scroll;
                     for (gi, (_gname, gbrand)) in group_labels.iter().enumerate() {
                         let btn_r = Rect::new(popup_x + 7.0, ry, rail_w - 12.0, 32.0);
+                        if btn_r.y + btn_r.h < pane_top || btn_r.y > popup_y + popup_h - 8.0 {
+                            ry += 36.0;
+                            continue;
+                        }
                         let hit = hit_rect(ui, btn_r);
                         if self.model_menu_open && hit.hovered {
                             pointer_cursor = true;
@@ -3525,13 +3571,20 @@ impl UiApp for BlackwallApp {
                         }
                         if self.model_menu_open && hit.clicked {
                             self.model_menu_tab = gi;
+                            self.model_menu_model_scroll = 0.0;
                         }
                         ry += 36.0;
                     }
+                    ui.draw_list_mut().pop_clip();
 
                     // Model rows for active tab
-                    let mut iy = popup_y + 8.0;
-                    let max_iy = popup_y + popup_h - 8.0;
+                    ui.draw_list_mut().push_clip(Rect::new(
+                        right_x + 1.0,
+                        popup_y + 2.0,
+                        right_w - 2.0,
+                        popup_h - 4.0,
+                    ));
+                    let mut iy = popup_y + 8.0 - self.model_menu_model_scroll;
                     if items.is_empty() {
                         ui.layout_root(
                             Rect::new(right_x + 14.0, iy, right_w - 28.0, 32.0),
@@ -3546,8 +3599,9 @@ impl UiApp for BlackwallApp {
                         );
                     } else {
                         for (pi, mi, mname, mbrand) in items {
-                            if iy + 32.0 > max_iy {
-                                break;
+                            if iy + 32.0 < pane_top || iy > popup_y + popup_h - 8.0 {
+                                iy += 34.0;
+                                continue;
                             }
                             let row_r = Rect::new(right_x + 6.0, iy, right_w - 12.0, 32.0);
                             let hit = hit_rect(ui, row_r);
@@ -3638,6 +3692,9 @@ impl UiApp for BlackwallApp {
                             iy += 34.0;
                         }
                     }
+                    ui.draw_list_mut().pop_clip();
+                    // No visible scrollbars by design: wheel scrolling is
+                    // silent, rows just move under the cursor.
                 }
             }
 
@@ -4472,6 +4529,7 @@ impl UiApp for BlackwallApp {
                                 .collect();
                             let mut do_remove = false;
                             let mut toggle_model: Option<usize> = None;
+                            let mut set_all_enabled: Option<bool> = None;
 
                             // Header row with provider brand icon + name + trash icon button
                             let hdr_y = det_rect.y;
@@ -4540,12 +4598,161 @@ impl UiApp for BlackwallApp {
                                 let _ = self.config.save();
                             }
 
+                            // Model search + bulk enable/disable. The search
+                            // text is kept per provider so switching away and
+                            // back doesn't lose your place mid-lookup.
+                            if self.model_search_provider != Some(sel) {
+                                self.model_search_provider = Some(sel);
+                                self.model_search.clear();
+                            }
+                            {
+                                let tb_y = hdr_y + 94.0;
+                                let btn_w = 82.0;
+                                let gap = 8.0;
+                                let search_w =
+                                    (det_rect.w - btn_w * 2.0 - gap * 2.0).max(110.0);
+                                let search_rect = Rect::new(det_rect.x, tb_y, search_w, 24.0);
+                                {
+                                    let dl = ui.draw_list_mut();
+                                    if let Some(b) = self.brands.as_ref() {
+                                        b.draw_ui(
+                                            dl,
+                                            &b.search,
+                                            Rect::new(search_rect.x + 2.0, tb_y + 5.0, 14.0, 14.0),
+                                            14.0,
+                                            FG_MUTED,
+                                        );
+                                    }
+                                }
+                                if self.model_search.is_empty() {
+                                    ui.layout_root(
+                                        Rect::new(search_rect.x + 20.0, tb_y, search_w - 22.0, 24.0),
+                                        Style::row().fill().align(Align::Center),
+                                        |ui| {
+                                            ui.add(
+                                                Text::new("Search models")
+                                                    .role(TypeRole::Caption)
+                                                    .color(FG_MUTED),
+                                            );
+                                        },
+                                    );
+                                }
+                                let mut search_style = Self::seamless_field_style(ui);
+                                // Leave room for the magnifier at the left.
+                                search_style.text_inset = 19.0;
+                                search_style.caret_inset = 19.0;
+                                ui.text_field(
+                                    "##model_search",
+                                    search_rect,
+                                    &mut self.model_search,
+                                    search_style,
+                                );
+                                let enable_rect = Rect::new(
+                                    det_rect.x + search_w + gap,
+                                    tb_y,
+                                    btn_w,
+                                    24.0,
+                                );
+                                let disable_rect = Rect::new(
+                                    enable_rect.x + btn_w + gap,
+                                    tb_y,
+                                    btn_w,
+                                    24.0,
+                                );
+                                let en_hit = hit_rect(ui, enable_rect);
+                                let dis_hit = hit_rect(ui, disable_rect);
+                                if en_hit.hovered || dis_hit.hovered {
+                                    pointer_cursor = true;
+                                }
+                                let en_hov = self.anim_hover(
+                                    "mod_enable_all",
+                                    en_hit.hovered,
+                                    dt,
+                                    &mut animating,
+                                );
+                                let dis_hov = self.anim_hover(
+                                    "mod_disable_all",
+                                    dis_hit.hovered,
+                                    dt,
+                                    &mut animating,
+                                );
+                                {
+                                    let dl = ui.draw_list_mut();
+                                    dl.round_rect(
+                                        enable_rect,
+                                        7.0,
+                                        lerp_color(
+                                            Color::rgba(38, 38, 38, 255),
+                                            Color::rgba(56, 56, 56, 255),
+                                            en_hov,
+                                        ),
+                                    );
+                                    dl.round_rect(
+                                        disable_rect,
+                                        7.0,
+                                        lerp_color(
+                                            Color::rgba(38, 38, 38, 255),
+                                            Color::rgba(56, 56, 56, 255),
+                                            dis_hov,
+                                        ),
+                                    );
+                                }
+                                for (rect, label) in
+                                    [(enable_rect, "Enable all"), (disable_rect, "Disable all")]
+                                {
+                                    ui.layout_root(
+                                        rect,
+                                        Style::row()
+                                            .fill()
+                                            .align(Align::Center)
+                                            .justify(Justify::Center),
+                                        |ui| {
+                                            ui.add(
+                                                Text::new(label)
+                                                    .role(TypeRole::Caption)
+                                                    .color(FG_TEXT),
+                                            );
+                                        },
+                                    );
+                                }
+                                if en_hit.clicked {
+                                    set_all_enabled = Some(true);
+                                    animating = true;
+                                } else if dis_hit.clicked {
+                                    set_all_enabled = Some(false);
+                                    animating = true;
+                                }
+                            }
+                            let search_query =
+                                self.model_search.trim().to_ascii_lowercase();
+
                             // Models section: Enabled up top, Disabled below, each with a toggle switch
-                            let mut my = hdr_y + 98.0;
-                            let enabled_models: Vec<_> =
-                                p_models.iter().filter(|m| m.3).collect();
-                            let disabled_models: Vec<_> =
-                                p_models.iter().filter(|m| !m.3).collect();
+                            let mut my = hdr_y + 126.0;
+                            // Search matches the visible label and the raw
+                            // model id, so either name finds the model.
+                            let visible_models: Vec<&ModelRow> = p_models
+                                .iter()
+                                .filter(|(mi, lbl, _, _)| {
+                                    search_query.is_empty()
+                                        || lbl.to_ascii_lowercase().contains(&search_query)
+                                        || self.config.providers[sel].models[*mi]
+                                            .id
+                                            .to_ascii_lowercase()
+                                            .contains(&search_query)
+                                })
+                                .collect();
+                            let visible_indices: Vec<usize> =
+                                visible_models.iter().map(|m| m.0).collect();
+                            let enabled_models: Vec<_> = visible_models
+                                .iter()
+                                .copied()
+                                .filter(|m| m.3)
+                                .collect();
+                            let disabled_models: Vec<_> = visible_models
+                                .iter()
+                                .copied()
+                                .filter(|m| !m.3)
+                                .collect();
                             if p_models.is_empty() {
                                 {
                                     let dl = ui.draw_list_mut();
@@ -4566,6 +4773,21 @@ impl UiApp for BlackwallApp {
                                     Style::row().fill().align(Align::Center),
                                     |ui| {
                                         ui.add(Text::new("No models configured").role(TypeRole::Body).color(FG_MUTED));
+                                    },
+                                );
+                            } else if visible_models.is_empty() {
+                                ui.layout_root(
+                                    Rect::new(det_rect.x, my, det_rect.w, 26.0),
+                                    Style::row().fill().align(Align::Center),
+                                    |ui| {
+                                        ui.add(
+                                            Text::new(&format!(
+                                                "No models match \"{}\"",
+                                                self.model_search.trim()
+                                            ))
+                                            .role(TypeRole::Body)
+                                            .color(FG_MUTED),
+                                        );
                                     },
                                 );
                             } else {
@@ -4671,6 +4893,18 @@ impl UiApp for BlackwallApp {
                                     m.enabled = !m.enabled;
                                     let _ = self.config.save();
                                 }
+                            if let Some(en) = set_all_enabled {
+                                // With a search active this applies to the
+                                // visible (matching) models; otherwise all.
+                                for &mi in &visible_indices {
+                                    if let Some(m) =
+                                        self.config.providers[sel].models.get_mut(mi)
+                                    {
+                                        m.enabled = en;
+                                    }
+                                }
+                                let _ = self.config.save();
+                            }
                             if do_remove {
                                 self.config.providers.remove(sel);
                                 if self.selected_provider >= self.config.providers.len() {
