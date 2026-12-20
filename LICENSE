@@ -3,77 +3,257 @@ The Blackwall License, Version 1.1
 Copyright (c) 2026 barusoup
 Original project: Blackwall by barusoup, https://github.com/barusoup/Blackwall
 
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to use,
-copy, modify, merge, and publish the Software, and to create forks of the
-Software and publish those forks in your own repositories, subject to the
-conditions below. "Fork" means any modified version of the Software.
+By using, copying, modifying, distributing, publishing, or making available
+the Software or a Fork, you accept this License. If you do not accept this
+License, do not use the Software.
 
-1. Credit
+1. Definitions
 
-Any public repository, distribution, or user-facing presentation of the
-Software or a fork of it must give explicit and prominent credit to the
-original project:
+"Software" means the source code, object code, executables, assets, and
+documentation in the original project, together with any updates,
+modifications, and replacements supplied by the Licensor.
+
+"Fork" means any modified version, derivative work, adaptation, translation,
+or other work that is based on, incorporates, or links to the Software or a
+Fork, in source or object form.
+
+"Distribute" means to sell, transfer, publish, sublicense, deliver, or
+otherwise make the Software or a Fork available to any other person or
+entity, including by download, installer, app store, physical medium, or
+preinstalled copy.
+
+"Make Available" means to distribute, or to provide access to the Software or
+a Fork over a network to any person or entity outside your organization,
+other than your employees and contractors acting solely for your internal
+purposes, including as a hosted, remote, cloud, software-as-a-service, or
+other online service.
+
+"Proprietary" means closed-source, confidential, or distributed under terms
+that restrict use, copying, modification, or redistribution, or that do not
+make the complete source code publicly available under this License.
+
+"Licensor" means the copyright holder named above. "Contributor" means the
+Licensor and any person or entity that contributes code or other material to
+the Software.
+
+2. Grant of Rights
+
+Subject to the conditions of this License, the Licensor grants you a
+worldwide, royalty-free, non-exclusive, non-transferable license to run, use,
+copy, reproduce, modify, adapt, translate, merge, publish, distribute,
+display, perform, and make available the Software, and to create, publish,
+distribute, and make available Forks.
+
+All rights not expressly granted are reserved by the Licensor. No other
+rights are granted by implication, estoppel, or otherwise.
+
+3. Credit and Notices
+
+Every public repository, distribution, publication, network service, and
+user-facing copy or display of the Software or a Fork must give clear,
+conspicuous, and prominent credit to the original project in this form:
 
     Blackwall by barusoup
     https://github.com/barusoup/Blackwall
 
-Credit must appear in the fork's README or equivalent front page, and in any
-user interface or listing through which the Software or the fork is offered.
-All copyright and license notices in the Software must be retained.
+The credit must appear:
+(a) in the README or equivalent front page of every repository and source
+    distribution;
+(b) in the About, Help, version, or equivalent user-facing screen of any
+    graphical application, and in any command-line help or version output;
+(c) in every product listing, store page, website, and other place where
+    the Software or a Fork is offered or described to users; and
+(d) in any documentation or promotional material for the Software or a Fork.
 
-2. Source available, no proprietary forks
+The credit must not be smaller, less prominent, or harder to find than your
+own name, logo, or branding. You must retain all copyright, license, and
+attribution notices in the Software and in any Fork, and you must not remove,
+obscure, or alter them.
 
-Any fork that is published or distributed must be made available publicly, in
-source form, under this License or under terms that preserve at least the
-same permissions and conditions. No part of the Software or of a fork may be
-published or distributed under proprietary or closed-source terms.
+Every public repository must include this License and the applicable NOTICE
+file, if one exists, at its root or in a clearly labeled legal folder. Every
+distribution, in source or object form, must include a copy of this License
+and the applicable NOTICE file, or a clearly visible link to unmodified
+copies of both. For a graphical application, this License must also be
+available from the About or Help screen or an equivalent location. If the
+Software or a Fork has no user interface, this information must be included
+with the distribution or in its documentation.
 
-3. No paywalls
+4. Public Source and No Proprietary Forks
 
-You may not sell, rent, lease, license for a fee, or otherwise distribute the
-Software or any fork of it for money or other consideration. You may not
-charge money for anyone to use the Software or a fork, and you may not offer
-the Software or a fork as a paid product, or as a paid hosted or remote
-service.
+You may not make the Software or any Fork Proprietary.
 
-You may not lock any feature of the Software or a fork behind a paywall.
-Every feature that is available to any user must be available to every user
-without payment, a paid plan, a subscription, a license key, or any other
-paid or gated condition.
+Any Fork that is published, distributed, or made available must, at the same
+time, be released publicly in complete source form under this exact License,
+with no additional terms or conditions. The source must include all
+modifications, build scripts, dependency lockfiles, and other files needed
+to build and run the Fork. It must be publicly accessible in a repository
+without payment, registration, a license key, or a paid account. The source
+must remain available for at least three years after the last distribution
+or making available of that version of the Fork. Each recipient and user
+must be able to obtain the corresponding source at no charge from the same
+place where the Fork is distributed or made available, or from a clearly
+identified public link included with it.
 
-Using the Software or a fork internally, including within a business, is not
-distribution under this section. Accepting voluntary donations is allowed,
-if no feature or access is given in exchange for them.
+You may not add terms, technological restrictions, digital rights
+management, license checks, or other measures that limit any right granted
+by this License or that prevent anyone from obtaining, using, or sharing the
+source code.
 
-4. No endorsement
+If you create a Fork by incorporating, linking to, or building on the
+Software or a Fork, the entire Fork must be licensed under this License.
+You may not combine the Software or a Fork with proprietary code if that
+combination would limit rights in, or source access to, the Software or
+Fork. By contributing to the Software or a Fork, you license your
+contribution under this License.
 
-The name "Blackwall", its logo, and the project's identity may not be used to
-endorse or sell any product or service, or to imply that a fork is the
-official project or is endorsed by it. Nothing in this License transfers any
-trademark rights.
+Private modifications kept within your organization are allowed only as
+provided in Section 5.
 
-5. Patent license
+5. No Paywalls or Commercial Lockouts
 
-Each contributor grants you a royalty-free patent license under the patent
-claims they own or control that are necessarily infringed by their
-contributions as included in the Software. This patent license terminates if
-you bring patent litigation alleging that the Software infringes your patent
-or contributory patent rights.
+You may not sell, rent, lease, license for a fee, or otherwise distribute or
+make available the Software or a Fork for money or any other thing of value.
+You may not charge any fee for access to, download of, installation of,
+activation of, use of, updates to, support for, or hosting of the Software or
+a Fork.
 
-6. Termination
+You may not offer the Software or a Fork as a paid product or as a paid
+hosted, remote, cloud, or network service. You may not create or offer any
+paid edition, premium tier, subscription, paid plan, license key, activation
+code, metered access, or paid add-on. You may not use the Software or a Fork
+as an inducement to buy, rent, or subscribe to any other product or service
+that you offer.
 
-If you do not comply with this License, your rights under it terminate
-automatically. Rights are reinstated if the breach is cured within 30 days
-of notice of the breach. Termination does not affect licenses already
-received by downstream recipients while they remain in compliance.
+Every feature, update, content, and functionality included in or offered
+with the Software or a Fork must be available to every user on the same
+terms. You may not lock any feature behind a paywall or behind payment, a
+plan, a subscription, a license key, or any other condition intended to
+restrict access for commercial advantage. You may not impose usage limits,
+time limits, watermarks, nag screens, disabled features, or reduced
+functionality that can be removed by payment or by moving to a higher tier.
 
-7. Disclaimer
+You may not monetize the Software or a Fork through advertising,
+sponsorships, paid placement, referral fees, or the sale of user data.
 
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE, AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES, OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT, OR OTHERWISE, ARISING
-FROM, OUT OF, OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
-DEALINGS IN THE SOFTWARE.
+You may use and modify the Software privately for internal use, including
+within a business, and employees and contractors of that business may use
+it for that internal purpose. This exception does not permit you to offer
+the Software or a Fork to customers, clients, or the public, or to make it
+available as a hosted or network service. It ends when you publish,
+distribute, or make it available outside your organization.
+
+Voluntary donations are allowed only if they are truly optional and do not
+buy, unlock, or accelerate any feature, access, content, update, support, or
+priority. A donation may not be a condition of use or distribution.
+
+6. No Endorsement and Trademarks
+
+This License does not grant any right to use the name "Blackwall", its logo,
+icon, or other trademarks, service marks, trade names, or brand identifiers.
+
+You may not use those marks or any confusingly similar mark as the name,
+icon, or branding of a Fork or of any product or service, or in any way that
+implies that a Fork is the official project, is approved by the Licensor, or
+is endorsed by the Licensor. A Fork must clearly state in its README or
+equivalent front page and, for an application with a user interface, its
+About screen that it is a modified version and is not the official project.
+
+This section does not prohibit truthful, non-confusing references to the
+original project for the credit required by Section 3, commentary, or
+comparison.
+
+7. Patent License
+
+The Licensor and each Contributor grant you a perpetual, worldwide,
+non-exclusive, no-charge, royalty-free patent license, irrevocable except
+as provided in this Section, to make, have made, use, offer to sell, sell,
+import, and otherwise exploit the Software and Forks. This license applies
+only to patent claims owned or controlled by the Licensor or Contributor
+that are necessarily infringed by their contributions alone or by the
+combination of their contributions with the Software.
+
+If you file or maintain any patent claim or lawsuit (including a cross-claim
+or counterclaim) alleging that the Software, a Fork, or a contribution
+infringes your patent, all patent licenses granted to you under this License
+terminate as of the date the claim is filed.
+
+8. Termination and Enforcement
+
+Your rights under this License terminate automatically if you breach any
+term of this License. To the fullest extent permitted by law, no notice or
+cure period applies to a breach of Section 5, to a willful breach, or to a
+repeated breach.
+
+For a first, non-willful breach of any other section, your rights will be
+reinstated if you cure the breach within 30 days after receiving written
+notice from the Licensor that describes the breach. The Licensor may give
+notice by any reasonable written method, including through the original
+project's public repository or the contact listed there. Reinstatement is
+prospective only. If you breach this License again within 12 months after
+reinstatement, your rights terminate automatically without a further cure
+period.
+
+Upon termination, you must immediately stop all use, copying, modification,
+distribution, and making available of the Software and Forks, unless your
+rights are reinstated under this Section.
+
+Termination does not affect the rights of a downstream recipient who
+received the Software or a Fork from you before termination and who remains
+in compliance with this License, unless the recipient knowingly participated
+in your breach. Each recipient who receives a copy of the Software or a Fork
+and complies with this License receives a direct license from the Licensor
+for that copy.
+
+Termination is not the Licensor's only remedy. The Licensor may also seek
+injunctive relief, damages, recovery of profits, and reasonable attorney's
+fees and costs to the extent permitted by law. If you distribute or make
+available the Software or a Fork in breach, you must, upon written request,
+give the Licensor a full accounting of that distribution or service and its
+revenue.
+
+9. Disclaimer and Limitation of Liability
+
+THE SOFTWARE AND FORKS ARE PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
+EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE, TITLE, AND
+NONINFRINGEMENT. THE LICENSOR MAKES NO WARRANTY THAT THE SOFTWARE WILL BE
+ERROR-FREE, SECURE, OR UNINTERRUPTED.
+
+TO THE MAXIMUM EXTENT PERMITTED BY LAW, IN NO EVENT SHALL THE LICENSOR, THE
+COPYRIGHT HOLDERS, CONTRIBUTORS, OR THEIR AFFILIATES BE LIABLE FOR ANY
+DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, PUNITIVE, OR CONSEQUENTIAL
+DAMAGES, OR FOR LOSS OF PROFITS, REVENUE, DATA, GOODWILL, OR BUSINESS
+INTERRUPTION, ARISING FROM OR IN CONNECTION WITH THE SOFTWARE, ANY FORK, OR
+THIS LICENSE, WHETHER BASED ON CONTRACT, TORT, STRICT LIABILITY, OR ANY OTHER
+THEORY, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGES.
+
+Nothing in this License limits liability that cannot be limited or excluded
+under applicable law.
+
+10. General
+
+Entire agreement. This License is the entire agreement between you and the
+Licensor about the Software and supersedes any prior license or
+understanding about the Software. It does not alter the license of any
+third-party component included with the Software. If a third-party license
+conflicts with this License for that component, the third-party license
+controls for that component only.
+
+Severability. If any provision of this License is held invalid or
+unenforceable, it will be enforced to the maximum extent permitted by law,
+and the remaining provisions will remain in full force.
+
+No waiver. The Licensor's failure to enforce any provision is not a waiver
+of that provision or of any later breach.
+
+Assignment. You may not assign or transfer this License or sublicense any
+right under it, except that you may distribute and make available the
+Software and Forks as expressly permitted by this License. Any attempted
+assignment, transfer, or sublicense in violation of this License is void.
+
+Survival. Sections 3 (for copies and Forks already distributed or made
+available), 4, 6, 7, 8, 9, and 10 survive termination of your rights.
+
+Official text. The English text of this License is the official text.
+Translations are for convenience only.
