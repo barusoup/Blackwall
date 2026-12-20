@@ -10,18 +10,11 @@ use crate::skills::{build_system_prompt, truncate_utf8};
 use crate::store::StoredMessage;
 use crate::tools::{self, ExecOutcome, ToolSession};
 use serde_json::{json, Value};
-use std::collections::HashSet;
 use std::fs;
 use std::io::{BufRead, BufReader};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
-
-const COMPACT_THRESHOLD_BUILTIN: usize = 48_000;
-const COMPACT_THRESHOLD_EXTERNAL: usize = 100_000;
-const COMPACT_MIN_MSG_BYTES: usize = 2_000;
-const COMPACT_PROTECT_TAIL: usize = 4;
-const COMPACTED_STUB: &str = "[earlier output compacted to stay within context]";
 
 #[derive(Debug, Clone)]
 pub enum StreamEvent {
@@ -196,44 +189,6 @@ fn normalize_tool_call(step: usize, idx: usize, id: String, name: String, args: 
     (norm_id, name, norm_args)
 }
 
-fn estimate_prompt_tokens(messages: &[Value]) -> usize {
-    let chars: usize = messages
-        .iter()
-        .map(|m| m.to_string().len())
-        .sum();
-    chars / 3
-}
-
-/// Only compacts older tool outputs when approaching the context ceiling so
-/// normal turns stay strictly append-only for KV prefix caching.
-fn compact_old_tool_outputs(messages: &mut [Value], last_prompt_tokens: u64, threshold: usize) -> usize {
-    let est = if last_prompt_tokens > 0 {
-        last_prompt_tokens as usize
-    } else {
-        estimate_prompt_tokens(messages)
-    };
-    if est < threshold || messages.len() <= COMPACT_PROTECT_TAIL {
-        return 0;
-    }
-    let cutoff = messages.len() - COMPACT_PROTECT_TAIL;
-    let mut compacted = 0usize;
-    for msg in messages.iter_mut().take(cutoff) {
-        if msg.get("role").and_then(Value::as_str) != Some("tool") {
-            continue;
-        }
-        let len = msg
-            .get("content")
-            .and_then(Value::as_str)
-            .map(str::len)
-            .unwrap_or(0);
-        if len > COMPACT_MIN_MSG_BYTES {
-            msg["content"] = Value::String(COMPACTED_STUB.to_string());
-            compacted += 1;
-        }
-    }
-    compacted
-}
-
 struct PreparedCall {
     id: String,
     name: String,
@@ -280,8 +235,6 @@ fn execute_calls(
             .all(|c| !c.name.starts_with("mcp__") && tools::is_read_only_tool(&c.name));
 
     if all_read_only_builtin {
-        // Pre-check duplicates against session state AND within this parallel batch.
-        let mut batch_seen: HashSet<(String, String)> = HashSet::new();
         let mut slots: Vec<Option<String>> = vec![None; calls.len()];
         let mut slot_images: Vec<Vec<tools::MediaImage>> = vec![Vec::new(); calls.len()];
         let mut to_run: Vec<(usize, &str, &Value)> = Vec::new();
@@ -290,16 +243,7 @@ fn execute_calls(
             on_event(StreamEvent::ToolEvent(call.event_label.clone()));
             match &call.parsed {
                 Ok(args) => {
-                    if let Some(dup) = session.check_duplicate(&call.name, args, project_dir) {
-                        slots[i] = Some(dup);
-                    } else if !batch_seen.insert((call.name.clone(), args.to_string())) {
-                        slots[i] = Some(format!(
-                            "[unchanged: duplicate {} call in the same batch]",
-                            call.name
-                        ));
-                    } else {
-                        to_run.push((i, &call.name, args));
-                    }
+                    to_run.push((i, &call.name, args));
                 }
                 Err(e) => {
                     slots[i] = Some(format!("error: {e}"));
@@ -321,9 +265,7 @@ fn execute_calls(
         });
 
         for (idx, mut outcome) in results {
-            if let Ok(args) = &calls[idx].parsed {
-                session.record_outcome(&calls[idx].name, args, project_dir, &mut outcome);
-            }
+            session.record_outcome(&calls[idx].name, &mut outcome);
             slot_images[idx] = std::mem::take(&mut outcome.images);
             slots[idx] = Some(outcome.output);
         }
@@ -348,11 +290,9 @@ fn execute_calls(
         let output = match &call.parsed {
             Ok(parsed_args) => {
                 if call.name == "manage_skills" {
-                    let result = skill_manager.manage(parsed_args);
-                    if result.is_ok() {
-                        session.invalidate_mutations();
-                    }
-                    result.unwrap_or_else(|e| format!("error: {e}"))
+                    skill_manager
+                        .manage(parsed_args)
+                        .unwrap_or_else(|e| format!("error: {e}"))
                 } else if call.name == "manage_mcp" {
                     mcp_manager
                         .manage(parsed_args)
@@ -365,14 +305,10 @@ fn execute_calls(
                     } else {
                         format!("error: invalid mcp tool name: {}", call.name)
                     }
-                } else if let Some(dup) =
-                    session.check_duplicate(&call.name, parsed_args, project_dir)
-                {
-                    dup
                 } else {
                     let mut outcome =
                         tools::exec_builtin_raw(&call.name, parsed_args, project_dir, cancel);
-                    session.record_outcome(&call.name, parsed_args, project_dir, &mut outcome);
+                    session.record_outcome(&call.name, &mut outcome);
                     images = std::mem::take(&mut outcome.images);
                     outcome.output
                 }
@@ -639,20 +575,17 @@ pub fn run_turn_with_metrics(req: RunRequest, mut on_event: impl FnMut(StreamEve
 
     let endpoint = format!("{}/chat/completions", req.provider.base_url.trim_end_matches('/'));
     let agent = ureq::AgentBuilder::new()
-        .timeout(Duration::from_secs(300))
+        .timeout_connect(Duration::from_secs(30))
         .build();
-    let compact_threshold = if is_builtin {
-        COMPACT_THRESHOLD_BUILTIN
-    } else {
-        COMPACT_THRESHOLD_EXTERNAL
-    };
     let mut session = ToolSession::new();
     let mut emitted_content_before_tool = false;
 
     on_event(StreamEvent::Status("Thinking…".into()));
 
-    const MAX_STEPS: usize = 64;
-    for step in 0..MAX_STEPS {
+    // No harness-imposed tool-call/step ceiling and no destructive context
+    // compaction: a turn runs until the model answers, cancels, or errors.
+    let mut step = 0usize;
+    loop {
         if req.cancel.load(Ordering::SeqCst) {
             on_event(StreamEvent::Done);
             return metrics;
@@ -667,13 +600,10 @@ pub fn run_turn_with_metrics(req: RunRequest, mut on_event: impl FnMut(StreamEve
         if messages[0]["content"].as_str() != Some(fresh_prompt.as_str()) {
             messages[0]["content"] = Value::String(fresh_prompt);
         }
-        compact_old_tool_outputs(&mut messages, metrics.last_prompt_tokens, compact_threshold);
-
         let mut body = json!({
             "model": req.model_id,
             "messages": messages,
             "stream": true,
-            "max_tokens": 16384,
         });
         if !tool_defs.is_empty() {
             body["tools"] = Value::Array(tool_defs.clone());
@@ -870,12 +800,8 @@ pub fn run_turn_with_metrics(req: RunRequest, mut on_event: impl FnMut(StreamEve
                 }));
             }
         }
+        step += 1;
     }
-
-    let msg = format!("stopped after reaching the {MAX_STEPS}-step tool limit");
-    metrics.error = Some(msg.clone());
-    on_event(StreamEvent::Error(msg));
-    metrics
 }
 
 /// Auto-detect models from an OpenAI-compatible `GET {base_url}/models` endpoint.
@@ -975,29 +901,7 @@ mod tests {
     }
 
     #[test]
-    fn compaction_leaves_normal_turns_untouched_and_trims_only_old_large_tool_outputs() {
-        let big = "x".repeat(3000);
-        let mut msgs = vec![
-            json!({"role": "system", "content": "sys"}),
-            json!({"role": "user", "content": "hi"}),
-            json!({"role": "assistant", "content": "", "tool_calls": []}),
-            json!({"role": "tool", "tool_call_id": "1", "content": big}),
-            json!({"role": "assistant", "content": "ok"}),
-            json!({"role": "user", "content": "next"}),
-            json!({"role": "assistant", "content": "", "tool_calls": []}),
-            json!({"role": "tool", "tool_call_id": "2", "content": big}),
-        ];
-
-        assert_eq!(compact_old_tool_outputs(&mut msgs, 10_000, 48_000), 0);
-        assert_eq!(msgs[3]["content"].as_str().unwrap().len(), 3000);
-
-        assert_eq!(compact_old_tool_outputs(&mut msgs, 50_000, 48_000), 1);
-        assert_eq!(msgs[3]["content"].as_str().unwrap(), COMPACTED_STUB);
-        assert_eq!(msgs[7]["content"].as_str().unwrap().len(), 3000);
-    }
-
-    #[test]
-    fn parallel_read_only_batch_preserves_order_and_dedups_within_batch() {
+    fn parallel_read_only_batch_preserves_order_and_runs_every_call() {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
@@ -1038,7 +942,7 @@ mod tests {
         assert_eq!(outputs[1].0, "id2");
         assert!(outputs[1].1.contains("BBB"));
         assert_eq!(outputs[2].0, "id3");
-        assert!(outputs[2].1.contains("duplicate read_file"));
+        assert!(outputs[2].1.contains("AAA"));
         assert_eq!(events.len(), 3);
 
         let _ = fs::remove_dir_all(dir);

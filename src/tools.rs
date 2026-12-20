@@ -1,6 +1,5 @@
 use crate::skills::truncate_utf8;
 use serde_json::{json, Value};
-use std::collections::HashSet;
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -12,10 +11,6 @@ const MAX_READ_LINES: usize = 250;
 const MAX_READ_BYTES: usize = 16_000;
 const MAX_READ_FILE_BYTES: u64 = 10 * 1024 * 1024;
 const MAX_SEARCH_FILE_BYTES: u64 = 2 * 1024 * 1024;
-const MAX_CMD_STREAM_BYTES: usize = 512 * 1024;
-const MAX_CMD_OUTPUT_BYTES: usize = 11_500;
-const CMD_HEAD_BYTES: usize = 3_000;
-const CMD_TAIL_BYTES: usize = 8_500;
 
 const IGNORED_DIRS: &[&str] = &[
     ".git",
@@ -128,7 +123,7 @@ pub fn builtin_tools() -> Vec<Value> {
                     "properties": {
                         "command": { "type": "string" },
                         "cwd": { "type": "string" },
-                        "timeout_secs": { "type": "integer" }
+                        "timeout_secs": { "type": "integer", "description": "Optional wall-clock timeout in seconds; omit for no timeout (cancel to stop)." }
                     },
                     "required": ["command"]
                 }
@@ -383,12 +378,10 @@ fn clip_label(s: &str, max_chars: usize) -> String {
     out
 }
 
-/// Per-turn state guarding against duplicate reads, repeated identical calls,
-/// and runaway empty web searches.
+/// Per-turn state for the empty-web-search hint. Repeated tool calls are never
+/// deduplicated or blocked: every call the model makes is honored.
 #[derive(Debug, Default)]
 pub struct ToolSession {
-    read_slices: HashSet<(PathBuf, usize, usize)>,
-    call_cache: HashSet<(String, String)>,
     consecutive_empty_searches: usize,
 }
 
@@ -397,66 +390,10 @@ impl ToolSession {
         Self::default()
     }
 
-    pub fn invalidate_mutations(&mut self) {
-        self.read_slices.clear();
-        self.call_cache.clear();
-    }
-
-    pub fn check_duplicate(&self, name: &str, args: &Value, project_dir: &str) -> Option<String> {
-        if name == "read_file" {
-            let p = args.get("path").and_then(Value::as_str)?;
-            let key = read_slice_key(p, args, project_dir);
-            if self.read_slices.contains(&key) {
-                let s = key.1;
-                let e = key.2;
-                let range = if e == usize::MAX {
-                    format!("from line {s}")
-                } else {
-                    format!("lines {s}-{e}")
-                };
-                return Some(format!(
-                    "[unchanged: already read {p} {range} above; use the content in context instead of re-reading]"
-                ));
-            }
-            return None;
-        }
-        if is_read_only_tool(name) || name == "model3d" {
-            let key = (name.to_string(), args.to_string());
-            if self.call_cache.contains(&key) {
-                return Some(format!(
-                    "[unchanged: already ran identical {name} call above; use the earlier result instead of repeating it]"
-                ));
-            }
-        }
-        None
-    }
-
-    pub fn record_outcome(
-        &mut self,
-        name: &str,
-        args: &Value,
-        project_dir: &str,
-        outcome: &mut ExecOutcome,
-    ) {
-        if matches!(name, "edit_file" | "write_file" | "run_command") {
-            self.invalidate_mutations();
-            return;
-        }
+    pub fn record_outcome(&mut self, name: &str, outcome: &mut ExecOutcome) {
         if !outcome.ok {
             return;
         }
-        if name == "read_file" {
-            if let Some(p) = args.get("path").and_then(Value::as_str) {
-                self.read_slices.insert(read_slice_key(p, args, project_dir));
-                if let Some((actual_s, actual_e)) = outcome.read_range {
-                    let norm = canonical_or_resolved(resolve_path(project_dir, p));
-                    self.read_slices.insert((norm, actual_s, actual_e));
-                }
-            }
-        } else if is_read_only_tool(name) || name == "model3d" {
-            self.call_cache.insert((name.to_string(), args.to_string()));
-        }
-
         if name == "web_search"
             && let Some(count) = outcome.search_count {
                 if count == 0 && !outcome.search_all_failed {
@@ -525,26 +462,7 @@ fn resolve_path(project_dir: &str, p: &str) -> PathBuf {
     }
 }
 
-fn canonical_or_resolved(p: PathBuf) -> PathBuf {
-    fs::canonicalize(&p).unwrap_or(p)
-}
-
-fn read_slice_key(p: &str, args: &Value, project_dir: &str) -> (PathBuf, usize, usize) {
-    let resolved = canonical_or_resolved(resolve_path(project_dir, p));
-    let start = args
-        .get("start_line")
-        .and_then(Value::as_u64)
-        .map(|n| n.max(1) as usize)
-        .unwrap_or(1);
-    let end = args
-        .get("end_line")
-        .and_then(Value::as_u64)
-        .map(|n| n.max(start as u64) as usize)
-        .unwrap_or(usize::MAX);
-    (resolved, start, end)
-}
-
-/// Execute a built-in tool without mutating session caches (safe for parallel read-only calls).
+/// Execute a built-in tool without per-turn bookkeeping (safe for parallel read-only calls).
 pub fn exec_builtin_raw(
     name: &str,
     args: &Value,
@@ -631,7 +549,7 @@ fn tool_view_media_frames(args: &Value, project_dir: &str, cancel: &AtomicBool) 
     }
 }
 
-/// Execute a built-in tool with session duplicate guards and mutation cache invalidation.
+/// Execute a built-in tool with per-turn session bookkeeping.
 #[allow(dead_code)]
 pub fn exec_builtin(
     name: &str,
@@ -640,11 +558,8 @@ pub fn exec_builtin(
     cancel: &AtomicBool,
     session: &mut ToolSession,
 ) -> String {
-    if let Some(dup) = session.check_duplicate(name, args, project_dir) {
-        return dup;
-    }
     let mut outcome = exec_builtin_raw(name, args, project_dir, cancel);
-    session.record_outcome(name, args, project_dir, &mut outcome);
+    session.record_outcome(name, &mut outcome);
     outcome.output
 }
 
@@ -1310,28 +1225,10 @@ fn search_one_file(
     }
 }
 
-fn read_stream_capped(mut stream: impl Read, cap: usize) -> (Vec<u8>, bool) {
-    let mut kept = Vec::new();
-    let mut buf = [0u8; 8192];
-    let mut truncated = false;
-    loop {
-        match stream.read(&mut buf) {
-            Ok(0) | Err(_) => break,
-            Ok(n) => {
-                if kept.len() < cap {
-                    let room = cap - kept.len();
-                    let take = room.min(n);
-                    kept.extend_from_slice(&buf[..take]);
-                    if take < n {
-                        truncated = true;
-                    }
-                } else {
-                    truncated = true;
-                }
-            }
-        }
-    }
-    (kept, truncated)
+fn read_stream(mut stream: impl Read) -> Vec<u8> {
+    let mut out = Vec::new();
+    let _ = stream.read_to_end(&mut out);
+    out
 }
 
 /// Strip ANSI CSI and OSC escape sequences from shell output.
@@ -1373,21 +1270,6 @@ pub fn strip_ansi(s: &str) -> String {
     out
 }
 
-/// Keep both the beginning (context) and end (compiler/test errors) when output is large.
-pub fn truncate_head_tail(s: &str, max_bytes: usize, head_bytes: usize, tail_bytes: usize) -> String {
-    if s.len() <= max_bytes {
-        return s.to_string();
-    }
-    let head = truncate_utf8(s, head_bytes);
-    let mut tail_start = s.len().saturating_sub(tail_bytes);
-    while tail_start < s.len() && !s.is_char_boundary(tail_start) {
-        tail_start += 1;
-    }
-    let tail = &s[tail_start..];
-    let omitted = tail_start.saturating_sub(head.len());
-    format!("{head}\n... [omitted {omitted} bytes] ...\n{tail}")
-}
-
 fn tool_run_command(
     args: &Value,
     project_dir: &str,
@@ -1404,8 +1286,7 @@ fn tool_run_command(
     let timeout_secs = args
         .get("timeout_secs")
         .and_then(Value::as_u64)
-        .map(|n| n.clamp(1, 300))
-        .unwrap_or(60);
+        .map(|n| n.max(1));
 
     #[cfg(windows)]
     let mut cmd = {
@@ -1435,14 +1316,14 @@ fn tool_run_command(
     let stdout_handle = child
         .stdout
         .take()
-        .map(|s| std::thread::spawn(move || read_stream_capped(s, MAX_CMD_STREAM_BYTES)));
+        .map(|s| std::thread::spawn(move || read_stream(s)));
     let stderr_handle = child
         .stderr
         .take()
-        .map(|s| std::thread::spawn(move || read_stream_capped(s, MAX_CMD_STREAM_BYTES)));
+        .map(|s| std::thread::spawn(move || read_stream(s)));
 
     let start = Instant::now();
-    let deadline = start + Duration::from_secs(timeout_secs);
+    let deadline = timeout_secs.and_then(|secs| start.checked_add(Duration::from_secs(secs)));
     let mut exit_code: Option<i32> = None;
     let mut killed_reason: Option<String> = None;
 
@@ -1459,10 +1340,10 @@ fn tool_run_command(
                     killed_reason = Some("[cancelled]".into());
                     break;
                 }
-                if Instant::now() >= deadline {
+                if deadline.is_some_and(|d| Instant::now() >= d) {
                     let _ = child.kill();
                     let _ = child.wait();
-                    killed_reason = Some(format!("[timed out after {timeout_secs}s]"));
+                    killed_reason = Some(format!("[timed out after {}s]", timeout_secs.unwrap_or(0)));
                     break;
                 }
                 std::thread::sleep(Duration::from_millis(25));
@@ -1474,21 +1355,14 @@ fn tool_run_command(
         }
     }
 
-    let (out_bytes, out_trunc) = stdout_handle
-        .and_then(|h| h.join().ok())
-        .unwrap_or_default();
-    let (err_bytes, err_trunc) = stderr_handle
-        .and_then(|h| h.join().ok())
-        .unwrap_or_default();
+    let out_bytes = stdout_handle.and_then(|h| h.join().ok()).unwrap_or_default();
+    let err_bytes = stderr_handle.and_then(|h| h.join().ok()).unwrap_or_default();
 
     let mut combined = String::new();
     let stdout_str = strip_ansi(&String::from_utf8_lossy(&out_bytes));
     let stderr_str = strip_ansi(&String::from_utf8_lossy(&err_bytes));
     if !stdout_str.is_empty() {
         combined.push_str(&stdout_str);
-    }
-    if out_trunc {
-        combined.push_str("\n[stdout capped at 512KB]");
     }
     if !stderr_str.is_empty() {
         if !combined.is_empty() && !combined.ends_with('\n') {
@@ -1497,14 +1371,11 @@ fn tool_run_command(
         combined.push_str("[stderr]\n");
         combined.push_str(&stderr_str);
     }
-    if err_trunc {
-        combined.push_str("\n[stderr capped at 512KB]");
-    }
 
     let body = if combined.trim().is_empty() {
         "(no output)".to_string()
     } else {
-        truncate_head_tail(&combined, MAX_CMD_OUTPUT_BYTES, CMD_HEAD_BYTES, CMD_TAIL_BYTES)
+        combined
     };
 
     if let Some(reason) = killed_reason {
@@ -2032,7 +1903,7 @@ mod tests {
     }
 
     #[test]
-    fn read_file_lines_and_duplicate_guard_and_invalidation() {
+    fn read_file_lines_and_repeated_reads_are_always_honored() {
         let dir = make_temp_dir("read");
         let content: String = (1..=300)
             .map(|i| format!("line-{i}"))
@@ -2049,8 +1920,10 @@ mod tests {
         assert!(first.contains("250| line-250"));
         assert!(first.contains("lines 1-250 of 300"));
 
-        let dup = exec_builtin("read_file", &json!({"path": "./big.txt"}), &pdir, &cancel, &mut session);
-        assert!(dup.starts_with("[unchanged: already read"));
+        // Repeated reads are never replaced by a duplicate-call stub.
+        let again = exec_builtin("read_file", &json!({"path": "./big.txt"}), &pdir, &cancel, &mut session);
+        assert!(again.starts_with("1| line-1\n"));
+        assert!(again.contains("250| line-250"));
 
         let tail = exec_builtin(
             "read_file",
@@ -2062,7 +1935,7 @@ mod tests {
         assert!(tail.starts_with("251| line-251"));
         assert!(tail.contains("300| line-300"));
 
-        // Edit invalidates cached read slices.
+        // An edit is immediately visible to the next read.
         let edited = exec_builtin(
             "edit_file",
             &json!({"path": "big.txt", "old_text": "line-1\n", "new_text": "LINE-ONE\n"}),
@@ -2154,15 +2027,9 @@ mod tests {
     }
 
     #[test]
-    fn strip_ansi_and_head_tail_truncation_work() {
+    fn strip_ansi_removes_terminal_control_sequences() {
         let colored = "\x1b[31merror\x1b[0m: \x1b]0;title\x07boom";
         assert_eq!(strip_ansi(colored), "error: boom");
-
-        let big = format!("HEAD_MARK-{}-TAIL_MARK", "x".repeat(500));
-        let cut = truncate_head_tail(&big, 120, 40, 40);
-        assert!(cut.starts_with("HEAD_MARK-"));
-        assert!(cut.contains("[omitted "));
-        assert!(cut.ends_with("-TAIL_MARK"));
     }
 
     #[test]
@@ -2195,6 +2062,25 @@ mod tests {
         );
         assert!(timed.starts_with("[timed out after 1s]"), "got: {timed}");
 
+        #[cfg(windows)]
+        let large_cmd = "1..2000 | ForEach-Object { \"line-$_\" }";
+        #[cfg(not(windows))]
+        let large_cmd = "i=1; while [ $i -le 2000 ]; do echo line-$i; i=$((i+1)); done";
+        let full = exec_builtin(
+            "run_command",
+            &json!({"command": large_cmd}),
+            &pdir,
+            &cancel,
+            &mut session,
+        );
+        assert!(
+            full.lines().any(|l| l == "line-1")
+                && full.lines().any(|l| l == "line-1000")
+                && full.lines().any(|l| l == "line-2000"),
+            "command output was truncated"
+        );
+        assert!(!full.contains("omitted") && !full.contains("capped"), "command output was truncated");
+
         let _ = fs::remove_dir_all(dir);
     }
 
@@ -2209,7 +2095,7 @@ mod tests {
             search_all_failed: false,
             images: Vec::new(),
         };
-        session.record_outcome("web_search", &json!({"query": "x"}), ".", &mut o1);
+        session.record_outcome("web_search", &mut o1);
         assert!(o1.output.contains("Try one broader query"));
 
         let mut o2 = ExecOutcome {
@@ -2220,7 +2106,7 @@ mod tests {
             search_all_failed: false,
             images: Vec::new(),
         };
-        session.record_outcome("web_search", &json!({"query": "y"}), ".", &mut o2);
+        session.record_outcome("web_search", &mut o2);
         assert!(o2.output.contains("Stop searching"));
     }
 

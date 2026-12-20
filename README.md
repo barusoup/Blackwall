@@ -6,6 +6,7 @@ A desktop AI app in native Rust, built on [Dream](https://github.com/barusoup/Dr
 
 - Chat with any OpenAI-compatible provider you configure. No presets.
 - Streaming replies, reasoning traces, and tool calls. Built-in tools read and edit files, run commands, and search the web.
+- No artificial turn limits: the harness does not cap tool-call steps or rewrite old tool results to save context; repeated calls are always executed, model output has no fixed token ceiling, and `run_command` returns complete stdout/stderr with no harness timeout unless you explicitly pass `timeout_secs`.
 - Skills (`SKILL.md` / `AGENTS.md`) and MCP servers are supported.
 - Live MCP management: a built-in `mcp-servers` skill and `manage_mcp` tool let the agent add, update, enable/disable, reload, or remove Blackwall's own MCP servers mid-conversation. Changes persist to config, only affected servers restart, external config edits auto-reload, and newly added `mcp__<server>__<tool>` tools are usable on the next step without restarting the app.
 - Live skill management: a built-in `skill-manager` skill and `manage_skills` tool let the agent inspect, author, import from GitHub/raw URLs, update, enable/disable, reload, or remove its own managed skills. Skills live under Blackwall's data directory, are re-read from disk before every model step, and new or edited skills enter the system prompt immediately without restarting the app; built-in, project, and user-configured skills stay read-only.
