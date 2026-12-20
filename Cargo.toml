@@ -1,5 +1,6 @@
 [workspace]
-members = [".", "crates/blackwall-search"]
+members = [".", "crates/blackwall-search", "crates/blackwall-installer"]
+default-members = [".", "crates/blackwall-search"]
 
 [package]
 name = "blackwall"

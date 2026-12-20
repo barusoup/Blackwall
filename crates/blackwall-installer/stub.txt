@@ -1,0 +1,1 @@
+Placeholder embedded by plain workspace builds. Run packaging/build-installer.ps1 to build a real installer with the app binary embedded.

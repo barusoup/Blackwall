@@ -1,0 +1,13 @@
+[package]
+name = "blackwall-installer"
+version = "0.1.0"
+edition = "2024"
+description = "Per-user Windows installer for Blackwall"
+license-file = "../../LICENSE"
+publish = false
+
+[[bin]]
+name = "blackwall-setup"
+path = "src/main.rs"
+
+[dependencies]

@@ -33,6 +33,10 @@ Set `BLACKWALL_NO_UPDATE=1` to turn updates off. Debug builds never update.
 
 Version numbers are `major.minor.hotfix` (for example `0.1.0`). A release carries `blackwall-windows-x64.exe` plus a `.sha256` file with its checksum.
 
+## Install
+
+Run `Blackwall-<version>-Setup.exe` from the releases page. It installs for your user only (no admin rights), adds Start Menu and Desktop shortcuts, and registers an uninstall entry. Remove it any time from Windows Settings under Apps, or with `uninstall.exe` in the install folder. The portable `blackwall-windows-x64.exe` also works on its own.
+
 ## Configuration
 
 Settings and threads live in `%APPDATA%\Blackwall` on Windows (`config.json`, `store.json`), or `~/.config/blackwall` elsewhere.
