@@ -592,6 +592,246 @@ fn output_limit_reached(reason: Option<&str>) -> bool {
     })
 }
 
+const EMBEDDED_TOOL_OPEN: &str = "<tool_call>";
+const EMBEDDED_TOOL_CLOSE: &str = "</tool_call>";
+
+/// Find a raw model-emitted tool-call marker, ignoring examples inside
+/// Markdown fenced code blocks.
+fn find_raw_tool_marker(content: &str) -> Option<usize> {
+    let mut offset = 0usize;
+    let mut in_fence = false;
+    for line in content.split_inclusive('\n') {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            in_fence = !in_fence;
+        } else if !in_fence
+            && let Some(pos) = line.find(EMBEDDED_TOOL_OPEN)
+        {
+            return Some(offset + pos);
+        }
+        offset += line.len();
+    }
+    None
+}
+
+/// Prefix of streamed content that is safe to display right now. Ordinary
+/// prose streams immediately; a short suffix that may become `<tool_call>` is
+/// held back, and everything from a real marker onward is treated as control
+/// syntax rather than assistant text.
+fn embedded_tool_visible_prefix_len(content: &str) -> usize {
+    if let Some(pos) = find_raw_tool_marker(content) {
+        return pos;
+    }
+    let max = (EMBEDDED_TOOL_OPEN.len() - 1).min(content.len());
+    for keep in (1..=max).rev() {
+        let tail = &content.as_bytes()[content.len() - keep..];
+        if tail == &EMBEDDED_TOOL_OPEN.as_bytes()[..keep] {
+            return content.len() - keep;
+        }
+    }
+    content.len()
+}
+
+fn decode_xml_parameter(raw: &str) -> String {
+    raw.replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&amp;", "&")
+}
+
+fn strip_parameter_wrapper(mut raw: &str) -> &str {
+    if let Some(rest) = raw.strip_prefix("\r\n").or_else(|| raw.strip_prefix('\n')) {
+        raw = rest;
+    }
+    if let Some(rest) = raw.strip_suffix("\r\n").or_else(|| raw.strip_suffix('\n')) {
+        raw = rest;
+    }
+    raw
+}
+
+fn coerce_embedded_parameter(
+    tool_defs: &[Value],
+    tool_name: &str,
+    param: &str,
+    raw: &str,
+) -> Result<Value, String> {
+    let schema = tool_defs
+        .iter()
+        .find(|tool| {
+            tool.pointer("/function/name").and_then(Value::as_str) == Some(tool_name)
+        })
+        .and_then(|tool| tool.pointer("/function/parameters/properties"))
+        .and_then(Value::as_object)
+        .and_then(|props| props.get(param));
+    let types: Vec<&str> = schema
+        .and_then(|s| s.get("type"))
+        .map(|t| match t {
+            Value::String(s) => vec![s.as_str()],
+            Value::Array(a) => a.iter().filter_map(Value::as_str).collect(),
+            _ => Vec::new(),
+        })
+        .unwrap_or_default();
+    if types.contains(&"string") {
+        return Ok(Value::String(raw.to_string()));
+    }
+    let trimmed = raw.trim();
+    if types.contains(&"boolean") {
+        if let Ok(v) = serde_json::from_str::<Value>(trimmed)
+            && v.is_boolean()
+        {
+            return Ok(v);
+        }
+        return Ok(Value::String(raw.to_string()));
+    }
+    if types.contains(&"integer") || types.contains(&"number") {
+        if let Ok(v) = serde_json::from_str::<Value>(trimmed)
+            && v.is_number()
+        {
+            return Ok(v);
+        }
+        return Ok(Value::String(raw.to_string()));
+    }
+    if types.contains(&"array") || types.contains(&"object") {
+        return serde_json::from_str::<Value>(trimmed)
+            .map_err(|e| format!("embedded tool {tool_name} parameter {param} is not valid JSON: {e}"));
+    }
+    // No schema for this parameter: preserve strings, decode structured values.
+    match serde_json::from_str::<Value>(trimmed) {
+        Ok(v) if v.is_object() || v.is_array() || v.is_boolean() || v.is_number() => Ok(v),
+        _ => Ok(Value::String(raw.to_string())),
+    }
+}
+
+fn parse_xml_embedded_calls(
+    inner: &str,
+    tool_defs: &[Value],
+) -> Result<Vec<(String, String)>, String> {
+    let mut calls = Vec::new();
+    let mut rest = inner.trim_start();
+    while !rest.is_empty() {
+        let after_prefix = rest
+            .strip_prefix("<function=")
+            .ok_or_else(|| "expected <function=…> inside <tool_call>".to_string())?;
+        let gt = after_prefix
+            .find('>')
+            .ok_or_else(|| "unterminated embedded <function=…>".to_string())?;
+        let name = after_prefix[..gt].trim().trim_matches('"').to_string();
+        if name.is_empty() {
+            return Err("embedded tool call has an empty function name".into());
+        }
+        let after_open = &after_prefix[gt + 1..];
+        let close_fn = after_open
+            .find("</function>")
+            .ok_or_else(|| format!("unterminated embedded function call {name}"))?;
+        let mut body = after_open[..close_fn].trim_start();
+        let mut args = serde_json::Map::new();
+        while !body.is_empty() {
+            let after_param = body
+                .strip_prefix("<parameter=")
+                .ok_or_else(|| format!("unexpected text inside embedded function {name}"))?;
+            let pgt = after_param
+                .find('>')
+                .ok_or_else(|| format!("unterminated parameter in embedded function {name}"))?;
+            let key = after_param[..pgt].trim().trim_matches('"').to_string();
+            if key.is_empty() {
+                return Err(format!("empty parameter name in embedded function {name}"));
+            }
+            let after_ptag = &after_param[pgt + 1..];
+            let close_param = after_ptag
+                .find("</parameter>")
+                .ok_or_else(|| format!("unterminated parameter {key} in embedded function {name}"))?;
+            let raw_value = strip_parameter_wrapper(&after_ptag[..close_param]);
+            let decoded = decode_xml_parameter(raw_value);
+            let value = coerce_embedded_parameter(tool_defs, &name, &key, &decoded)?;
+            args.insert(key, value);
+            body = after_ptag[close_param + "</parameter>".len()..].trim_start();
+        }
+        calls.push((name, Value::Object(args).to_string()));
+        rest = after_open[close_fn + "</function>".len()..].trim_start();
+    }
+    Ok(calls)
+}
+
+fn parse_json_embedded_calls(v: &Value) -> Result<Vec<(String, String)>, String> {
+    match v {
+        Value::Array(items) => {
+            let mut out = Vec::new();
+            for item in items {
+                out.extend(parse_json_embedded_calls(item)?);
+            }
+            Ok(out)
+        }
+        Value::Object(_) => {
+            let func = v.get("function").unwrap_or(v);
+            let name = func
+                .get("name")
+                .or_else(|| v.get("name"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "embedded JSON tool call has no name".to_string())?;
+            let raw_args = func
+                .get("arguments")
+                .or_else(|| func.get("parameters"))
+                .or_else(|| v.get("arguments"));
+            let args = match raw_args {
+                None | Some(Value::Null) => "{}".to_string(),
+                Some(Value::String(s)) => {
+                    let parsed: Value = serde_json::from_str(if s.trim().is_empty() { "{}" } else { s })
+                        .map_err(|e| format!("embedded tool {name} arguments are not valid JSON: {e}"))?;
+                    if !parsed.is_object() {
+                        return Err(format!("embedded tool {name} arguments must be a JSON object"));
+                    }
+                    parsed.to_string()
+                }
+                Some(other) if other.is_object() => other.to_string(),
+                Some(_) => return Err(format!("embedded tool {name} arguments must be a JSON object")),
+            };
+            Ok(vec![(name.to_string(), args)])
+        }
+        _ => Err("embedded JSON tool call is not an object".into()),
+    }
+}
+
+/// Parse Qwen-style XML or JSON wrapped in `<tool_call>` markers that a
+/// provider returned as ordinary content instead of native tool_calls.
+fn parse_embedded_tool_calls(
+    raw: &str,
+    tool_defs: &[Value],
+) -> Result<Vec<(String, String)>, String> {
+    let mut calls = Vec::new();
+    let mut rest = raw.trim_start();
+    while !rest.is_empty() {
+        if !rest.starts_with(EMBEDDED_TOOL_OPEN) {
+            if calls.is_empty() {
+                return Err("expected <tool_call> marker".into());
+            }
+            break;
+        }
+        let close = rest
+            .find(EMBEDDED_TOOL_CLOSE)
+            .ok_or_else(|| "unterminated embedded <tool_call>".to_string())?;
+        let inner = rest[EMBEDDED_TOOL_OPEN.len()..close].trim();
+        if inner.is_empty() {
+            return Err("empty embedded <tool_call>".into());
+        }
+        let mut parsed = if inner.starts_with('{') || inner.starts_with('[') {
+            let value: Value = serde_json::from_str(inner)
+                .map_err(|e| format!("invalid JSON in embedded tool call: {e}"))?;
+            parse_json_embedded_calls(&value)?
+        } else {
+            parse_xml_embedded_calls(inner, tool_defs)?
+        };
+        calls.append(&mut parsed);
+        rest = rest[close + EMBEDDED_TOOL_CLOSE.len()..].trim_start();
+    }
+    if calls.is_empty() {
+        return Err("no embedded tool calls found".into());
+    }
+    Ok(calls)
+}
+
 pub fn run_turn_with_metrics(req: RunRequest, mut on_event: impl FnMut(StreamEvent)) -> TurnMetrics {
     let mut metrics = TurnMetrics::default();
     let modalities = request_modalities(&req);
@@ -835,6 +1075,8 @@ pub fn run_turn_with_metrics(req: RunRequest, mut on_event: impl FnMut(StreamEve
         // retracted pre-tool narration and the first byte of the final reply.
         let mut need_step_sep = emitted_content_before_tool && final_content_so_far.is_empty();
         let mut separator_emitted = 0usize;
+        let mut emitted_visible_step_bytes = 0usize;
+        let mut emitted_visible_text = String::new();
 
         for line_res in reader.lines() {
             let line = match line_res {
@@ -885,15 +1127,25 @@ pub fn run_turn_with_metrics(req: RunRequest, mut on_event: impl FnMut(StreamEve
                 on_event(StreamEvent::ReasoningDelta(rc));
             }
             if let Some(c) = chunk.content_delta {
-                if need_step_sep {
-                    on_event(StreamEvent::ContentDelta("\n\n".into()));
-                    emitted_content_bytes += 2;
-                    separator_emitted = 2;
-                    need_step_sep = false;
-                }
                 assistant_content.push_str(&c);
-                emitted_content_bytes += c.len();
-                on_event(StreamEvent::ContentDelta(c));
+                // Some local providers do not implement native tool_calls and
+                // instead stream the model's raw <tool_call> markup as content.
+                // Show safe prose live, but never flash that control markup in
+                // the chat UI while it is being received.
+                let visible_end = embedded_tool_visible_prefix_len(&assistant_content);
+                if visible_end > emitted_visible_step_bytes {
+                    let display = assistant_content[emitted_visible_step_bytes..visible_end].to_string();
+                    emitted_visible_step_bytes = visible_end;
+                    emitted_visible_text.push_str(&display);
+                    if need_step_sep {
+                        on_event(StreamEvent::ContentDelta("\n\n".into()));
+                        emitted_content_bytes += 2;
+                        separator_emitted = 2;
+                        need_step_sep = false;
+                    }
+                    emitted_content_bytes += display.len();
+                    on_event(StreamEvent::ContentDelta(display));
+                }
             }
             for (idx, id, name, args) in chunk.tool_deltas {
                 while pending_calls.len() <= idx {
@@ -911,11 +1163,52 @@ pub fn run_turn_with_metrics(req: RunRequest, mut on_event: impl FnMut(StreamEve
                 }
             }
         }
+        // Flush ordinary prose held back only because its final character(s)
+        // could have been the prefix of a raw tool marker.
+        if emitted_visible_step_bytes < assistant_content.len()
+            && find_raw_tool_marker(&assistant_content).is_none()
+        {
+            let display = assistant_content[emitted_visible_step_bytes..].to_string();
+            emitted_visible_text.push_str(&display);
+            if need_step_sep {
+                on_event(StreamEvent::ContentDelta("\n\n".into()));
+                emitted_content_bytes += 2;
+                separator_emitted = 2;
+                need_step_sep = false;
+            }
+            emitted_content_bytes += display.len();
+            on_event(StreamEvent::ContentDelta(display));
+        }
 
         metrics.steps += 1;
         metrics.record_step_usage(step, &step_usage);
         let prompt_usage = step_usage.prompt_tokens;
         let completion_usage = step_usage.completion_tokens;
+
+        // Providers without native tool-call parsing (notably some local
+        // OpenAI-compatible servers) return the model's Qwen-style raw tool
+        // markup as ordinary content. Recognize it as real calls here, while
+        // the streaming filter above keeps the markup out of the chat UI.
+        let raw_marker_pos = find_raw_tool_marker(&assistant_content);
+        let mut embedded_raw_calls = false;
+        let mut raw_tool_malformed = false;
+        if pending_calls.is_empty()
+            && let Some(pos) = raw_marker_pos
+        {
+            match parse_embedded_tool_calls(&assistant_content[pos..], &tool_defs) {
+                Ok(calls) if !calls.is_empty() => {
+                    embedded_raw_calls = true;
+                    pending_calls = calls
+                        .into_iter()
+                        .map(|(name, args)| (String::new(), name, args))
+                        .collect();
+                }
+                _ => raw_tool_malformed = true,
+            }
+        }
+        let clean_embedded = raw_marker_pos
+            .map(|pos| assistant_content[..pos].trim_end())
+            .unwrap_or(assistant_content.as_str());
 
         let limit_reached = output_limit_reached(finish_reason.as_deref());
         let finish_lower = finish_reason
@@ -933,11 +1226,12 @@ pub fn run_turn_with_metrics(req: RunRequest, mut on_event: impl FnMut(StreamEve
         // A tool call cut off by the output limit must never be executed: its
         // name or JSON arguments may be incomplete (and destructive). Treat it
         // as a recoverable truncation and ask for a complete retry instead.
-        let truncated_tool_call = limit_reached && !pending_calls.is_empty();
-        let empty_finish = assistant_content.trim().is_empty();
+        let truncated_tool_call =
+            (limit_reached && !pending_calls.is_empty()) || raw_tool_malformed;
+        let empty_finish = emitted_visible_text.trim().is_empty();
 
-        if pending_calls.is_empty() || truncated_tool_call {
-            if limit_reached || empty_finish {
+        if pending_calls.is_empty() || (limit_reached && !pending_calls.is_empty()) {
+            if limit_reached || empty_finish || raw_tool_malformed {
                 if output_limit_recoveries >= MAX_OUTPUT_LIMIT_RECOVERIES {
                     let msg = if limit_reached {
                         format!(
@@ -956,7 +1250,7 @@ pub fn run_turn_with_metrics(req: RunRequest, mut on_event: impl FnMut(StreamEve
                 // Do not let subsequent continuations spend the whole output
                 // budget on more hidden reasoning.
                 downgrade_reasoning = true;
-                let content_partial = !assistant_content.trim().is_empty();
+                let content_partial = !emitted_visible_text.trim().is_empty();
                 let had_reasoning = !assistant_reasoning.is_empty();
                 if truncated_tool_call {
                     // Narration emitted before the incomplete tool call is not
@@ -985,7 +1279,13 @@ pub fn run_turn_with_metrics(req: RunRequest, mut on_event: impl FnMut(StreamEve
                 // to answer instead of starting over.
                 let recovery_assistant = if truncated_tool_call {
                     if content_partial {
-                        assistant_content.clone()
+                        if embedded_raw_calls || raw_tool_malformed {
+                            clean_embedded.to_string()
+                        } else {
+                            assistant_content.clone()
+                        }
+                    } else if raw_tool_malformed && !limit_reached {
+                        "[My previous tool call was malformed and could not be parsed; it was not executed.]".to_string()
                     } else {
                         "[My previous attempt hit the output token limit while forming a tool call; the incomplete call was not executed.]".to_string()
                     }
@@ -1008,7 +1308,9 @@ pub fn run_turn_with_metrics(req: RunRequest, mut on_event: impl FnMut(StreamEve
                     recovery_msg["reasoning_content"] = Value::String(assistant_reasoning);
                 }
                 messages.push(recovery_msg);
-                let recovery_nudge = if truncated_tool_call {
+                let recovery_nudge = if raw_tool_malformed && !limit_reached {
+                    "Your previous tool call was malformed and could not be parsed, so it was not executed. Retry with one complete and valid tool call (or give your final answer now if no tool is needed)."
+                } else if truncated_tool_call {
                     "Your previous attempt was cut off by the output token limit while forming a tool call, so that incomplete call was not executed. Retry with a complete tool call and complete arguments (or give your final answer now if no tool is needed)."
                 } else if content_partial {
                     "Your previous reply was cut off by the output token limit. Continue seamlessly from the exact point where it stopped. Do not repeat any text already written; finish the answer."
@@ -1043,7 +1345,9 @@ pub fn run_turn_with_metrics(req: RunRequest, mut on_event: impl FnMut(StreamEve
                         total_tokens,
                     }
                 });
-                let status = if truncated_tool_call {
+                let status = if raw_tool_malformed && !limit_reached {
+                    "Tool call malformed — retrying…"
+                } else if truncated_tool_call {
                     "Tool call cut off — continuing…"
                 } else if content_partial {
                     "Reply cut off — continuing…"
@@ -1087,7 +1391,7 @@ pub fn run_turn_with_metrics(req: RunRequest, mut on_event: impl FnMut(StreamEve
         output_limit_recoveries = 0;
         downgrade_reasoning = false;
 
-        if !assistant_content.trim().is_empty() {
+        if !emitted_visible_text.trim().is_empty() {
             emitted_content_before_tool = true;
         }
         interim_content_bytes = emitted_content_bytes;
@@ -1098,9 +1402,16 @@ pub fn run_turn_with_metrics(req: RunRequest, mut on_event: impl FnMut(StreamEve
             metrics.tool_names.push(c.name.clone());
         }
 
+        let api_content = if embedded_raw_calls {
+            // The server ignored OpenAI tools and parsed nothing from its own
+            // raw markup, so keep that markup in its prompt for the follow-up.
+            assistant_content.clone()
+        } else {
+            assistant_content
+        };
         let mut assistant_msg = json!({
             "role": "assistant",
-            "content": assistant_content,
+            "content": api_content,
             "tool_calls": prepared.iter().map(|c| json!({
                 "id": c.id,
                 "type": "function",
@@ -1372,6 +1683,82 @@ mod tests {
         let ok_with_null = parse_sse_chunk(r#"{"error":null,"choices":[{"delta":{"content":"Hi"}}]}"#).unwrap();
         assert!(ok_with_null.stream_error.is_none());
         assert_eq!(ok_with_null.content_delta.as_deref(), Some("Hi"));
+    }
+
+    #[test]
+    fn embedded_qwen_tool_calls_parse_xml_and_json_with_schema_types() {
+        let defs = tools::builtin_tools();
+        let xml = r#"
+I will check that.
+
+<tool_call>
+<function=run_command>
+<parameter=command>
+Write-Output "a &amp; b"
+</parameter>
+</function>
+</tool_call>"#;
+        let marker = find_raw_tool_marker(xml).unwrap();
+        assert_eq!(embedded_tool_visible_prefix_len(xml), marker);
+        let calls = parse_embedded_tool_calls(&xml[marker..], &defs).unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, "run_command");
+        let args: Value = serde_json::from_str(&calls[0].1).unwrap();
+        assert_eq!(args["command"], "Write-Output \"a & b\"");
+
+        // String parameters preserve XML-looking text and interior newlines;
+        // numeric/boolean/object parameters follow the declared tool schema.
+        let xml = r#"<tool_call>
+<function=write_file>
+<parameter=path>nested.txt</parameter>
+<parameter=content>
+line <one>
+line two
+</parameter>
+</function>
+</tool_call>"#;
+        let calls = parse_embedded_tool_calls(xml, &defs).unwrap();
+        let args: Value = serde_json::from_str(&calls[0].1).unwrap();
+        assert_eq!(args["path"], "nested.txt");
+        assert_eq!(args["content"], "line <one>\nline two");
+
+        let json_wrapper = r#"<tool_call>{"name":"read_file","arguments":{"path":"a.txt"}}</tool_call>"#;
+        let calls = parse_embedded_tool_calls(json_wrapper, &defs).unwrap();
+        assert_eq!(calls[0].0, "read_file");
+        let args: Value = serde_json::from_str(&calls[0].1).unwrap();
+        assert_eq!(args["path"], "a.txt");
+
+        let function_wrapper = r#"<tool_call>{"type":"function","function":{"name":"read_file","arguments":"{\"path\":\"b.txt\"}"}}</tool_call>"#;
+        let calls = parse_embedded_tool_calls(function_wrapper, &defs).unwrap();
+        assert_eq!(calls[0].0, "read_file");
+        let args: Value = serde_json::from_str(&calls[0].1).unwrap();
+        assert_eq!(args["path"], "b.txt");
+
+        assert!(parse_embedded_tool_calls("<tool_call><function=run_command><parameter=command>partial", &defs).is_err());
+    }
+
+    #[test]
+    fn raw_tool_markers_inside_code_fences_are_ordinary_text_not_calls() {
+        let answer = "Here is the format:\n```xml\n<tool_call>\n<function=run_command>\n</function>\n</tool_call>\n```\nThat is all.";
+        assert_eq!(find_raw_tool_marker(answer), None);
+        assert_eq!(embedded_tool_visible_prefix_len(answer), answer.len());
+
+        // Streaming a marker one character at a time holds only the possible
+        // marker prefix, then suppresses the control markup entirely.
+        let raw = "Checking.\n\n<tool_call>\n<function=run_command>\n<parameter=command>echo hi</parameter>\n</function>\n</tool_call>";
+        let mut streamed = String::new();
+        let mut previous = 0usize;
+        for (i, _) in raw.char_indices().skip(1).chain(std::iter::once((raw.len(), '\0'))) {
+            let prefix = embedded_tool_visible_prefix_len(&raw[..i]);
+            if prefix > previous {
+                streamed.push_str(&raw[previous..prefix]);
+                previous = prefix;
+            }
+        }
+        assert_eq!(streamed, "Checking.\n\n");
+        assert!(!streamed.contains("<tool_call>"));
+        // A lone '<' at the end of a normal answer is flushed, not lost.
+        assert_eq!(embedded_tool_visible_prefix_len("x <"), 2);
     }
 
     #[test]
@@ -2350,6 +2737,142 @@ mod tests {
     }
 
     #[test]
+    fn raw_qwen_tool_markup_from_plain_content_executes_as_a_real_tool_call() {
+        use std::net::TcpListener;
+
+        let dir = std::env::temp_dir().join(format!(
+            "bw_raw_tool_e2e_{}",
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let narration = "I should check the folder.";
+        let raw_markup = "\n\n<tool_call>\n<function=run_command>\n<parameter=command>\necho RAW_TOOL_OK\n</parameter>\n</function>\n</tool_call>";
+        let full_raw = format!("{narration}{raw_markup}");
+        let server = std::thread::spawn(move || {
+            let (mut s1, _) = listener.accept().unwrap();
+            let (_h1, _b1) = mock_read_http(&mut s1);
+            // Split the marker and XML across small content deltas, as a local
+            // model server without native tool-call parsing streams it.
+            let mut chunks = Vec::new();
+            for piece in [narration, "\n\n<tool", "_call>\n<function=run", "_command>\n<parameter=command>\necho RAW", "_TOOL_OK\n</parameter>\n</function>\n</tool_call>"] {
+                chunks.push(json!({"choices":[{"index":0,"delta":{"content":piece}}]}));
+            }
+            chunks.push(json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}));
+            mock_sse_reply(&mut s1, &chunks);
+
+            // The parsed call must be executed, and its result sent back.
+            let (mut s2, _) = listener.accept().unwrap();
+            let (_h2, b2) = mock_read_http(&mut s2);
+            mock_sse_reply(
+                &mut s2,
+                &[
+                    json!({"choices":[{"index":0,"delta":{"content":"Done after the raw tool ran."}}]}),
+                    json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}),
+                ],
+            );
+            (full_raw, b2)
+        });
+
+        let req = mock_request(addr, &dir, Some("high"), vec![user_msg("Look at the folder.")]);
+        let mut events = Vec::new();
+        let metrics = run_turn_with_metrics(req, |ev| events.push(ev));
+        assert_eq!(metrics.error, None, "{events:?}");
+        assert_eq!(metrics.steps, 2);
+        assert_eq!(metrics.tool_calls, 1, "embedded XML must become a real call");
+        assert_eq!(metrics.tool_names, vec!["run_command".to_string()]);
+        assert_eq!(metrics.final_content, "Done after the raw tool ran.");
+        let streamed: String = events
+            .iter()
+            .filter_map(|ev| match ev {
+                StreamEvent::ContentDelta(d) => Some(d.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(!streamed.contains("<tool_call>") && !streamed.contains("<function="), "control markup leaked to UI: {streamed:?}");
+        let obsolete = events
+            .iter()
+            .find_map(|ev| match ev {
+                StreamEvent::FinalizeAssistantReply { obsolete_prefix_bytes } => Some(*obsolete_prefix_bytes),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(&streamed[obsolete..], "Done after the raw tool ran.");
+        assert!(events.iter().any(|ev| matches!(ev, StreamEvent::ToolEvent(t) if t.contains("echo RAW_TOOL_OK"))));
+
+        let (full_raw, b2) = server.join().unwrap();
+        assert_eq!(b2["reasoning_effort"], "high", "raw tool execution is normal progress, not recovery");
+        let msgs = b2["messages"].as_array().unwrap();
+        assert_eq!(msgs[2]["role"], "assistant");
+        assert_eq!(msgs[2]["content"], full_raw.as_str(), "raw provider needs its own markup in context");
+        assert_eq!(msgs[2]["tool_calls"][0]["function"]["name"], "run_command");
+        let args: Value = serde_json::from_str(msgs[2]["tool_calls"][0]["function"]["arguments"].as_str().unwrap()).unwrap();
+        assert_eq!(args["command"], "echo RAW_TOOL_OK");
+        assert_eq!(msgs[3]["role"], "tool");
+        assert!(msgs[3]["content"].as_str().unwrap().contains("RAW_TOOL_OK"), "{:?}", msgs[3]["content"]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn malformed_raw_tool_markup_is_not_executed_or_shown_as_a_final_reply() {
+        use std::net::TcpListener;
+
+        let dir = std::env::temp_dir().join(format!(
+            "bw_bad_raw_tool_e2e_{}",
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut s1, _) = listener.accept().unwrap();
+            let (_h1, _b1) = mock_read_http(&mut s1);
+            mock_sse_reply(
+                &mut s1,
+                &[
+                    json!({"choices":[{"index":0,"delta":{"content":"<tool_call>\n<function=run_command>\n<parameter=command>\necho SHOULD_NOT_RUN"}}]}),
+                    json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}),
+                ],
+            );
+            let (mut s2, _) = listener.accept().unwrap();
+            let (_h2, b2) = mock_read_http(&mut s2);
+            mock_sse_reply(
+                &mut s2,
+                &[
+                    json!({"choices":[{"index":0,"delta":{"content":"I could not form that call, so here is my answer."}}]}),
+                    json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}),
+                ],
+            );
+            b2
+        });
+
+        let req = mock_request(addr, &dir, Some("high"), vec![user_msg("Run something.")]);
+        let mut events = Vec::new();
+        let metrics = run_turn_with_metrics(req, |ev| events.push(ev));
+        assert_eq!(metrics.error, None, "{events:?}");
+        assert_eq!(metrics.steps, 2);
+        assert_eq!(metrics.tool_calls, 0, "malformed markup must never execute");
+        assert_eq!(metrics.final_content, "I could not form that call, so here is my answer.");
+        let streamed: String = events
+            .iter()
+            .filter_map(|ev| match ev {
+                StreamEvent::ContentDelta(d) => Some(d.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(streamed, "I could not form that call, so here is my answer.");
+        assert!(events.iter().any(|ev| matches!(ev, StreamEvent::Status(s) if s.contains("Tool call malformed"))));
+        let b2 = server.join().unwrap();
+        let msgs = b2["messages"].as_array().unwrap();
+        assert_eq!(msgs[2]["role"], "assistant");
+        assert!(msgs[2]["content"].as_str().unwrap().contains("malformed and could not be parsed"));
+        assert!(msgs[2].get("tool_calls").is_none());
+        assert!(msgs[3]["content"].as_str().unwrap().contains("was not executed"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn provider_stream_errors_are_surfaced_instead_of_becoming_empty_replies() {
         use std::net::TcpListener;
 
@@ -2446,6 +2969,28 @@ mod tests {
         for reason in [None, Some("stop"), Some("tool_calls"), Some("content_filter")] {
             assert!(!output_limit_reached(reason), "{reason:?}");
         }
+    }
+
+    #[test]
+    #[ignore]
+    fn live_pleiades_embedded_raw_tool_probe() {
+        let addr: std::net::SocketAddr = "127.0.0.1:8080".parse().unwrap();
+        let dir = std::env::temp_dir();
+        let req = mock_request(
+            addr,
+            &dir,
+            Some("low"),
+            vec![user_msg(
+                "Call the run_command tool once with the command `echo PLEIADES_RAW_OK`, then after the tool result reply with exactly the command output and nothing else.",
+            )],
+        );
+        let mut events = Vec::new();
+        let metrics = run_turn_with_metrics(req, |ev| events.push(ev));
+        println!("PLEIADES_PROBE metrics={metrics:?}");
+        println!("PLEIADES_PROBE events={events:?}");
+        assert_eq!(metrics.error, None);
+        assert!(metrics.tool_names.iter().any(|n| n == "run_command"), "{metrics:?}");
+        assert!(metrics.final_content.contains("PLEIADES_RAW_OK"), "{metrics:?}");
     }
 
     #[test]
