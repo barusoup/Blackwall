@@ -69,6 +69,43 @@ struct SharedStream {
     running: bool,
 }
 
+/// A block of pre-final working narration that is smoothly fading/collapsing
+/// out now that the assistant's real final reply has arrived.
+#[derive(Clone)]
+struct RetractingInterim {
+    text: String,
+    started: Instant,
+}
+
+/// Split streamed assistant content into (working narration, final reply).
+/// Returns `None` when there was no pre-final narration to retract.
+fn split_retracted_reply(combined: &str, obsolete_prefix_bytes: usize) -> Option<(String, String)> {
+    let mut drop_bytes = obsolete_prefix_bytes.min(combined.len());
+    while drop_bytes > 0 && !combined.is_char_boundary(drop_bytes) {
+        drop_bytes -= 1;
+    }
+    if drop_bytes == 0 {
+        return None;
+    }
+    let interim = combined[..drop_bytes].trim().to_string();
+    let final_reply = combined[drop_bytes..]
+        .trim_start_matches('\n')
+        .to_string();
+    Some((interim, final_reply))
+}
+
+/// Type-anywhere-to-focus only applies in the conversation pane, with a live
+/// thread, no modal owning the keyboard, and actual text being entered.
+fn pane_typing_should_focus_composer(
+    composer_focused: bool,
+    main_pane_focused: bool,
+    modal_open: bool,
+    typing: bool,
+    has_active_thread: bool,
+) -> bool {
+    !composer_focused && main_pane_focused && !modal_open && typing && has_active_thread
+}
+
 #[derive(Clone, Copy)]
 struct HitState {
     hovered: bool,
@@ -173,11 +210,15 @@ pub struct BlackwallApp {
     chat_autoscroll: AutoScroll,
     pending_content: String,
     pending_reasoning: String,
+    retracting_interim: HashMap<String, RetractingInterim>,
     reasoning_reset_after_tool: bool,
     last_flush: Instant,
     stream_cps_ewma: f32,
     composer_text: String,
     composer_focused: bool,
+    /// True when the most recent pointer focus landed in the chat/main pane
+    /// (outside the composer), enabling type-anywhere-to-focus behavior.
+    main_pane_focused: bool,
     composer_cursor: usize,
     composer_scroll: f32,
     composer_input_h: f32,
@@ -319,11 +360,13 @@ impl BlackwallApp {
             chat_autoscroll: AutoScroll::default(),
             pending_content: String::new(),
             pending_reasoning: String::new(),
+            retracting_interim: HashMap::new(),
             reasoning_reset_after_tool: false,
             last_flush: Instant::now(),
             stream_cps_ewma: 0.0,
             composer_text: String::new(),
             composer_focused: true,
+            main_pane_focused: false,
             composer_cursor: 0,
             composer_scroll: 0.0,
             composer_input_h: 0.0,
@@ -490,6 +533,7 @@ impl BlackwallApp {
         let mut dirty = false;
         let mut force_flush = false;
         let mut new_chars = 0usize;
+        let mut finalize_reply: Option<(String, usize)> = None;
         for ev in events {
             match ev {
                 StreamEvent::Status(msg) => self.status_text = msg,
@@ -537,6 +581,12 @@ impl BlackwallApp {
                         dirty = true;
                     }
                     self.status_text = "Context compacted".into();
+                }
+                StreamEvent::FinalizeAssistantReply { obsolete_prefix_bytes } => {
+                    if let Some((_, stid)) = self.streaming_thread.as_ref() {
+                        finalize_reply = Some((stid.clone(), obsolete_prefix_bytes));
+                    }
+                    force_flush = true;
                 }
                 StreamEvent::Done => {
                     self.status_text.clear();
@@ -620,11 +670,50 @@ impl BlackwallApp {
             self.last_flush = now;
         }
 
+        if let Some((stid, obsolete)) = finalize_reply {
+            self.finalize_assistant_reply(&stid, obsolete, now);
+            dirty = true;
+        }
+
         if dirty {
             self.stream_cps_ewma = 0.0;
             let _ = self.store.save();
         }
         has_pending
+    }
+
+    /// Commit only the final reply of a turn to the stored assistant message.
+    /// Earlier working narration is moved into a transient ghost that fades and
+    /// collapses smoothly in the chat UI instead of remaining in the transcript.
+    fn finalize_assistant_reply(&mut self, thread_id: &str, obsolete_prefix_bytes: usize, now: Instant) {
+        let Some(t) = self.store.active_thread_mut().filter(|t| t.id == thread_id) else {
+            return;
+        };
+        let Some((mi, last)) = t
+            .messages
+            .iter_mut()
+            .enumerate()
+            .rev()
+            .find(|(_, m)| m.role == "assistant")
+        else {
+            return;
+        };
+        let combined = std::mem::take(&mut last.content);
+        let Some((interim, final_reply)) = split_retracted_reply(&combined, obsolete_prefix_bytes)
+        else {
+            last.content = combined;
+            return;
+        };
+        last.content = final_reply;
+        if !interim.is_empty() {
+            self.retracting_interim.insert(
+                format!("{thread_id}:{mi}"),
+                RetractingInterim {
+                    text: interim,
+                    started: now,
+                },
+            );
+        }
     }
 
     fn strip_thinking_header(s: &str) -> &str {
@@ -2655,6 +2744,64 @@ impl UiApp for BlackwallApp {
                             my += 30.0;
                         }
 
+                        // Pre-final working narration gracefully retracts once
+                        // the real final reply has arrived: it fades while its
+                        // height collapses, letting the final answer glide up.
+                        let retract_key = format!("{tid_key}:{mi}");
+                        if let Some(ghost) = self.retracting_interim.get(&retract_key).cloned() {
+                            let raw = (now.duration_since(ghost.started).as_secs_f32() / 0.36)
+                                .clamp(0.0, 1.0);
+                            if raw >= 1.0 {
+                                self.retracting_interim.remove(&retract_key);
+                            } else {
+                                animating = true;
+                                let eased = icons::ease_in_out_cubic(raw);
+                                let fade = (1.0 - eased).powf(1.15);
+                                let mut ghost_cursor = false;
+                                let ghost_h = markdown::render_markdown(
+                                    ui,
+                                    &ghost.text,
+                                    col_x,
+                                    my,
+                                    col_w.max(80.0),
+                                    0.0,
+                                    FG_TEXT,
+                                    FG_MUTED,
+                                    BG_CODE,
+                                    msg_rect.y - 24.0,
+                                    msg_rect.y + msg_rect.h + 24.0,
+                                    composer_rect.y,
+                                    &mut ghost_cursor,
+                                );
+                                let shown_h = ghost_h * fade;
+                                if shown_h > 0.4 {
+                                    ui.draw_list_mut().push_clip(Rect::new(
+                                        col_x - 2.0,
+                                        my,
+                                        col_w.max(80.0) + 4.0,
+                                        shown_h,
+                                    ));
+                                    markdown::render_markdown(
+                                        ui,
+                                        &ghost.text,
+                                        col_x,
+                                        my,
+                                        col_w.max(80.0),
+                                        fade,
+                                        FG_TEXT,
+                                        FG_MUTED,
+                                        BG_CODE,
+                                        msg_rect.y - 24.0,
+                                        msg_rect.y + msg_rect.h + 24.0,
+                                        composer_rect.y,
+                                        &mut ghost_cursor,
+                                    );
+                                    ui.draw_list_mut().pop_clip();
+                                    my += shown_h;
+                                }
+                            }
+                        }
+
                         // Assistant content blocks (full Markdown formatting, exact measured heights, smooth fade-in)
                         if !m.content.is_empty() {
                             let appear_key = format!("{tid_key}:{mi}");
@@ -2911,10 +3058,31 @@ impl UiApp for BlackwallApp {
                 if inp.mouse_pressed {
                     if input_hit.hovered || (composer_box_hit.hovered && inp.mouse.1 < composer_rect.y + composer_rect.h - 42.0) {
                         self.composer_focused = true;
+                        self.main_pane_focused = false;
                         self.composer_cursor = self.composer_text.len();
                     } else if !composer_box_hit.hovered {
                         self.composer_focused = false;
+                        self.main_pane_focused = rect_contains(
+                            Rect::new(main_x, body_y, main_w, body_h),
+                            inp.mouse,
+                        );
                     }
+                }
+                // Type-anywhere in the conversation pane: when the main pane
+                // has focus (and no modal owns the keyboard), the first typed
+                // character or paste jumps into the prompt bar without losing
+                // that input.
+                let typing = !inp.text.is_empty()
+                    || inp.paste.as_deref().is_some_and(|p| !p.is_empty());
+                if pane_typing_should_focus_composer(
+                    self.composer_focused,
+                    self.main_pane_focused,
+                    modal_open,
+                    typing,
+                    self.store.active_thread_id.is_some(),
+                ) {
+                    self.composer_focused = true;
+                    self.composer_cursor = self.composer_text.len();
                 }
                 if self.composer_focused {
                     let mut submit_now = false;
@@ -5632,5 +5800,48 @@ impl UiApp for BlackwallApp {
         if animating {
             cx.request_animation_frame();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{pane_typing_should_focus_composer, split_retracted_reply};
+
+    #[test]
+    fn retracts_only_pre_final_narration_and_step_separator() {
+        let streamed = "Let me inspect that file first.\n\nHere is the actual answer.";
+        let obsolete = "Let me inspect that file first.".len() + 2;
+        let (interim, final_reply) = split_retracted_reply(streamed, obsolete).unwrap();
+        assert_eq!(interim, "Let me inspect that file first.");
+        assert_eq!(final_reply, "Here is the actual answer.");
+        // Multiple work-in-progress notes all live in the retracted ghost.
+        let streamed = "Checking A…\n\nNow checking B…\n\nDone: B was the cause.";
+        let obsolete = "Checking A…\n\nNow checking B…".len() + 2;
+        let (interim, final_reply) = split_retracted_reply(streamed, obsolete).unwrap();
+        assert_eq!(interim, "Checking A…\n\nNow checking B…");
+        assert_eq!(final_reply, "Done: B was the cause.");
+    }
+
+    #[test]
+    fn no_narration_means_no_retraction_and_multibyte_safe() {
+        assert_eq!(split_retracted_reply("Final only.", 0), None);
+        // Even a bogus mid-codepoint offset is clamped to a char boundary.
+        let text = "ééfinal";
+        assert_eq!(split_retracted_reply(text, 1), None);
+        let (interim, final_reply) = split_retracted_reply(text, 3).unwrap();
+        assert_eq!(interim, "é");
+        assert_eq!(final_reply, "éfinal");
+    }
+
+    #[test]
+    fn typing_focuses_composer_only_from_an_eligible_main_pane_context() {
+        // Unfocused main pane in a thread, typing -> focus.
+        assert!(pane_typing_should_focus_composer(false, true, false, true, true));
+        // Already focused / no typing / no thread / focus elsewhere / modal open -> no change.
+        assert!(!pane_typing_should_focus_composer(true, true, false, true, true));
+        assert!(!pane_typing_should_focus_composer(false, true, false, false, true));
+        assert!(!pane_typing_should_focus_composer(false, true, false, true, false));
+        assert!(!pane_typing_should_focus_composer(false, false, false, true, true));
+        assert!(!pane_typing_should_focus_composer(false, true, true, true, true));
     }
 }

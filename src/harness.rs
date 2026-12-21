@@ -30,6 +30,13 @@ pub enum StreamEvent {
         summary: String,
         covered_history: usize,
     },
+    /// The turn produced its final reply. Bytes `[0, obsolete_prefix_bytes)`
+    /// of the streamed assistant content are pre-final working narration and
+    /// should be smoothly retracted from the UI; only the remainder is the
+    /// final reply to persist/display.
+    FinalizeAssistantReply {
+        obsolete_prefix_bytes: usize,
+    },
     Done,
     Error(String),
 }
@@ -600,6 +607,8 @@ pub fn run_turn_with_metrics(req: RunRequest, mut on_event: impl FnMut(StreamEve
         .build();
     let mut session = ToolSession::new();
     let mut emitted_content_before_tool = false;
+    let mut emitted_content_bytes = 0usize;
+    let mut interim_content_bytes = 0usize;
     let mut usage_anchor: Option<UsageAnchor> = None;
     let mut next_compact_retry = 0u64;
 
@@ -738,6 +747,7 @@ pub fn run_turn_with_metrics(req: RunRequest, mut on_event: impl FnMut(StreamEve
         let mut finish_reason: Option<String> = None;
         let mut step_usage = StepUsage::default();
         let mut need_step_sep = emitted_content_before_tool;
+        let mut separator_emitted = 0usize;
 
         for line_res in reader.lines() {
             let line = match line_res {
@@ -784,9 +794,12 @@ pub fn run_turn_with_metrics(req: RunRequest, mut on_event: impl FnMut(StreamEve
             if let Some(c) = chunk.content_delta {
                 if need_step_sep {
                     on_event(StreamEvent::ContentDelta("\n\n".into()));
+                    emitted_content_bytes += 2;
+                    separator_emitted = 2;
                     need_step_sep = false;
                 }
                 assistant_content.push_str(&c);
+                emitted_content_bytes += c.len();
                 on_event(StreamEvent::ContentDelta(c));
             }
             for (idx, id, name, args) in chunk.tool_deltas {
@@ -821,6 +834,12 @@ pub fn run_turn_with_metrics(req: RunRequest, mut on_event: impl FnMut(StreamEve
                 metrics.error = Some(msg.clone());
                 on_event(StreamEvent::Error(msg));
             } else {
+                // Working narration before tool calls stays visible while the
+                // agent works, then is retracted smoothly when the final reply
+                // arrives. Only the final reply is persisted for the turn.
+                on_event(StreamEvent::FinalizeAssistantReply {
+                    obsolete_prefix_bytes: interim_content_bytes.saturating_add(separator_emitted),
+                });
                 on_event(StreamEvent::Done);
             }
             return metrics;
@@ -829,6 +848,7 @@ pub fn run_turn_with_metrics(req: RunRequest, mut on_event: impl FnMut(StreamEve
         if !assistant_content.trim().is_empty() {
             emitted_content_before_tool = true;
         }
+        interim_content_bytes = emitted_content_bytes;
 
         let prepared = prepare_calls(step, pending_calls);
         metrics.tool_calls += prepared.len();
@@ -1452,6 +1472,7 @@ mod tests {
         ));
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join("note.txt"), "NOTE_CONTENT_KEEP").unwrap();
+        let interim_msg = "Working narration: checking the note.";
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let server = std::thread::spawn(move || {
@@ -1464,6 +1485,7 @@ mod tests {
             captured.push(b1);
             let mut sse = String::new();
             for chunk in [
+                json!({"choices":[{"index":0,"delta":{"content":interim_msg}}]}),
                 json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"read_file","arguments":"{\"path\":\"note.txt\"}"}}]}}]}),
                 json!({"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}),
                 json!({"choices":[],"usage":{"prompt_tokens":10480,"completion_tokens":10}}),
@@ -1570,6 +1592,34 @@ mod tests {
         assert_eq!(metrics.final_content, "Completed after compaction");
         assert_eq!(metrics.compactions, 1);
         assert!(metrics.tool_names.iter().any(|n| n == "read_file"));
+        // The UI receives all narration live, then a finalization instruction
+        // that retracts only the pre-final narration (and its step separator).
+        let streamed_content: String = events
+            .iter()
+            .filter_map(|ev| match ev {
+                StreamEvent::ContentDelta(d) => Some(d.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            streamed_content,
+            format!("{interim_msg}\n\nCompleted after compaction")
+        );
+        let obsolete = events
+            .iter()
+            .find_map(|ev| match ev {
+                StreamEvent::FinalizeAssistantReply { obsolete_prefix_bytes } => {
+                    Some(*obsolete_prefix_bytes)
+                }
+                _ => None,
+            })
+            .expect("FinalizeAssistantReply event");
+        assert_eq!(obsolete, interim_msg.len() + 2);
+        assert_eq!(
+            &streamed_content[obsolete..],
+            "Completed after compaction",
+            "only the final reply survives finalization"
+        );
         let captured = server.join().unwrap();
         assert_eq!(captured.len(), 3);
         let (summary, covered) = events
