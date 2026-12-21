@@ -115,14 +115,57 @@ type ToolDelta = (usize, Option<String>, Option<String>, Option<String>);
 struct ParsedSseChunk {
     usage: Option<StepUsage>,
     finish_reason: Option<String>,
+    stream_error: Option<String>,
     reasoning_delta: Option<String>,
     content_delta: Option<String>,
     tool_deltas: Vec<ToolDelta>,
 }
 
+fn extract_reasoning_delta(delta: &Value) -> Option<String> {
+    // DeepSeek-style and the common OpenRouter/Ollama aliases. Some providers
+    // only emit reasoning_details summaries instead of a plain string.
+    for key in ["reasoning_content", "reasoning", "thinking"] {
+        if let Some(text) = delta.get(key).and_then(Value::as_str)
+            && !text.is_empty()
+        {
+            return Some(text.to_string());
+        }
+    }
+    if let Some(details) = delta.get("reasoning_details").and_then(Value::as_array) {
+        let mut text = String::new();
+        for detail in details {
+            let part = detail
+                .get("text")
+                .and_then(Value::as_str)
+                .or_else(|| detail.get("summary").and_then(Value::as_str))
+                .unwrap_or("");
+            if !part.is_empty() {
+                if !text.is_empty() && !text.ends_with(char::is_whitespace) && !part.starts_with(char::is_whitespace) {
+                    text.push(' ');
+                }
+                text.push_str(part);
+            }
+        }
+        if !text.is_empty() {
+            return Some(text);
+        }
+    }
+    None
+}
+
 fn parse_sse_chunk(data: &str) -> Option<ParsedSseChunk> {
     let v = serde_json::from_str::<Value>(data).ok()?;
     let mut out = ParsedSseChunk::default();
+
+    if let Some(err) = v.get("error").filter(|e| !e.is_null()) {
+        let msg = err
+            .as_str()
+            .map(str::to_string)
+            .or_else(|| err.get("message").and_then(Value::as_str).map(str::to_string))
+            .unwrap_or_else(|| err.to_string());
+        out.stream_error = Some(msg);
+        return Some(out);
+    }
 
     let usage_obj = v.get("usage");
     let timings_obj = v.get("timings");
@@ -161,10 +204,7 @@ fn parse_sse_chunk(data: &str) -> Option<ParsedSseChunk> {
         }
 
     if let Some(delta) = v.pointer("/choices/0/delta") {
-        if let Some(rc) = delta.get("reasoning_content").and_then(Value::as_str)
-            && !rc.is_empty() {
-                out.reasoning_delta = Some(rc.to_string());
-            }
+        out.reasoning_delta = extract_reasoning_delta(delta);
         if let Some(c) = delta.get("content").and_then(Value::as_str)
             && !c.is_empty() {
                 out.content_delta = Some(c.to_string());
@@ -755,6 +795,27 @@ pub fn run_turn_with_metrics(req: RunRequest, mut on_event: impl FnMut(StreamEve
 
         let resp = match http.send_json(body) {
             Ok(r) => r,
+            Err(ureq::Error::Status(code, response)) => {
+                let raw = response.into_string().unwrap_or_default();
+                let detail = serde_json::from_str::<Value>(&raw)
+                    .ok()
+                    .and_then(|v| {
+                        v.pointer("/error/message")
+                            .and_then(Value::as_str)
+                            .or_else(|| v.get("message").and_then(Value::as_str))
+                            .or_else(|| v.get("detail").and_then(Value::as_str))
+                            .map(str::to_string)
+                    })
+                    .unwrap_or_else(|| raw.trim().chars().take(1200).collect());
+                let msg = if detail.is_empty() {
+                    format!("request failed: HTTP {code}")
+                } else {
+                    format!("request failed: HTTP {code}: {detail}")
+                };
+                metrics.error = Some(msg.clone());
+                on_event(StreamEvent::Error(msg));
+                return metrics;
+            }
             Err(e) => {
                 let msg = format!("request failed: {e}");
                 metrics.error = Some(msg.clone());
@@ -799,6 +860,12 @@ pub fn run_turn_with_metrics(req: RunRequest, mut on_event: impl FnMut(StreamEve
             let Some(chunk) = parse_sse_chunk(data) else {
                 continue;
             };
+            if let Some(err) = chunk.stream_error {
+                let msg = format!("provider error: {err}");
+                metrics.error = Some(msg.clone());
+                on_event(StreamEvent::Error(msg));
+                return metrics;
+            }
             if let Some(u) = chunk.usage {
                 if u.prompt_tokens.is_some() {
                     step_usage.prompt_tokens = u.prompt_tokens;
@@ -850,12 +917,37 @@ pub fn run_turn_with_metrics(req: RunRequest, mut on_event: impl FnMut(StreamEve
         let prompt_usage = step_usage.prompt_tokens;
         let completion_usage = step_usage.completion_tokens;
 
-        if pending_calls.is_empty() {
-            if output_limit_reached(finish_reason.as_deref()) {
+        let limit_reached = output_limit_reached(finish_reason.as_deref());
+        let finish_lower = finish_reason
+            .as_deref()
+            .map(|r| r.trim().to_ascii_lowercase())
+            .unwrap_or_default();
+        // These terminal reasons are refusals/errors, not truncation. Retrying
+        // them blindly would either loop or bypass a deliberate provider stop.
+        if matches!(finish_lower.as_str(), "content_filter" | "refusal" | "error" | "safety") {
+            let msg = format!("model stopped without answering (finish_reason: {finish_lower})");
+            metrics.error = Some(msg.clone());
+            on_event(StreamEvent::Error(msg));
+            return metrics;
+        }
+        // A tool call cut off by the output limit must never be executed: its
+        // name or JSON arguments may be incomplete (and destructive). Treat it
+        // as a recoverable truncation and ask for a complete retry instead.
+        let truncated_tool_call = limit_reached && !pending_calls.is_empty();
+        let empty_finish = assistant_content.trim().is_empty();
+
+        if pending_calls.is_empty() || truncated_tool_call {
+            if limit_reached || empty_finish {
                 if output_limit_recoveries >= MAX_OUTPUT_LIMIT_RECOVERIES {
-                    let msg = format!(
-                        "model hit the output token limit {MAX_OUTPUT_LIMIT_RECOVERIES} times in a row without finishing its reply"
-                    );
+                    let msg = if limit_reached {
+                        format!(
+                            "model was still hitting the output token limit after {MAX_OUTPUT_LIMIT_RECOVERIES} continuation attempts without finishing its reply"
+                        )
+                    } else {
+                        format!(
+                            "model kept returning empty replies after {MAX_OUTPUT_LIMIT_RECOVERIES} continuation attempts without producing an answer"
+                        )
+                    };
                     metrics.error = Some(msg.clone());
                     on_event(StreamEvent::Error(msg));
                     return metrics;
@@ -865,40 +957,69 @@ pub fn run_turn_with_metrics(req: RunRequest, mut on_event: impl FnMut(StreamEve
                 // budget on more hidden reasoning.
                 downgrade_reasoning = true;
                 let content_partial = !assistant_content.trim().is_empty();
-                // The separator between pre-tool narration and the final reply
-                // may have been emitted on the first, already-truncated final
-                // segment. Remember it for finalization even when the reply is
-                // completed on a later continuation response.
-                if final_content_so_far.is_empty() && separator_emitted > 0 {
-                    final_leading_separator_bytes = separator_emitted;
+                let had_reasoning = !assistant_reasoning.is_empty();
+                if truncated_tool_call {
+                    // Narration emitted before the incomplete tool call is not
+                    // a final answer. Preserve it on screen as pre-tool work
+                    // and let finalization retract it later.
+                    if content_partial {
+                        emitted_content_before_tool = true;
+                    }
+                    interim_content_bytes = emitted_content_bytes;
+                    final_content_so_far.clear();
+                    final_leading_separator_bytes = 0;
+                } else {
+                    // The separator between pre-tool narration and the final
+                    // reply may have been emitted on a first, already-truncated
+                    // final segment. Remember it for finalization even when the
+                    // reply is completed on a later continuation response.
+                    if final_content_so_far.is_empty() && separator_emitted > 0 {
+                        final_leading_separator_bytes = separator_emitted;
+                    }
+                    final_content_so_far.push_str(&assistant_content);
                 }
-                final_content_so_far.push_str(&assistant_content);
 
                 // Keep the partial output in the API-only conversation so the
-                // model can resume it. For reasoning-only truncation the
-                // marker gives providers that ignore reasoning_content enough
-                // context to answer instead of starting over.
-                let recovery_assistant = if content_partial {
+                // model can resume it. For reasoning-only truncation the marker
+                // gives providers that ignore reasoning_content enough context
+                // to answer instead of starting over.
+                let recovery_assistant = if truncated_tool_call {
+                    if content_partial {
+                        assistant_content.clone()
+                    } else {
+                        "[My previous attempt hit the output token limit while forming a tool call; the incomplete call was not executed.]".to_string()
+                    }
+                } else if content_partial {
                     assistant_content.clone()
-                } else if assistant_reasoning.is_empty() {
-                    "[My previous attempt hit the output token limit before producing an answer.]".to_string()
-                } else {
+                } else if limit_reached && had_reasoning {
                     "[My previous attempt hit the output token limit while thinking and was cut off before producing an answer.]".to_string()
+                } else if limit_reached {
+                    "[My previous attempt hit the output token limit before producing an answer.]".to_string()
+                } else if had_reasoning {
+                    "[My previous attempt ended after thinking without producing a final answer.]".to_string()
+                } else {
+                    "[My previous response ended without producing any content or an answer.]".to_string()
                 };
                 let mut recovery_msg = json!({
                     "role": "assistant",
                     "content": recovery_assistant,
                 });
-                if !assistant_reasoning.is_empty() {
+                if had_reasoning {
                     recovery_msg["reasoning_content"] = Value::String(assistant_reasoning);
                 }
                 messages.push(recovery_msg);
-                let recovery_nudge = if content_partial {
+                let recovery_nudge = if truncated_tool_call {
+                    "Your previous attempt was cut off by the output token limit while forming a tool call, so that incomplete call was not executed. Retry with a complete tool call and complete arguments (or give your final answer now if no tool is needed)."
+                } else if content_partial {
                     "Your previous reply was cut off by the output token limit. Continue seamlessly from the exact point where it stopped. Do not repeat any text already written; finish the answer."
-                } else if messages.last().and_then(|m| m.get("reasoning_content")).is_some() {
+                } else if limit_reached && had_reasoning {
                     "Your previous attempt was cut off by the output token limit while thinking. Continue from where that reasoning stopped; do not restart the task. Produce the final answer now, or call a tool only if one is still necessary."
-                } else {
+                } else if limit_reached {
                     "Your previous response was cut off by the output token limit before producing any content. Continue the task and produce the next useful output now."
+                } else if had_reasoning {
+                    "Your previous response ended after thinking without giving the user an answer. Use that analysis and provide the final answer now, or call a tool only if one is still necessary."
+                } else {
+                    "Your previous response ended without producing any content. Provide the final answer now, or call a tool if one is still needed."
                 };
                 messages.push(json!({ "role": "user", "content": recovery_nudge }));
 
@@ -922,11 +1043,18 @@ pub fn run_turn_with_metrics(req: RunRequest, mut on_event: impl FnMut(StreamEve
                         total_tokens,
                     }
                 });
-                on_event(StreamEvent::Status(if content_partial {
-                    "Reply cut off — continuing…".into()
+                let status = if truncated_tool_call {
+                    "Tool call cut off — continuing…"
+                } else if content_partial {
+                    "Reply cut off — continuing…"
+                } else if limit_reached {
+                    "Thinking limit reached — continuing…"
+                } else if had_reasoning {
+                    "Answer missing — continuing…"
                 } else {
-                    "Thinking limit reached — continuing…".into()
-                }));
+                    "Empty reply — retrying…"
+                };
+                on_event(StreamEvent::Status(status.into()));
                 step += 1;
                 continue;
             }
@@ -1224,6 +1352,26 @@ mod tests {
                 completion_tokens: Some(16384),
             })
         );
+    }
+
+    #[test]
+    fn parse_sse_chunk_recognizes_reasoning_aliases_errors_and_null_error() {
+        for (payload, expected) in [
+            (r#"{"choices":[{"delta":{"reasoning":"I am thinking"}}]}"#, "I am thinking"),
+            (r#"{"choices":[{"delta":{"thinking":"Let me check"}}]}"#, "Let me check"),
+            (r#"{"choices":[{"delta":{"reasoning_details":[{"text":"First."},{"text":" Second."}]}}]}"#, "First. Second."),
+        ] {
+            let parsed = parse_sse_chunk(payload).unwrap();
+            assert_eq!(parsed.reasoning_delta.as_deref(), Some(expected), "{payload}");
+            assert!(parsed.stream_error.is_none());
+        }
+        let err = parse_sse_chunk(r#"{"error":{"message":"Upstream overloaded","type":"server_error"}}"#).unwrap();
+        assert_eq!(err.stream_error.as_deref(), Some("Upstream overloaded"));
+        let string_err = parse_sse_chunk(r#"{"error":"bad gateway"}"#).unwrap();
+        assert_eq!(string_err.stream_error.as_deref(), Some("bad gateway"));
+        let ok_with_null = parse_sse_chunk(r#"{"error":null,"choices":[{"delta":{"content":"Hi"}}]}"#).unwrap();
+        assert!(ok_with_null.stream_error.is_none());
+        assert_eq!(ok_with_null.content_delta.as_deref(), Some("Hi"));
     }
 
     #[test]
@@ -2071,6 +2219,222 @@ mod tests {
         assert_eq!(obsolete, partial.len(), "the abandoned partial reply is retracted as narration");
         assert_eq!(&streamed[obsolete..], "The note is present.");
         server.join().unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn empty_stopped_reply_after_reasoning_is_continued_and_alias_is_captured() {
+        use std::net::TcpListener;
+
+        let dir = std::env::temp_dir().join(format!(
+            "bw_empty_stop_e2e_{}",
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut s1, _) = listener.accept().unwrap();
+            let (_h1, _b1) = mock_read_http(&mut s1);
+            mock_sse_reply(
+                &mut s1,
+                &[
+                    // Providers such as OpenRouter/Ollama call this `reasoning`.
+                    json!({"choices":[{"index":0,"delta":{"reasoning":"I have worked it out, but I stopped before answering."}}]}),
+                    json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}),
+                ],
+            );
+            let (mut s2, _) = listener.accept().unwrap();
+            let (_h2, b2) = mock_read_http(&mut s2);
+            mock_sse_reply(
+                &mut s2,
+                &[
+                    json!({"choices":[{"index":0,"delta":{"content":"Here is the answer I owed you."}}]}),
+                    json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}),
+                ],
+            );
+            b2
+        });
+
+        let req = mock_request(addr, &dir, Some("high"), vec![user_msg("Answer me.")]);
+        let mut events = Vec::new();
+        let metrics = run_turn_with_metrics(req, |ev| events.push(ev));
+        assert_eq!(metrics.error, None, "{events:?}");
+        assert_eq!(metrics.steps, 2);
+        assert_eq!(metrics.final_content, "Here is the answer I owed you.");
+        assert!(events.iter().any(|ev| matches!(ev, StreamEvent::ReasoningDelta(d) if d.contains("worked it out"))));
+        assert!(events.iter().any(|ev| matches!(ev, StreamEvent::Status(s) if s.contains("Answer missing"))));
+        assert!(events.iter().any(|ev| matches!(ev, StreamEvent::Done)));
+
+        let b2 = server.join().unwrap();
+        assert_eq!(b2["reasoning_effort"], "low");
+        let msgs = b2["messages"].as_array().unwrap();
+        assert_eq!(msgs[2]["role"], "assistant");
+        assert_eq!(msgs[2]["reasoning_content"], "I have worked it out, but I stopped before answering.");
+        assert!(msgs[2]["content"].as_str().unwrap().contains("ended after thinking without producing a final answer"));
+        assert!(msgs[3]["content"].as_str().unwrap().contains("without giving the user an answer"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn truncated_tool_call_is_never_executed_and_is_recovered_safely() {
+        use std::net::TcpListener;
+
+        let dir = std::env::temp_dir().join(format!(
+            "bw_truncated_tool_e2e_{}",
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let narration = "I will write the requested file.";
+        let server = std::thread::spawn(move || {
+            let (mut s1, _) = listener.accept().unwrap();
+            let (_h1, _b1) = mock_read_http(&mut s1);
+            mock_sse_reply(
+                &mut s1,
+                &[
+                    json!({"choices":[{"index":0,"delta":{"content":narration}}]}),
+                    json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_cut","type":"function","function":{"name":"write_file","arguments":"{\"path\":\"should-not-exist.txt\",\"content\":\"TRUNC"}}]}}]}),
+                    json!({"choices":[{"index":0,"delta":{},"finish_reason":"length"}]}),
+                ],
+            );
+            let (mut s2, _) = listener.accept().unwrap();
+            let (_h2, b2) = mock_read_http(&mut s2);
+            mock_sse_reply(
+                &mut s2,
+                &[
+                    json!({"choices":[{"index":0,"delta":{"content":"I stopped before writing anything."}}]}),
+                    json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}),
+                ],
+            );
+            b2
+        });
+
+        let req = mock_request(addr, &dir, Some("high"), vec![user_msg("Create the file.")]);
+        let mut events = Vec::new();
+        let metrics = run_turn_with_metrics(req, |ev| events.push(ev));
+        assert_eq!(metrics.error, None, "{events:?}");
+        assert_eq!(metrics.steps, 2);
+        assert_eq!(metrics.tool_calls, 0, "incomplete tool call must not run");
+        assert!(metrics.tool_names.is_empty());
+        assert!(!dir.join("should-not-exist.txt").exists(), "truncated write_file was executed");
+        assert_eq!(metrics.final_content, "I stopped before writing anything.");
+        let streamed: String = events
+            .iter()
+            .filter_map(|ev| match ev {
+                StreamEvent::ContentDelta(d) => Some(d.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(streamed, format!("{narration}\n\nI stopped before writing anything."));
+        let obsolete = events
+            .iter()
+            .find_map(|ev| match ev {
+                StreamEvent::FinalizeAssistantReply { obsolete_prefix_bytes } => Some(*obsolete_prefix_bytes),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(obsolete, narration.len() + 2);
+        assert_eq!(&streamed[obsolete..], "I stopped before writing anything.");
+        assert!(events.iter().any(|ev| matches!(ev, StreamEvent::Status(s) if s.contains("Tool call cut off"))));
+
+        let b2 = server.join().unwrap();
+        assert_eq!(b2["reasoning_effort"], "low");
+        let msgs = b2["messages"].as_array().unwrap();
+        assert_eq!(msgs[2]["role"], "assistant");
+        assert_eq!(msgs[2]["content"], narration);
+        assert!(msgs[2].get("tool_calls").is_none(), "truncated call leaked back into prompt: {msgs:?}");
+        assert!(msgs[3]["content"].as_str().unwrap().contains("incomplete call was not executed"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn provider_stream_errors_are_surfaced_instead_of_becoming_empty_replies() {
+        use std::net::TcpListener;
+
+        let dir = std::env::temp_dir().join(format!(
+            "bw_stream_error_e2e_{}",
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut s1, _) = listener.accept().unwrap();
+            let (_h1, _b1) = mock_read_http(&mut s1);
+            mock_sse_reply(
+                &mut s1,
+                &[json!({"error":{"message":"Upstream overloaded, try again","type":"server_error"}})],
+            );
+        });
+
+        let req = mock_request(addr, &dir, Some("high"), vec![user_msg("Hello.")]);
+        let mut events = Vec::new();
+        let metrics = run_turn_with_metrics(req, |ev| events.push(ev));
+        assert_eq!(metrics.steps, 0, "an explicit provider error must not trigger blind retries");
+        assert_eq!(metrics.error.as_deref(), Some("provider error: Upstream overloaded, try again"));
+        assert!(events.iter().any(|ev| matches!(ev, StreamEvent::Error(e) if e.contains("Upstream overloaded"))));
+        assert!(!events.iter().any(|ev| matches!(ev, StreamEvent::Done)));
+        server.join().unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn http_error_body_is_included_and_refusal_finish_reasons_do_not_loop() {
+        use std::io::Write;
+        use std::net::TcpListener;
+
+        let dir = std::env::temp_dir().join(format!(
+            "bw_http_error_e2e_{}",
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+
+        // 1) Non-2xx HTTP with a JSON API error.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let (_h, _b) = mock_read_http(&mut s);
+            let body = r#"{"error":{"message":"Rate limit exceeded for this model"}}"#;
+            write!(
+                s,
+                "HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+            s.flush().unwrap();
+        });
+        let req = mock_request(addr, &dir, Some("high"), vec![user_msg("Hello.")]);
+        let metrics = run_turn_with_metrics(req, |_| {});
+        let error = metrics.error.expect("HTTP error surfaced");
+        assert!(error.contains("HTTP 429"), "{error}");
+        assert!(error.contains("Rate limit exceeded for this model"), "{error}");
+        assert_eq!(metrics.steps, 0);
+        server.join().unwrap();
+
+        // 2) A deliberate provider refusal is terminal, never retried.
+        for finish in ["content_filter", "refusal", "error", "safety"] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let finish_static: &'static str = Box::leak(finish.to_string().into_boxed_str());
+            let server = std::thread::spawn(move || {
+                let (mut s, _) = listener.accept().unwrap();
+                let (_h, _b) = mock_read_http(&mut s);
+                mock_sse_reply(
+                    &mut s,
+                    &[json!({"choices":[{"index":0,"delta":{},"finish_reason":finish_static}]})],
+                );
+            });
+            let req = mock_request(addr, &dir, Some("high"), vec![user_msg("Hello.")]);
+            let mut events = Vec::new();
+            let metrics = run_turn_with_metrics(req, |ev| events.push(ev));
+            assert_eq!(metrics.steps, 1, "{finish}");
+            assert!(metrics.error.as_deref().is_some_and(|e| e.contains(finish)), "{finish}: {:?}", metrics.error);
+            assert!(!events.iter().any(|ev| matches!(ev, StreamEvent::Done)), "{finish}");
+            server.join().unwrap();
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 
