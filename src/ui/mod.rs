@@ -116,6 +116,17 @@ fn split_retracted_reply(combined: &str, obsolete_prefix_bytes: usize) -> Option
     Some((interim, final_reply))
 }
 
+/// Compact live preview shown beneath a collapsed activity header while it is
+/// still working: the last few words of the newest text, on one line.
+fn activity_tail_preview(text: &str) -> String {
+    let words: Vec<&str> = text.split_whitespace().collect();
+    if words.len() > 8 {
+        format!("…{}", words[words.len() - 8..].join(" "))
+    } else {
+        words.join(" ")
+    }
+}
+
 /// Type-anywhere-to-focus only applies in the conversation pane, with a live
 /// thread, no modal owning the keyboard, and actual text being entered.
 fn pane_typing_should_focus_composer(
@@ -2502,6 +2513,11 @@ impl UiApp for BlackwallApp {
                     .rev()
                     .find(|(_, m)| m.role != "user" && m.role != "error" && !m.reasoning.is_empty())
                     .map(|(mi, _)| *mi);
+                let last_working_mi = msgs
+                    .iter()
+                    .rev()
+                    .find(|(_, m)| m.role != "user" && m.role != "error" && !m.tool_events.is_empty())
+                    .map(|(mi, _)| *mi);
                 let step_expand = |map: &mut HashMap<usize, (bool, Instant, f32, f32)>,
                                    key: usize,
                                    expanded: bool,
@@ -2651,12 +2667,7 @@ impl UiApp for BlackwallApp {
                             } else if is_thinking && !cleaned.is_empty() {
                                 // Subtle animated few-word preview beneath header while actively thinking
                                 let prev_y = natural_hdr_y + 26.0;
-                                let single_line = cleaned.split_whitespace().collect::<Vec<_>>();
-                                let tail_words: String = if single_line.len() > 8 {
-                                    format!("…{}", single_line[single_line.len() - 8..].join(" "))
-                                } else {
-                                    single_line.join(" ")
-                                };
+                                let tail_words = activity_tail_preview(cleaned);
                                 let cap_st = ui.type_style(TypeRole::Caption);
                                 let prev_r = Rect::new(col_x + 26.0, prev_y, (col_w - 26.0).max(80.0), 18.0);
                                 let prev_hit = hit_rect(ui, prev_r);
@@ -2734,22 +2745,41 @@ impl UiApp for BlackwallApp {
                             }
                         }
 
-                        // Collapsible Working / Tool actions block — only visible while actively working.
-                        // Uses the exact same smooth expand/collapse & rotating chevron animation as Thinking.
-                        if is_last && streaming && !m.tool_events.is_empty() {
+                        // Collapsible Working / Worked block for tool history.
+                        // Mirrors the Thinking block: latest finished block stays,
+                        // wrapped text is measured at its natural height (newlines
+                        // and long lines included), expansion is animated and the
+                        // header stays sticky while scrolling through its body.
+                        let show_working = !m.tool_events.is_empty()
+                            && ((is_last && streaming) || Some(mi) == last_working_mi);
+                        if show_working {
                             let expanded = self.expanded_working.contains(&mi);
-                            let label = "Working";
+                            let is_working = is_last && streaming && m.content.is_empty();
+                            let label = if is_working { "Working…" } else { "Worked" };
                             let body_px = ui.theme().tokens.type_style(TypeRole::Body).size;
                             let lbl_w = ui.measure(label, FontId(0), body_px).0.ceil();
                             let hdr_w = 26.0 + lbl_w + 26.0;
                             let natural_hdr_y = my;
+                            let cleaned = m.tool_events.join("\n");
+                            let cleaned = cleaned.trim();
                             let wk_t = step_expand(&mut self.work_expand_t, mi, expanded, now, &mut animating);
                             let mut body_bottom_y = natural_hdr_y + 26.0;
                             if wk_t > 0.004 {
                                 let body_y = natural_hdr_y + 26.0 + 6.0 * wk_t;
                                 let cap_st = ui.type_style(TypeRole::Caption);
                                 let pad = 10.0;
-                                let full_bh = (m.tool_events.len() as f32 * 22.0 + pad * 2.0).min(200.0);
+                                let inner_w = (col_w - pad * 2.0).max(80.0);
+                                let measured_h = ui
+                                    .measure_wrapped(
+                                        cleaned,
+                                        cap_st.font,
+                                        cap_st.size,
+                                        inner_w,
+                                        cap_st.line_height,
+                                    )
+                                    .1
+                                    .ceil();
+                                let full_bh = (measured_h + pad * 2.0).max(36.0);
                                 let cur_bh = (full_bh * wk_t).max(1.0);
                                 let slide_y = (1.0 - wk_t) * 6.0;
                                 let br = Rect::new(col_x, body_y, col_w, cur_bh);
@@ -2766,23 +2796,47 @@ impl UiApp for BlackwallApp {
                                         );
                                         dl.push_clip(br);
                                     }
-                                    let mut ey = br.y + pad - slide_y;
-                                    for ev in &m.tool_events {
-                                        ui.label(
-                                            Rect::new(br.x + pad, ey, (br.w - pad * 2.0).max(40.0), 18.0),
-                                            ev,
-                                            cap_st.color(with_alpha(FG_MUTED, wk_t)).vcenter(true),
-                                        );
-                                        ey += 22.0;
-                                    }
+                                    ui.label_wrapped(
+                                        Rect::new(
+                                            br.x + pad,
+                                            br.y + pad - slide_y,
+                                            inner_w + 1.0,
+                                            measured_h,
+                                        ),
+                                        cleaned,
+                                        cap_st.color(with_alpha(FG_MUTED, wk_t)).vcenter(false),
+                                    );
                                     ui.draw_list_mut().pop_clip();
                                 }
                                 my = body_bottom_y + 8.0 + 4.0 * wk_t;
+                            } else if is_working && !cleaned.is_empty() {
+                                // Same subtle live preview as Thinking: the newest
+                                // tool activity stays readable while collapsed.
+                                let prev_y = natural_hdr_y + 26.0;
+                                let tail_words = activity_tail_preview(cleaned);
+                                let cap_st = ui.type_style(TypeRole::Caption);
+                                let prev_r = Rect::new(col_x + 26.0, prev_y, (col_w - 26.0).max(80.0), 18.0);
+                                let prev_hit = hit_rect(ui, prev_r);
+                                if prev_hit.hovered {
+                                    pointer_cursor = true;
+                                }
+                                if prev_hit.clicked {
+                                    toggle_work = Some(mi);
+                                }
+                                let prev_alpha = (0.42 + 0.30 * pulse_a).clamp(0.0, 1.0);
+                                ui.label(
+                                    prev_r,
+                                    &tail_words,
+                                    cap_st.color(with_alpha(FG_MUTED, prev_alpha)).vcenter(true),
+                                );
+                                animating = true;
+                                my = prev_y + 24.0;
                             } else {
                                 my = natural_hdr_y + 34.0;
                             }
 
-                            // Sticky header for expanded Working block
+                            // Sticky header: stays pinned at top of viewport while
+                            // an expanded Worked log extends above the fold.
                             let is_sticky = wk_t > 0.01
                                 && natural_hdr_y < msg_rect.y
                                 && body_bottom_y > msg_rect.y + 8.0;
@@ -2798,7 +2852,11 @@ impl UiApp for BlackwallApp {
                                     pointer_cursor = true;
                                 }
                                 let hov = self.anim_hover(&format!("wk_{mi}"), hit.hovered, dt, &mut animating);
-                                let fg = with_alpha(FG_DIM, pulse_a);
+                                let fg = if is_working {
+                                    with_alpha(FG_DIM, pulse_a)
+                                } else {
+                                    lerp_color(FG_MUTED, FG_TEXT, hov)
+                                };
                                 if hit.clicked {
                                     toggle_work = Some(mi);
                                 }
@@ -2833,7 +2891,12 @@ impl UiApp for BlackwallApp {
                         }
 
                         // Inline active status inside chat when starting / waiting (never beneath composer)
-                        if is_last && streaming && m.reasoning.is_empty() && m.content.is_empty() {
+                        if is_last
+                            && streaming
+                            && m.reasoning.is_empty()
+                            && m.content.is_empty()
+                            && m.tool_events.is_empty()
+                        {
                             let st_lbl = if active_status.is_empty() {
                                 "Thinking…"
                             } else {
@@ -5939,7 +6002,7 @@ impl UiApp for BlackwallApp {
 
 #[cfg(test)]
 mod tests {
-    use super::{pane_typing_should_focus_composer, split_retracted_reply};
+    use super::{activity_tail_preview, pane_typing_should_focus_composer, split_retracted_reply};
 
     #[test]
     fn retracts_only_pre_final_narration_and_step_separator() {
@@ -5977,5 +6040,13 @@ mod tests {
         assert!(!pane_typing_should_focus_composer(false, true, false, true, false));
         assert!(!pane_typing_should_focus_composer(false, false, false, true, true));
         assert!(!pane_typing_should_focus_composer(false, true, true, true, true));
+    }
+
+    #[test]
+    fn active_activity_preview_uses_only_the_latest_words() {
+        assert_eq!(activity_tail_preview("Read a file"), "Read a file");
+        let long = "one two three four five six seven eight nine ten\nRead report.txt";
+        assert_eq!(activity_tail_preview(long), "…five six seven eight nine ten Read report.txt");
+        assert_eq!(activity_tail_preview(" \n \t "), "");
     }
 }
