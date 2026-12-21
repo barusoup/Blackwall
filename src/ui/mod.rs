@@ -29,6 +29,7 @@ const BG_USER_MSG: Color = Color::rgba(32, 32, 32, 255);
 const BG_ACTIVE_ROW: Color = Color::rgba(30, 30, 30, 255);
 const BG_HOVER: Color = Color::rgba(34, 34, 34, 255);
 const BG_CODE: Color = Color::rgba(23, 23, 23, 255);
+const BG_TEXT_SELECTION: Color = Color::rgba(58, 126, 222, 86);
 const BORDER_SUBTLE: Color = Color::rgba(40, 40, 40, 255);
 const BORDER_DIV: Color = Color::rgba(28, 28, 28, 255);
 
@@ -97,6 +98,59 @@ struct TurnState {
 struct RetractingInterim {
     text: String,
     started: Instant,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct TextPoint {
+    line: usize,
+    byte: usize,
+}
+
+/// Mouse text selection over rendered thread text. Anchors and focuses are
+/// caret positions in the selectable-line geometry captured during painting.
+struct ChatTextSelection {
+    thread_id: String,
+    anchor: TextPoint,
+    focus: TextPoint,
+    dragging: bool,
+}
+
+fn floor_text_boundary(text: &str, byte: usize) -> usize {
+    let mut b = byte.min(text.len());
+    while b > 0 && !text.is_char_boundary(b) {
+        b -= 1;
+    }
+    b
+}
+
+fn selection_text_between(lines: &[markdown::SelectableLine], a: TextPoint, b: TextPoint) -> String {
+    let (start, end) = if a <= b { (a, b) } else { (b, a) };
+    if start == end {
+        return String::new();
+    }
+    let mut out = String::new();
+    for li in start.line..=end.line.min(lines.len().saturating_sub(1)) {
+        let Some(line) = lines.get(li) else {
+            continue;
+        };
+        let from = if li == start.line {
+            floor_text_boundary(&line.text, start.byte)
+        } else {
+            0
+        };
+        let to = if li == end.line {
+            floor_text_boundary(&line.text, end.byte)
+        } else {
+            line.text.len()
+        };
+        if to > from {
+            out.push_str(&line.text[from..to]);
+        }
+        if li < end.line {
+            out.push('\n');
+        }
+    }
+    out
 }
 
 /// Split streamed assistant content into (working narration, final reply).
@@ -232,6 +286,7 @@ pub struct BlackwallApp {
     work_expand_t: HashMap<usize, (bool, Instant, f32, f32)>,
     builtin_dl_frac: f32,
     msg_appear: HashMap<String, Instant>,
+    text_selection: Option<ChatTextSelection>,
     chat_scroll: f32,
     chat_scroll_target: f32,
     chat_content_h: f32,
@@ -377,6 +432,7 @@ impl BlackwallApp {
             work_expand_t: HashMap::new(),
             builtin_dl_frac: 0.0,
             msg_appear: HashMap::new(),
+            text_selection: None,
             chat_scroll: 0.0,
             chat_scroll_target: 0.0,
             chat_content_h: 0.0,
@@ -825,6 +881,202 @@ impl BlackwallApp {
         true
     }
 
+    fn selection_point_in_line(ui: &mut Ui, lines: &[markdown::SelectableLine], line_idx: usize, x: f32) -> TextPoint {
+        let line = &lines[line_idx];
+        let mut best_byte = 0usize;
+        let mut best_dist = f32::INFINITY;
+        for chunk in &line.chunks {
+            let mut bounds = Vec::with_capacity(chunk.text.len() + 1);
+            bounds.push(0usize);
+            for (i, _) in chunk.text.char_indices().skip(1) {
+                bounds.push(i);
+            }
+            if chunk.text.len() > 0 {
+                bounds.push(chunk.text.len());
+            }
+            for b in bounds {
+                let cx = chunk.x + ui.measure(&chunk.text[..b], chunk.font, chunk.px).0;
+                let dist = (x - cx).abs();
+                if dist < best_dist - 0.01 {
+                    best_dist = dist;
+                    best_byte = chunk.byte_start + b;
+                }
+            }
+        }
+        TextPoint { line: line_idx, byte: best_byte }
+    }
+
+    fn selection_line_hit(lines: &[markdown::SelectableLine], x: f32, y: f32) -> Option<usize> {
+        lines
+            .iter()
+            .enumerate()
+            .filter(|(_, l)| y >= l.y && y <= l.y + l.h && x >= l.x - 2.0 && x <= l.x + l.w + 2.0)
+            .min_by(|(_, a), (_, b)| {
+                let da = (x - (a.x + a.w * 0.5)).abs();
+                let db = (x - (b.x + b.w * 0.5)).abs();
+                da.total_cmp(&db)
+            })
+            .map(|(i, _)| i)
+    }
+
+    fn selection_nearest_point(ui: &mut Ui, lines: &[markdown::SelectableLine], x: f32, y: f32) -> Option<TextPoint> {
+        if lines.is_empty() {
+            return None;
+        }
+        if let Some(idx) = Self::selection_line_hit(lines, x, y) {
+            return Some(Self::selection_point_in_line(ui, lines, idx, x));
+        }
+        let mut best = 0usize;
+        let mut best_dist = f32::INFINITY;
+        for (idx, line) in lines.iter().enumerate() {
+            let dx = if x < line.x {
+                line.x - x
+            } else if x > line.x + line.w {
+                x - (line.x + line.w)
+            } else {
+                0.0
+            };
+            let dy = if y < line.y {
+                line.y - y
+            } else if y > line.y + line.h {
+                y - (line.y + line.h)
+            } else {
+                0.0
+            };
+            let dist = dx * dx + dy * dy;
+            if dist < best_dist {
+                best_dist = dist;
+                best = idx;
+            }
+        }
+        let clamped_x = x.clamp(lines[best].x, lines[best].x + lines[best].w);
+        Some(Self::selection_point_in_line(ui, lines, best, clamped_x))
+    }
+
+    fn update_text_selection(
+        &mut self,
+        ui: &mut Ui,
+        lines: &[markdown::SelectableLine],
+        thread_id: &str,
+        msg_rect: Rect,
+        blocked: bool,
+    ) {
+        if blocked {
+            if let Some(sel) = self.text_selection.as_mut() {
+                sel.dragging = false;
+            }
+            return;
+        }
+        let inp = ui.input().clone();
+        let (mx, my) = inp.mouse;
+        if inp.mouse_pressed && !self.chat_sb_dragging {
+            let hit = if rect_contains(msg_rect, (mx, my)) {
+                Self::selection_line_hit(lines, mx, my)
+            } else {
+                None
+            };
+            if let Some(idx) = hit {
+                let point = Self::selection_point_in_line(ui, lines, idx, mx);
+                self.text_selection = Some(ChatTextSelection {
+                    thread_id: thread_id.to_string(),
+                    anchor: point,
+                    focus: point,
+                    dragging: true,
+                });
+            } else if self.text_selection.is_some() {
+                self.text_selection = None;
+            }
+        }
+        if inp.mouse_down
+            && let Some(sel) = self.text_selection.as_mut()
+            && sel.dragging
+            && sel.thread_id == thread_id
+            && let Some(point) = Self::selection_nearest_point(ui, lines, mx, my)
+        {
+            sel.focus = point;
+        }
+        if inp.mouse_released
+            && let Some(sel) = self.text_selection.as_mut()
+        {
+            sel.dragging = false;
+        }
+        // While the main pane owns keyboard focus, Ctrl/Cmd+A selects all
+        // rendered conversation text and Ctrl/Cmd+C copies the selection.
+        if self.main_pane_focused && !self.composer_focused && !lines.is_empty() {
+            if inp.nav.select_all {
+                let first = TextPoint { line: 0, byte: 0 };
+                let last_idx = lines.len() - 1;
+                let last = TextPoint { line: last_idx, byte: lines[last_idx].text.len() };
+                self.text_selection = Some(ChatTextSelection {
+                    thread_id: thread_id.to_string(),
+                    anchor: first,
+                    focus: last,
+                    dragging: false,
+                });
+            }
+            if inp.nav.copy
+                && let Some(sel) = self.text_selection.as_ref()
+                && sel.thread_id == thread_id
+            {
+                let text = selection_text_between(lines, sel.anchor, sel.focus);
+                if !text.is_empty() {
+                    dream::ui::clipboard::set_text(&text);
+                }
+            }
+        }
+    }
+
+    fn paint_text_selection(&self, ui: &mut Ui, lines: &[markdown::SelectableLine]) {
+        let Some(sel) = self.text_selection.as_ref() else {
+            return;
+        };
+        if sel.anchor == sel.focus {
+            return;
+        }
+        let (start, end) = if sel.anchor <= sel.focus {
+            (sel.anchor, sel.focus)
+        } else {
+            (sel.focus, sel.anchor)
+        };
+        for li in start.line..=end.line.min(lines.len().saturating_sub(1)) {
+            let Some(line) = lines.get(li) else {
+                continue;
+            };
+            let from = if li == start.line {
+                floor_text_boundary(&line.text, start.byte)
+            } else {
+                0
+            };
+            let to = if li == end.line {
+                floor_text_boundary(&line.text, end.byte)
+            } else {
+                line.text.len()
+            };
+            if to <= from {
+                continue;
+            }
+            let mut rects = Vec::new();
+            for chunk in &line.chunks {
+                let cs = chunk.byte_start;
+                let ce = cs + chunk.text.len();
+                if ce <= from || cs >= to {
+                    continue;
+                }
+                let local_from = from.saturating_sub(cs).min(chunk.text.len());
+                let local_to = to.saturating_sub(cs).min(chunk.text.len());
+                let sx = chunk.x + ui.measure(&chunk.text[..local_from], chunk.font, chunk.px).0;
+                let ex = chunk.x + ui.measure(&chunk.text[..local_to], chunk.font, chunk.px).0;
+                if ex > sx + 0.05 {
+                    rects.push(Rect::new(sx, line.y + 1.0, (ex - sx).max(1.0), (line.h - 2.0).max(2.0)));
+                }
+            }
+            let dl = ui.draw_list_mut();
+            for rect in rects {
+                dl.rect(rect, BG_TEXT_SELECTION);
+            }
+        }
+    }
+
     fn strip_thinking_header(s: &str) -> &str {
         let mut t = s.trim_start();
         for prefix in ["**thinking process:**", "thinking process:"] {
@@ -1009,6 +1261,7 @@ impl BlackwallApp {
             self.msg_appear.insert(k, Instant::now());
         }
         self.chat_follow_bottom = true;
+        self.text_selection = None;
         self.composer_text.clear();
         self.composer_cursor = 0;
         self.composer_scroll = 0.0;
@@ -2466,8 +2719,12 @@ impl UiApp for BlackwallApp {
             };
             let pulse_a = 0.58 + 0.42 * self.pulse_phase.sin();
             let mut measured_total_h = 0.0f32;
+            let mut selectable_lines: Vec<markdown::SelectableLine> = Vec::new();
             if let Some(t) = self.store.active_thread() {
                 let tid_key = t.id.clone();
+                if self.text_selection.as_ref().is_some_and(|s| s.thread_id != tid_key) {
+                    self.text_selection = None;
+                }
                 let p_name = self
                     .store
                     .active_project_id
@@ -2585,6 +2842,16 @@ impl UiApp for BlackwallApp {
                         let bw = (inner_w + pad_x * 2.0).round();
                         let bh = (optical_h + pad_y * 2.0).round();
                         let br = Rect::new((col_x + col_w - bw).round(), my + y_off, bw, bh);
+                        selectable_lines.extend(markdown::plain_text_lines(
+                            ui,
+                            text,
+                            body_st.font,
+                            body_st.size,
+                            body_st.line_height,
+                            inner_w,
+                            br.x + pad_x,
+                            br.y + (bh - mh) * 0.5,
+                        ));
                         if br.y + br.h >= msg_rect.y - 24.0 && br.y <= msg_rect.y + msg_rect.h + 24.0 {
                             {
                                 let dl = ui.draw_list_mut();
@@ -3000,7 +3267,7 @@ impl UiApp for BlackwallApp {
                                 1.0
                             };
                             let y_off = (1.0 - a_e) * 6.0;
-                            let consumed = markdown::render_markdown(
+                            let consumed = markdown::render_markdown_selectable(
                                 ui,
                                 &m.content,
                                 col_x,
@@ -3014,12 +3281,22 @@ impl UiApp for BlackwallApp {
                                 msg_rect.y + msg_rect.h + 24.0,
                                 composer_rect.y,
                                 &mut pointer_cursor,
+                                &mut selectable_lines,
                             );
                             my += consumed;
                         }
                         my += 12.0;
                     }
                 }
+                let selection_blocked = self.show_settings
+                    || self.show_add_provider
+                    || self.confirm_delete.is_some()
+                    || self.preview_media.is_some()
+                    || self.model_menu_open
+                    || self.reasoning_menu_open
+                    || self.context_menu.is_some();
+                self.update_text_selection(ui, &selectable_lines, &tid_key, msg_rect, selection_blocked);
+                self.paint_text_selection(ui, &selectable_lines);
                 measured_total_h = (my - start_y).max(0.0) + 16.0 + composer_h + 28.0;
                 ui.draw_list_mut().pop_clip();
             }
@@ -6002,7 +6279,10 @@ impl UiApp for BlackwallApp {
 
 #[cfg(test)]
 mod tests {
-    use super::{activity_tail_preview, pane_typing_should_focus_composer, split_retracted_reply};
+    use super::{
+        TextPoint, activity_tail_preview, pane_typing_should_focus_composer,
+        selection_text_between, split_retracted_reply,
+    };
 
     #[test]
     fn retracts_only_pre_final_narration_and_step_separator() {
@@ -6048,5 +6328,43 @@ mod tests {
         let long = "one two three four five six seven eight nine ten\nRead report.txt";
         assert_eq!(activity_tail_preview(long), "…five six seven eight nine ten Read report.txt");
         assert_eq!(activity_tail_preview(" \n \t "), "");
+    }
+
+    fn selectable_line(text: &str) -> super::markdown::SelectableLine {
+        super::markdown::SelectableLine {
+            x: 0.0,
+            y: 0.0,
+            w: 100.0,
+            h: 20.0,
+            text: text.to_string(),
+            chunks: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn text_selection_copies_exact_lines_ranges_and_handles_reverse_and_unicode() {
+        let lines = vec![
+            selectable_line("Hello world"),
+            selectable_line("Second line"),
+            selectable_line("héllo third"),
+        ];
+        let p = |line, byte| TextPoint { line, byte };
+        // Within one line, partial words included.
+        assert_eq!(selection_text_between(&lines, p(0, 0), p(0, 5)), "Hello");
+        assert_eq!(selection_text_between(&lines, p(0, 6), p(0, 11)), "world");
+        // Across visual lines.
+        assert_eq!(
+            selection_text_between(&lines, p(0, 0), p(1, 6)),
+            "Hello world\nSecond"
+        );
+        // Reverse drag (bottom-right to top-left) yields the same text.
+        assert_eq!(
+            selection_text_between(&lines, p(2, 12), p(1, 7)),
+            "line\nhéllo third"
+        );
+        // Collapsed caret copies nothing. Multibyte prefixes stay on boundaries.
+        assert_eq!(selection_text_between(&lines, p(1, 3), p(1, 3)), "");
+        assert_eq!(selection_text_between(&lines, p(2, 0), p(2, 2)), "h");
+        assert_eq!(selection_text_between(&lines, p(2, 0), p(2, 3)), "hé");
     }
 }

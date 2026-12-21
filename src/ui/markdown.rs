@@ -65,6 +65,28 @@ struct WrappedLine {
     chunks: Vec<PlacedChunk>,
 }
 
+/// One selectable text fragment as actually painted on screen. The UI uses
+/// these positions for caret hit-testing, highlight rectangles and copying.
+#[derive(Clone, Debug)]
+pub struct SelectableChunk {
+    pub x: f32,
+    pub w: f32,
+    pub font: FontId,
+    pub px: f32,
+    pub text: String,
+    pub byte_start: usize,
+}
+
+#[derive(Clone, Debug)]
+pub struct SelectableLine {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+    pub text: String,
+    pub chunks: Vec<SelectableChunk>,
+}
+
 fn with_alpha(c: Color, a: f32) -> Color {
     Color::rgba(
         c.r,
@@ -503,6 +525,21 @@ fn layout_spans(
     base_px: f32,
     force_bold: bool,
 ) -> Vec<WrappedLine> {
+    layout_spans_impl(ui, spans, max_w, reg_font, bold_font, mono_font, base_px, force_bold, false)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn layout_spans_impl(
+    ui: &mut Ui,
+    spans: &[Span],
+    max_w: f32,
+    reg_font: FontId,
+    bold_font: FontId,
+    mono_font: FontId,
+    base_px: f32,
+    force_bold: bool,
+    preserve_leading_ws: bool,
+) -> Vec<WrappedLine> {
     let mut lines: Vec<WrappedLine> = Vec::new();
     let mut cur: Vec<PlacedChunk> = Vec::new();
     let mut cur_x = 0.0f32;
@@ -582,7 +619,7 @@ fn layout_spans(
 
                 if is_ws {
                     // Don't start a wrapped line with leading whitespace
-                    if cur_x == 0.0 {
+                    if cur_x == 0.0 && !preserve_leading_ws {
                         continue;
                     }
                     cur.push(PlacedChunk {
@@ -665,6 +702,47 @@ fn layout_spans(
     lines
 }
 
+fn record_selectable_lines(
+    lines: &[WrappedLine],
+    origin_x: f32,
+    origin_y: f32,
+    line_h: f32,
+    sink: &mut Vec<SelectableLine>,
+) {
+    for (li, line) in lines.iter().enumerate() {
+        let ly = origin_y + li as f32 * line_h;
+        let mut text = String::new();
+        let mut chunks = Vec::new();
+        for c in &line.chunks {
+            let byte_start = text.len();
+            let (x, w) = if c.code {
+                (origin_x + c.x + 4.0, (c.w - 8.0).max(0.0))
+            } else {
+                (origin_x + c.x, c.w)
+            };
+            text.push_str(&c.text);
+            chunks.push(SelectableChunk {
+                x,
+                w,
+                font: c.font,
+                px: c.px,
+                text: c.text.clone(),
+                byte_start,
+            });
+        }
+        if let (Some(first), Some(last)) = (chunks.first(), chunks.last()) {
+            sink.push(SelectableLine {
+                x: first.x,
+                y: ly,
+                w: (last.x + last.w - first.x).max(0.0),
+                h: line_h,
+                text,
+                chunks,
+            });
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_lines(
     ui: &mut Ui,
@@ -679,6 +757,7 @@ fn draw_lines(
     clip_bottom: f32,
     link_max_y: f32,
     pointer_cursor: &mut bool,
+    mut collect: Option<&mut Vec<SelectableLine>>,
 ) {
     let code_bg = with_alpha(Color::rgba(36, 36, 36, 255), alpha);
     let link_c = with_alpha(Color::rgba(96, 165, 250, 255), alpha);
@@ -689,6 +768,9 @@ fn draw_lines(
 
     let mut hovered_url: Option<&str> = None;
     let mut clicked_url: Option<&str> = None;
+    if let Some(sink) = collect.as_deref_mut() {
+        record_selectable_lines(lines, origin_x, origin_y, line_h, sink);
+    }
     for (li, line) in lines.iter().enumerate() {
         let ly = origin_y + li as f32 * line_h;
         if ly + line_h < clip_top || ly > clip_bottom || ly >= link_max_y {
@@ -789,6 +871,60 @@ fn draw_checkbox(dl: &mut DrawList, r: Rect, checked: bool, fg: Color, fg_muted:
     }
 }
 
+/// Lay out plain wrapped text and return selectable line geometry matching the
+/// UI's other wrapped labels. Drawing stays with the caller.
+#[allow(clippy::too_many_arguments)]
+pub fn plain_text_lines(
+    ui: &mut Ui,
+    text: &str,
+    font: FontId,
+    px: f32,
+    line_height: f32,
+    width: f32,
+    origin_x: f32,
+    origin_y: f32,
+) -> Vec<SelectableLine> {
+    let spans = vec![Span {
+        text: text.to_string(),
+        bold: false,
+        italic: false,
+        code: false,
+        strike: false,
+        link: None,
+    }];
+    let lines = layout_spans_impl(ui, &spans, width, font, font, font, px, false, true);
+    let lh = ui.wrapped_line_advance(font, px, line_height).max(1.0);
+    let mut out = Vec::new();
+    for (li, line) in lines.iter().enumerate() {
+        let ly = origin_y + li as f32 * lh;
+        let mut line_text = String::new();
+        let mut chunks = Vec::new();
+        for c in &line.chunks {
+            let byte_start = line_text.len();
+            line_text.push_str(&c.text);
+            chunks.push(SelectableChunk {
+                x: origin_x + c.x,
+                w: c.w,
+                font: c.font,
+                px: c.px,
+                text: c.text.clone(),
+                byte_start,
+            });
+        }
+        if let (Some(first), Some(last)) = (chunks.first(), chunks.last()) {
+            out.push(SelectableLine {
+                x: first.x,
+                y: ly,
+                w: (last.x + last.w - first.x).max(0.0),
+                h: lh,
+                text: line_text,
+                chunks,
+            });
+        }
+    }
+    out
+}
+
 /// Renders assistant Markdown directly into `(col_x, start_y)` with width `col_w`,
 /// returning the total consumed height in logical pixels.
 #[allow(clippy::too_many_arguments)]
@@ -806,6 +942,66 @@ pub fn render_markdown(
     clip_bottom: f32,
     link_max_y: f32,
     pointer_cursor: &mut bool,
+) -> f32 {
+    render_markdown_impl(
+        ui, src, col_x, start_y, col_w, alpha, fg_text, fg_muted, bg_code, clip_top,
+        clip_bottom, link_max_y, pointer_cursor, None,
+    )
+}
+
+/// Markdown renderer variant that also records the exact painted text runs for
+/// mouse selection and clipboard copying.
+#[allow(clippy::too_many_arguments)]
+pub fn render_markdown_selectable(
+    ui: &mut Ui,
+    src: &str,
+    col_x: f32,
+    start_y: f32,
+    col_w: f32,
+    alpha: f32,
+    fg_text: Color,
+    fg_muted: Color,
+    bg_code: Color,
+    clip_top: f32,
+    clip_bottom: f32,
+    link_max_y: f32,
+    pointer_cursor: &mut bool,
+    collect: &mut Vec<SelectableLine>,
+) -> f32 {
+    render_markdown_impl(
+        ui,
+        src,
+        col_x,
+        start_y,
+        col_w,
+        alpha,
+        fg_text,
+        fg_muted,
+        bg_code,
+        clip_top,
+        clip_bottom,
+        link_max_y,
+        pointer_cursor,
+        Some(collect),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_markdown_impl(
+    ui: &mut Ui,
+    src: &str,
+    col_x: f32,
+    start_y: f32,
+    col_w: f32,
+    alpha: f32,
+    fg_text: Color,
+    fg_muted: Color,
+    bg_code: Color,
+    clip_top: f32,
+    clip_bottom: f32,
+    link_max_y: f32,
+    pointer_cursor: &mut bool,
+    mut collect: Option<&mut Vec<SelectableLine>>,
 ) -> f32 {
     let blocks = parse_blocks(src);
     let reg_font = ui.role_font(TypeRole::Body);
@@ -837,14 +1033,14 @@ pub fn render_markdown(
                 let spans = parse_inline(text);
                 let lines = layout_spans(ui, &spans, col_w, bold_font, bold_font, mono_font, px, true);
                 let bh = lines.len() as f32 * lh;
-                draw_lines(ui, &lines, col_x, y, lh, fg, muted, alpha, clip_top, clip_bottom, link_max_y, pointer_cursor);
+                draw_lines(ui, &lines, col_x, y, lh, fg, muted, alpha, clip_top, clip_bottom, link_max_y, pointer_cursor, collect.as_deref_mut());
                 y += bh + 6.0;
             }
             Block::Paragraph { text } => {
                 let spans = parse_inline(text);
                 let lines = layout_spans(ui, &spans, col_w, reg_font, bold_font, mono_font, body_px, false);
                 let bh = lines.len() as f32 * body_lh;
-                draw_lines(ui, &lines, col_x, y, body_lh, fg, muted, alpha, clip_top, clip_bottom, link_max_y, pointer_cursor);
+                draw_lines(ui, &lines, col_x, y, body_lh, fg, muted, alpha, clip_top, clip_bottom, link_max_y, pointer_cursor, collect.as_deref_mut());
                 y += bh + 10.0;
             }
             Block::ListItem {
@@ -858,6 +1054,9 @@ pub fn render_markdown(
                 let spans = parse_inline(text);
                 let lines = layout_spans(ui, &spans, tw, reg_font, bold_font, mono_font, body_px, false);
                 let bh = lines.len() as f32 * body_lh;
+                if let Some(sink) = collect.as_deref_mut() {
+                    record_selectable_lines(&lines, tx, y, body_lh, sink);
+                }
 
                 if y + bh >= clip_top && y <= clip_bottom {
                     match marker {
@@ -896,7 +1095,7 @@ pub fn render_markdown(
                     } else {
                         fg
                     };
-                    draw_lines(ui, &lines, tx, y, body_lh, item_fg, muted, alpha, clip_top, clip_bottom, link_max_y, pointer_cursor);
+                    draw_lines(ui, &lines, tx, y, body_lh, item_fg, muted, alpha, clip_top, clip_bottom, link_max_y, pointer_cursor, None);
                 }
 
                 let next_is_list = matches!(blocks.get(bi + 1), Some(Block::ListItem { .. }));
@@ -908,6 +1107,9 @@ pub fn render_markdown(
                 let spans = parse_inline(text);
                 let lines = layout_spans(ui, &spans, qw, reg_font, bold_font, mono_font, body_px, false);
                 let bh = lines.len() as f32 * body_lh;
+                if let Some(sink) = collect.as_deref_mut() {
+                    record_selectable_lines(&lines, col_x + pad_left, y, body_lh, sink);
+                }
                 if y + bh >= clip_top && y <= clip_bottom {
                     {
                         let dl = ui.draw_list_mut();
@@ -930,6 +1132,7 @@ pub fn render_markdown(
                         clip_bottom,
                         link_max_y,
                         pointer_cursor,
+                        None,
                     );
                 }
                 y += bh + 10.0;
@@ -946,6 +1149,18 @@ pub fn render_markdown(
                     .ceil();
                 let bh = (hdr_h + text_h + pad * 2.0).max(38.0);
                 let br = Rect::new(col_x, y, col_w, bh);
+                if let Some(sink) = collect.as_deref_mut() {
+                    sink.extend(plain_text_lines(
+                        ui,
+                        code,
+                        mono_st.font,
+                        mono_st.size,
+                        mono_st.line_height,
+                        inner_w,
+                        col_x + pad,
+                        y + hdr_h + pad,
+                    ));
+                }
                 if br.y + br.h >= clip_top && br.y <= clip_bottom {
                     {
                         let dl = ui.draw_list_mut();
@@ -1028,6 +1243,30 @@ pub fn render_markdown(
                 }
                 let total_h = hdr_h + row_heights.iter().sum::<f32>();
                 let line_c = with_alpha(Color::rgba(44, 44, 44, 255), alpha);
+                if let Some(sink) = collect.as_deref_mut() {
+                    for (ci, lines) in hdr_lines.iter().enumerate() {
+                        record_selectable_lines(
+                            lines,
+                            col_x + ci as f32 * cw + cell_pad_x,
+                            y + cell_pad_y,
+                            tbl_lh,
+                            sink,
+                        );
+                    }
+                    let mut record_ry = y + hdr_h;
+                    for (ri, rl) in row_layouts.iter().enumerate() {
+                        for (ci, lines) in rl.iter().enumerate() {
+                            record_selectable_lines(
+                                lines,
+                                col_x + ci as f32 * cw + cell_pad_x,
+                                record_ry + cell_pad_y,
+                                tbl_lh,
+                                sink,
+                            );
+                        }
+                        record_ry += row_heights[ri];
+                    }
+                }
 
                 if y + total_h >= clip_top && y <= clip_bottom {
                     {
@@ -1052,6 +1291,7 @@ pub fn render_markdown(
                             clip_bottom,
                             link_max_y,
                             pointer_cursor,
+                            None,
                         );
                     }
                     let mut ry = y + hdr_h;
@@ -1075,6 +1315,7 @@ pub fn render_markdown(
                                 clip_bottom,
                                 link_max_y,
                                 pointer_cursor,
+                                None,
                             );
                         }
                         ry += rh;
