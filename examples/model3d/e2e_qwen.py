@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""E2E test: local Qwen (Pleiades) drives the Blackwall 3D engine via bw3d.
+"""E2E test: a local OpenAI-compatible Qwen server drives the Blackwall 3D engine via bw3d.
 
-The Pleiades server build has no OpenAI `tools` support (ChatRequest has no
-tools field), so this driver uses a text tool-call protocol: the model emits
-a fenced ```tool JSON block; the driver executes it with the bw3d CLI and
-returns the result as the next user message. This exercises exactly what the
-in-app model3d tool does (same engine, same checks) end-to-end with the model.
+This server build has no OpenAI `tools` support, so this driver uses a text
+tool-call protocol: the model emits a fenced ```tool JSON block; the driver
+executes it with the bw3d CLI and returns the result as the next user message.
+This exercises exactly what the in-app model3d tool does (same engine, same
+checks) end-to-end with the model.
 
 Usage: python e2e_qwen.py [--bw3d PATH] [--out DIR] [--tasks 1|2|3?]
 Server: http://127.0.0.1:8080/v1 (model auto-detected from /v1/models)

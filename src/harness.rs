@@ -166,17 +166,22 @@ fn parse_sse_chunk(data: &str) -> Option<ParsedSseChunk> {
         out.stream_error = Some(msg);
         return Some(out);
     }
-    // Pleiades reports backend generation failures in its stats field while
-    // still sending an HTTP-200 SSE chunk with an empty "stop" choice. Never
-    // mistake that for a successful blank answer.
-    if let Some(stats) = v.get("basalt_stats").and_then(Value::as_str) {
-        let stats = stats.trim();
-        if let Some(detail) = stats.strip_prefix("ERR ") {
-            out.stream_error = Some(format!(
-                "model backend error: {}; restart the provider server and try again",
-                detail.trim()
-            ));
-            return Some(out);
+    // Some gateways report a backend generation failure in a diagnostic string
+    // field while still sending an HTTP-200 SSE chunk with an empty "stop"
+    // choice. Detect the generic "ERR …" diagnostic convention without
+    // depending on any specific provider's field name.
+    if let Some(fields) = v.as_object() {
+        for (key, value) in fields {
+            if matches!(key.as_str(), "error" | "choices" | "usage" | "timings" | "model" | "id" | "object" | "created") {
+                continue;
+            }
+            if let Some(detail) = value.as_str().map(str::trim).and_then(|s| s.strip_prefix("ERR ")) {
+                out.stream_error = Some(format!(
+                    "model backend error: {}; restart the provider server and try again",
+                    detail.trim()
+                ));
+                return Some(out);
+            }
         }
     }
 
@@ -1707,7 +1712,7 @@ mod tests {
         let string_err = parse_sse_chunk(r#"{"error":"bad gateway"}"#).unwrap();
         assert_eq!(string_err.stream_error.as_deref(), Some("bad gateway"));
         let backend_err = parse_sse_chunk(
-            r#"{"basalt_stats":"ERR write GEN: The pipe is being closed. (os error 232)","choices":[{"delta":{},"finish_reason":"stop","index":0}]}"#,
+            r#"{"backend_diagnostics":"ERR write GEN: The pipe is being closed. (os error 232)","choices":[{"delta":{},"finish_reason":"stop","index":0}]}"#,
         )
         .unwrap();
         let backend_msg = backend_err.stream_error.as_deref().unwrap();
@@ -2937,11 +2942,11 @@ line two
     }
 
     #[test]
-    fn pleiades_backend_stats_failure_is_surfaced_without_a_retry_storm() {
+    fn provider_diagnostic_backend_failure_is_surfaced_without_a_retry_storm() {
         use std::net::TcpListener;
 
         let dir = std::env::temp_dir().join(format!(
-            "bw_basalt_error_e2e_{}",
+            "bw_backend_diag_error_e2e_{}",
             SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
         ));
         fs::create_dir_all(&dir).unwrap();
@@ -2950,12 +2955,12 @@ line two
         let server = std::thread::spawn(move || {
             let (mut s1, _) = listener.accept().unwrap();
             let (_h1, _b1) = mock_read_http(&mut s1);
-            // Exact failure shape from Pleiades after its generation backend
-            // closes its pipe: HTTP 200, stats error, empty stop choice.
+            // A gateway after its generation backend closes its pipe:
+            // HTTP 200, an ERR diagnostic field, and an empty stop choice.
             mock_sse_reply(
                 &mut s1,
                 &[json!({
-                    "basalt_stats":"ERR write GEN: The pipe is being closed. (os error 232)",
+                    "backend_diagnostics":"ERR write GEN: The pipe is being closed. (os error 232)",
                     "choices":[{"delta":{},"finish_reason":"stop","index":0}],
                     "model":"Qwen4-35B-A3B-NVFP4",
                     "object":"chat.completion.chunk"
@@ -3095,28 +3100,6 @@ line two
         for reason in [None, Some("stop"), Some("tool_calls"), Some("content_filter")] {
             assert!(!output_limit_reached(reason), "{reason:?}");
         }
-    }
-
-    #[test]
-    #[ignore]
-    fn live_pleiades_embedded_raw_tool_probe() {
-        let addr: std::net::SocketAddr = "127.0.0.1:8080".parse().unwrap();
-        let dir = std::env::temp_dir();
-        let req = mock_request(
-            addr,
-            &dir,
-            Some("low"),
-            vec![user_msg(
-                "Call the run_command tool once with the command `echo PLEIADES_RAW_OK`, then after the tool result reply with exactly the command output and nothing else.",
-            )],
-        );
-        let mut events = Vec::new();
-        let metrics = run_turn_with_metrics(req, |ev| events.push(ev));
-        println!("PLEIADES_PROBE metrics={metrics:?}");
-        println!("PLEIADES_PROBE events={events:?}");
-        assert_eq!(metrics.error, None);
-        assert!(metrics.tool_names.iter().any(|n| n == "run_command"), "{metrics:?}");
-        assert!(metrics.final_content.contains("PLEIADES_RAW_OK"), "{metrics:?}");
     }
 
     #[test]
