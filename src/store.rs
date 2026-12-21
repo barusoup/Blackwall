@@ -264,10 +264,14 @@ impl Store {
     }
 
     pub fn active_thread_mut(&mut self) -> Option<&mut Thread> {
-        let pid = self.active_project_id.as_deref()?;
-        let tid = self.active_thread_id.as_deref()?;
-        let p = self.projects.iter_mut().find(|p| p.id == pid)?;
-        p.threads.iter_mut().find(|t| t.id == tid)
+        let pid = self.active_project_id.clone()?;
+        let tid = self.active_thread_id.clone()?;
+        self.thread_mut(&pid, &tid)
+    }
+
+    pub fn thread_mut(&mut self, project_id: &str, thread_id: &str) -> Option<&mut Thread> {
+        let p = self.projects.iter_mut().find(|p| p.id == project_id)?;
+        p.threads.iter_mut().find(|t| t.id == thread_id)
     }
 
     pub fn active_thread(&self) -> Option<&Thread> {
@@ -283,5 +287,70 @@ impl Store {
                 return p.path.clone();
             }
         ".".into()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn thread(id: &str) -> Thread {
+        Thread {
+            id: id.into(),
+            title: id.into(),
+            created_at: 0,
+            provider_name: None,
+            model_id: None,
+            reasoning_level: None,
+            pinned: false,
+            unread_finished: false,
+            finished_at: 0,
+            messages: Vec::new(),
+            context_summary: None,
+            context_summary_covers: 0,
+        }
+    }
+
+    #[test]
+    fn thread_mut_targets_only_the_originating_project_and_thread() {
+        let mut store = Store {
+            projects: vec![
+                Project {
+                    id: "p1".into(),
+                    name: "P1".into(),
+                    path: ".".into(),
+                    expanded: true,
+                    pinned: false,
+                    threads: vec![thread("t1"), thread("t2")],
+                },
+                Project {
+                    id: "p2".into(),
+                    name: "P2".into(),
+                    path: ".".into(),
+                    expanded: true,
+                    pinned: false,
+                    threads: vec![thread("t3")],
+                },
+            ],
+            active_project_id: Some("p1".into()),
+            active_thread_id: Some("t2".into()),
+        };
+        store
+            .thread_mut("p1", "t1")
+            .unwrap()
+            .messages
+            .push(StoredMessage {
+                role: "assistant".into(),
+                content: "only thread one".into(),
+                reasoning: String::new(),
+                attachments: Vec::new(),
+                tool_events: Vec::new(),
+            });
+        assert_eq!(store.projects[0].threads[0].messages.len(), 1);
+        assert!(store.projects[0].threads[1].messages.is_empty(), "active/other thread untouched");
+        assert!(store.projects[1].threads[0].messages.is_empty(), "other project untouched");
+        // A deleted/stale origin is a harmless no-op rather than a redirect to
+        // whichever thread happens to be active now.
+        assert!(store.thread_mut("p1", "deleted").is_none());
     }
 }

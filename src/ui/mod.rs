@@ -65,8 +65,30 @@ type ModelRow = (usize, String, Option<ModelBrand>, bool);
 
 #[derive(Default)]
 struct SharedStream {
-    events: Vec<StreamEvent>,
-    running: bool,
+    events: Vec<TurnEvent>,
+}
+
+struct TurnEvent {
+    turn_id: u64,
+    event: StreamEvent,
+}
+
+/// One independent in-flight turn, owned by exactly one thread. Events,
+/// cancellation, status and streaming buffers never mix between turns.
+struct TurnState {
+    project_id: String,
+    thread_id: String,
+    cancel: Arc<AtomicBool>,
+    status_text: String,
+    pending_content: String,
+    pending_reasoning: String,
+    reasoning_reset_after_tool: bool,
+    last_flush: Instant,
+    stream_cps_ewma: f32,
+    force_flush: bool,
+    pending_finalize: Option<usize>,
+    pending_error: Option<String>,
+    finished: bool,
 }
 
 /// A block of pre-final working narration that is smoothly fading/collapsing
@@ -193,7 +215,8 @@ pub struct BlackwallApp {
     confirm_delete_t: f32,
     context_menu: Option<ContextMenu>,
     context_menu_t: f32,
-    streaming_thread: Option<(String, String)>,
+    turns: HashMap<u64, TurnState>,
+    next_turn_id: u64,
     expanded_working: HashSet<usize>,
     work_expand_t: HashMap<usize, (bool, Instant, f32, f32)>,
     builtin_dl_frac: f32,
@@ -208,12 +231,7 @@ pub struct BlackwallApp {
     chat_sb_dragging: bool,
     chat_sb_drag_offset: f32,
     chat_autoscroll: AutoScroll,
-    pending_content: String,
-    pending_reasoning: String,
     retracting_interim: HashMap<String, RetractingInterim>,
-    reasoning_reset_after_tool: bool,
-    last_flush: Instant,
-    stream_cps_ewma: f32,
     composer_text: String,
     composer_focused: bool,
     /// True when the most recent pointer focus landed in the chat/main pane
@@ -251,7 +269,6 @@ pub struct BlackwallApp {
     status_text: String,
     stream: Arc<Mutex<SharedStream>>,
     pending_models: PendingModels,
-    cancel: Arc<AtomicBool>,
     last_frame: Instant,
     pulse_phase: f32,
     mcp_manager: Arc<crate::mcp::McpManager>,
@@ -343,7 +360,8 @@ impl BlackwallApp {
             confirm_delete_t: 0.0,
             context_menu: None,
             context_menu_t: 0.0,
-            streaming_thread: None,
+            turns: HashMap::new(),
+            next_turn_id: 1,
             expanded_working: HashSet::new(),
             work_expand_t: HashMap::new(),
             builtin_dl_frac: 0.0,
@@ -358,12 +376,7 @@ impl BlackwallApp {
             chat_sb_dragging: false,
             chat_sb_drag_offset: 0.0,
             chat_autoscroll: AutoScroll::default(),
-            pending_content: String::new(),
-            pending_reasoning: String::new(),
             retracting_interim: HashMap::new(),
-            reasoning_reset_after_tool: false,
-            last_flush: Instant::now(),
-            stream_cps_ewma: 0.0,
             composer_text: String::new(),
             composer_focused: true,
             main_pane_focused: false,
@@ -393,7 +406,6 @@ impl BlackwallApp {
             status_text: String::new(),
             stream: Arc::new(Mutex::new(SharedStream::default())),
             pending_models: Arc::new(Mutex::new(Vec::new())),
-            cancel: Arc::new(AtomicBool::new(false)),
             last_frame: Instant::now(),
             pulse_phase: 0.0,
             mcp_manager: Arc::clone(&mcp_manager),
@@ -520,174 +532,259 @@ impl BlackwallApp {
         }
     }
 
+    fn active_turn(&self) -> Option<&TurnState> {
+        let pid = self.store.active_project_id.as_deref()?;
+        let tid = self.store.active_thread_id.as_deref()?;
+        self.turns
+            .values()
+            .find(|t| !t.finished && t.project_id == pid && t.thread_id == tid)
+    }
+
     fn is_streaming(&self) -> bool {
-        self.stream.lock().map(|s| s.running).unwrap_or(false)
+        self.active_turn().is_some()
+    }
+
+    fn any_streaming(&self) -> bool {
+        self.turns.values().any(|t| !t.finished)
+    }
+
+    fn is_thread_streaming(&self, project_id: &str, thread_id: &str) -> bool {
+        self.turns
+            .values()
+            .any(|t| !t.finished && t.project_id == project_id && t.thread_id == thread_id)
+    }
+
+    fn active_status(&self) -> &str {
+        self.active_turn().map(|t| t.status_text.as_str()).unwrap_or("")
     }
 
     fn drain_stream(&mut self) -> bool {
         let mut events = Vec::new();
-        if let Ok(mut s) = self.stream.lock()
-            && !s.events.is_empty() {
-                events.append(&mut s.events);
-            }
+        if let Ok(mut inbox) = self.stream.lock()
+            && !inbox.events.is_empty()
+        {
+            events.append(&mut inbox.events);
+        }
+        let now = Instant::now();
         let mut dirty = false;
-        let mut force_flush = false;
-        let mut new_chars = 0usize;
-        let mut finalize_reply: Option<(String, usize)> = None;
-        for ev in events {
-            match ev {
-                StreamEvent::Status(msg) => self.status_text = msg,
+
+        // Route every event to the exact turn/thread that produced it, even
+        // when the user is currently viewing or generating in another thread.
+        for TurnEvent { turn_id, event } in events {
+            let Some(turn) = self.turns.get_mut(&turn_id) else {
+                continue;
+            };
+            let pid = turn.project_id.clone();
+            let tid = turn.thread_id.clone();
+            let is_active = self.store.active_project_id.as_deref() == Some(pid.as_str())
+                && self.store.active_thread_id.as_deref() == Some(tid.as_str());
+            let mut new_chars = 0usize;
+            match event {
+                StreamEvent::Status(msg) => {
+                    if is_active {
+                        self.status_text = msg.clone();
+                    }
+                    turn.status_text = msg;
+                }
                 StreamEvent::ReasoningDelta(d) => {
-                    if self.reasoning_reset_after_tool {
-                        self.pending_reasoning.clear();
-                        if let Some(t) = self.store.active_thread_mut()
+                    if turn.reasoning_reset_after_tool {
+                        turn.pending_reasoning.clear();
+                        if let Some(t) = self.store.thread_mut(&pid, &tid)
                             && let Some(last) = t.messages.last_mut()
-                                && last.role == "assistant" {
-                                    last.reasoning.clear();
-                                }
-                        self.reasoning_reset_after_tool = false;
+                            && last.role == "assistant"
+                        {
+                            last.reasoning.clear();
+                        }
+                        turn.reasoning_reset_after_tool = false;
                     }
                     new_chars += d.len();
-                    self.pending_reasoning.push_str(&d);
-                    self.status_text = "Thinking".into();
+                    turn.pending_reasoning.push_str(&d);
+                    turn.status_text = "Thinking".into();
+                    if is_active {
+                        self.status_text = "Thinking".into();
+                    }
                 }
                 StreamEvent::ContentDelta(d) => {
                     new_chars += d.len();
-                    self.pending_content.push_str(&d);
-                    self.status_text = "Writing".into();
+                    turn.pending_content.push_str(&d);
+                    turn.status_text = "Writing".into();
+                    if is_active {
+                        self.status_text = "Writing".into();
+                    }
                 }
                 StreamEvent::ToolEvent(info) => {
-                    if let Some(t) = self.store.active_thread_mut()
+                    if let Some(t) = self.store.thread_mut(&pid, &tid)
                         && let Some(last) = t.messages.last_mut()
-                            && last.role == "assistant" {
-                                last.tool_events.push(info.clone());
-                            }
-                    self.status_text = info;
-                    self.reasoning_reset_after_tool = true;
+                        && last.role == "assistant"
+                    {
+                        last.tool_events.push(info.clone());
+                    }
+                    turn.status_text = info.clone();
+                    if is_active {
+                        self.status_text = info;
+                    }
+                    turn.reasoning_reset_after_tool = true;
                 }
                 StreamEvent::ContextCompacted {
                     summary,
                     covered_history,
-                    ..
                 } => {
-                    if let Some((spid, stid)) = self.streaming_thread.clone()
-                        && self.store.set_context_summary(
-                            &spid,
-                            &stid,
-                            summary,
-                            covered_history,
-                        )
-                    {
+                    if self.store.set_context_summary(&pid, &tid, summary, covered_history) {
                         dirty = true;
                     }
-                    self.status_text = "Context compacted".into();
+                    turn.status_text = "Context compacted".into();
+                    if is_active {
+                        self.status_text = "Context compacted".into();
+                    }
                 }
                 StreamEvent::FinalizeAssistantReply { obsolete_prefix_bytes } => {
-                    if let Some((_, stid)) = self.streaming_thread.as_ref() {
-                        finalize_reply = Some((stid.clone(), obsolete_prefix_bytes));
-                    }
-                    force_flush = true;
+                    turn.pending_finalize = Some(obsolete_prefix_bytes);
+                    turn.force_flush = true;
                 }
                 StreamEvent::Done => {
-                    self.status_text.clear();
-                    force_flush = true;
-                    dirty = true;
-                    if let Some((spid, stid)) = self.streaming_thread.take() {
-                        let viewing = self.store.active_thread_id.as_deref() == Some(stid.as_str());
-                        self.store.mark_thread_finished(&spid, &stid, viewing);
+                    turn.force_flush = true;
+                    turn.finished = true;
+                    turn.status_text.clear();
+                    if is_active {
+                        self.status_text.clear();
                     }
+                    let viewing = self.store.active_project_id.as_deref() == Some(pid.as_str())
+                        && self.store.active_thread_id.as_deref() == Some(tid.as_str());
+                    self.store.mark_thread_finished(&pid, &tid, viewing);
+                    dirty = true;
                 }
                 StreamEvent::Error(e) => {
-                    self.status_text.clear();
-                    force_flush = true;
-                    self.streaming_thread = None;
-                    if let Some(t) = self.store.active_thread_mut() {
+                    turn.force_flush = true;
+                    turn.finished = true;
+                    turn.status_text.clear();
+                    turn.pending_error = Some(e);
+                    if is_active {
+                        self.status_text.clear();
+                    }
+                    dirty = true;
+                }
+            }
+            if new_chars > 0 {
+                let elapsed = now.duration_since(turn.last_flush).as_secs_f32();
+                if elapsed > 0.001 {
+                    let inst_cps = new_chars as f32 / elapsed;
+                    turn.stream_cps_ewma = if turn.stream_cps_ewma <= 1.0 {
+                        inst_cps
+                    } else {
+                        turn.stream_cps_ewma * 0.75 + inst_cps * 0.25
+                    };
+                }
+            }
+        }
+
+        // Flush each turn's own pending buffers (adaptive batching per turn).
+        let turn_ids: Vec<u64> = self.turns.keys().copied().collect();
+        for id in turn_ids {
+            let Some(turn) = self.turns.get_mut(&id) else {
+                continue;
+            };
+            let elapsed = now.duration_since(turn.last_flush).as_secs_f32();
+            let flush_interval = if turn.stream_cps_ewma > 250.0 {
+                0.055
+            } else if turn.stream_cps_ewma > 80.0 {
+                0.036
+            } else {
+                0.022
+            };
+            let has_pending = !turn.pending_content.is_empty() || !turn.pending_reasoning.is_empty();
+            if has_pending && (turn.force_flush || elapsed >= flush_interval) {
+                let r_chunk = std::mem::take(&mut turn.pending_reasoning);
+                let c_chunk = std::mem::take(&mut turn.pending_content);
+                let mut animate_asst_key: Option<String> = None;
+                if let Some(t) = self.store.thread_mut(&turn.project_id, &turn.thread_id) {
+                    if t.messages.last().map(|m| m.role.as_str()) != Some("assistant") {
                         t.messages.push(StoredMessage {
-                            role: "error".into(),
-                            content: e,
+                            role: "assistant".into(),
+                            content: String::new(),
                             reasoning: String::new(),
                             attachments: Vec::new(),
                             tool_events: Vec::new(),
                         });
                     }
-                    dirty = true;
-                }
-            }
-        }
-
-        let now = Instant::now();
-        let elapsed = now.duration_since(self.last_flush).as_secs_f32();
-        if new_chars > 0 && elapsed > 0.001 {
-            let inst_cps = new_chars as f32 / elapsed;
-            self.stream_cps_ewma = if self.stream_cps_ewma <= 1.0 {
-                inst_cps
-            } else {
-                self.stream_cps_ewma * 0.75 + inst_cps * 0.25
-            };
-        }
-
-        // Adaptive batching: faster decode models flush larger blocks at slightly slower intervals
-        let flush_interval = if self.stream_cps_ewma > 250.0 {
-            0.055
-        } else if self.stream_cps_ewma > 80.0 {
-            0.036
-        } else {
-            0.022
-        };
-
-        let has_pending = !self.pending_content.is_empty() || !self.pending_reasoning.is_empty();
-        if has_pending && (force_flush || elapsed >= flush_interval) {
-            let r_chunk = std::mem::take(&mut self.pending_reasoning);
-            let c_chunk = std::mem::take(&mut self.pending_content);
-            let mut animate_asst_key: Option<String> = None;
-            let active_tid = self.store.active_thread_id.clone().unwrap_or_default();
-            if let Some(t) = self.store.active_thread_mut() {
-                if t.messages.last().map(|m| m.role.as_str()) != Some("assistant") {
-                    t.messages.push(StoredMessage {
-                        role: "assistant".into(),
-                        content: String::new(),
-                        reasoning: String::new(),
-                        attachments: Vec::new(),
-                        tool_events: Vec::new(),
-                    });
-                }
-                let asst_idx = t.messages.len().saturating_sub(1);
-                if let Some(last) = t.messages.last_mut() {
-                    if !r_chunk.is_empty() {
-                        last.reasoning.push_str(&r_chunk);
-                    }
-                    if !c_chunk.is_empty() {
-                        if last.content.is_empty() {
-                            animate_asst_key = Some(format!("{active_tid}:{asst_idx}"));
+                    let asst_idx = t.messages.len().saturating_sub(1);
+                    if let Some(last) = t.messages.last_mut() {
+                        if !r_chunk.is_empty() {
+                            last.reasoning.push_str(&r_chunk);
                         }
-                        last.content.push_str(&c_chunk);
+                        if !c_chunk.is_empty() {
+                            if last.content.is_empty() {
+                                animate_asst_key =
+                                    Some(format!("{}:{asst_idx}", turn.thread_id));
+                            }
+                            last.content.push_str(&c_chunk);
+                        }
                     }
                 }
+                if let Some(k) = animate_asst_key {
+                    self.msg_appear.insert(k, now);
+                }
+                turn.last_flush = now;
             }
-            if let Some(k) = animate_asst_key {
-                self.msg_appear.insert(k, now);
-            }
-            self.last_flush = now;
         }
 
-        if let Some((stid, obsolete)) = finalize_reply {
-            self.finalize_assistant_reply(&stid, obsolete, now);
-            dirty = true;
+        // Final-reply retraction happens after the originating turn's final
+        // buffered content is committed, on its own thread and index.
+        let finalize_jobs: Vec<(String, String, usize)> = self
+            .turns
+            .values_mut()
+            .filter_map(|t| {
+                t.pending_finalize
+                    .take()
+                    .map(|n| (t.project_id.clone(), t.thread_id.clone(), n))
+            })
+            .collect();
+        for (pid, tid, obsolete) in finalize_jobs {
+            if self.finalize_assistant_reply(&pid, &tid, obsolete, now) {
+                dirty = true;
+            }
         }
+        // Errors are appended after any partial streamed content was flushed.
+        let error_jobs: Vec<(String, String, String)> = self
+            .turns
+            .values_mut()
+            .filter_map(|t| {
+                t.pending_error
+                    .take()
+                    .map(|e| (t.project_id.clone(), t.thread_id.clone(), e))
+            })
+            .collect();
+        for (pid, tid, error) in error_jobs {
+            if let Some(t) = self.store.thread_mut(&pid, &tid) {
+                t.messages.push(StoredMessage {
+                    role: "error".into(),
+                    content: error,
+                    reasoning: String::new(),
+                    attachments: Vec::new(),
+                    tool_events: Vec::new(),
+                });
+                dirty = true;
+            }
+        }
+        self.turns.retain(|_, t| !t.finished);
 
         if dirty {
-            self.stream_cps_ewma = 0.0;
             let _ = self.store.save();
         }
-        has_pending
+        self.any_streaming()
     }
 
     /// Commit only the final reply of a turn to the stored assistant message.
     /// Earlier working narration is moved into a transient ghost that fades and
     /// collapses smoothly in the chat UI instead of remaining in the transcript.
-    fn finalize_assistant_reply(&mut self, thread_id: &str, obsolete_prefix_bytes: usize, now: Instant) {
-        let Some(t) = self.store.active_thread_mut().filter(|t| t.id == thread_id) else {
-            return;
+    fn finalize_assistant_reply(
+        &mut self,
+        project_id: &str,
+        thread_id: &str,
+        obsolete_prefix_bytes: usize,
+        now: Instant,
+    ) -> bool {
+        let Some(t) = self.store.thread_mut(project_id, thread_id) else {
+            return false;
         };
         let Some((mi, last)) = t
             .messages
@@ -696,13 +793,13 @@ impl BlackwallApp {
             .rev()
             .find(|(_, m)| m.role == "assistant")
         else {
-            return;
+            return false;
         };
         let combined = std::mem::take(&mut last.content);
         let Some((interim, final_reply)) = split_retracted_reply(&combined, obsolete_prefix_bytes)
         else {
             last.content = combined;
-            return;
+            return false;
         };
         last.content = final_reply;
         if !interim.is_empty() {
@@ -714,6 +811,7 @@ impl BlackwallApp {
                 },
             );
         }
+        true
     }
 
     fn strip_thinking_header(s: &str) -> &str {
@@ -804,8 +902,8 @@ impl BlackwallApp {
     }
 
     fn submit_prompt(&mut self, cx: &mut AppContext<'_>) {
-        if self.is_streaming() {
-            self.cancel.store(true, Ordering::SeqCst);
+        if let Some(turn) = self.active_turn() {
+            turn.cancel.store(true, Ordering::SeqCst);
             return;
         }
         let text = self.composer_text.trim().to_string();
@@ -895,7 +993,6 @@ impl BlackwallApp {
             });
         }
         let active_pid = self.store.active_project_id.clone().unwrap_or_default();
-        self.streaming_thread = Some((active_pid.clone(), active_tid.clone()));
         let _ = self.store.clear_unread(&active_pid, &active_tid);
         if let Some(k) = user_anim_key {
             self.msg_appear.insert(k, Instant::now());
@@ -945,9 +1042,10 @@ impl BlackwallApp {
         (all.into_iter().skip(covers).collect(), summary, covers)
     }
 
-    /// Persist the store and run one turn for the active thread in the
-    /// background. Callers set `streaming_thread` and push any new messages
-    /// first (submit does; update-resume does too).
+    /// Persist the store and start one independent turn for the active
+    /// thread. Each turn gets its own event stream, cancellation token and
+    /// streaming buffers, so turns in other threads run concurrently and never
+    /// write into one another.
     fn spawn_turn(
         &mut self,
         cx: &mut AppContext<'_>,
@@ -956,17 +1054,36 @@ impl BlackwallApp {
         reasoning_level: Option<String>,
         modalities: ModelModalities,
     ) {
+        let project_id = self.store.active_project_id.clone().unwrap_or_default();
+        let thread_id = self.store.active_thread_id.clone().unwrap_or_default();
         let (history, context_summary, context_summary_covers) =
             Self::thread_context(self.store.active_thread());
         let project_dir = self.store.active_project_path();
         let _ = self.store.save();
-        self.cancel.store(false, Ordering::SeqCst);
-        if let Ok(mut s) = self.stream.lock() {
-            s.running = true;
-            s.events.clear();
-        }
+
+        let turn_id = self.next_turn_id;
+        self.next_turn_id = self.next_turn_id.wrapping_add(1).max(1);
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.turns.insert(
+            turn_id,
+            TurnState {
+                project_id,
+                thread_id,
+                cancel: Arc::clone(&cancel),
+                status_text: String::new(),
+                pending_content: String::new(),
+                pending_reasoning: String::new(),
+                reasoning_reset_after_tool: false,
+                last_flush: Instant::now(),
+                stream_cps_ewma: 0.0,
+                force_flush: false,
+                pending_finalize: None,
+                pending_error: None,
+                finished: false,
+            },
+        );
+
         let stream_arc = Arc::clone(&self.stream);
-        let cancel = Arc::clone(&self.cancel);
         let waker = cx.waker();
         let skills_dirs = self.config.skills_dirs.clone();
         let mcp_manager = Arc::clone(&self.mcp_manager);
@@ -987,18 +1104,12 @@ impl BlackwallApp {
                     cancel,
                 },
                 |ev| {
-                    if let Ok(mut s) = stream_arc.lock() {
-                        if matches!(ev, StreamEvent::Done | StreamEvent::Error(_)) {
-                            s.running = false;
-                        }
-                        s.events.push(ev);
+                    if let Ok(mut inbox) = stream_arc.lock() {
+                        inbox.events.push(TurnEvent { turn_id, event: ev });
                     }
                     waker.wake();
                 },
             );
-            if let Ok(mut s) = stream_arc.lock() {
-                s.running = false;
-            }
             waker.wake();
         });
     }
@@ -1104,7 +1215,6 @@ impl BlackwallApp {
             .find(|m| m.id == model_id)
             .map(|m| m.effective_modalities())
             .unwrap_or_else(ModelModalities::text_only);
-        self.streaming_thread = Some((rpid.clone(), rtid.clone()));
         self.chat_follow_bottom = true;
         self.spawn_turn(cx, provider, model_id, reasoning_level, modalities);
     }
@@ -1125,12 +1235,22 @@ impl BlackwallApp {
         let Some(version) = staged_version else {
             return;
         };
+        let resume = self
+            .active_turn()
+            .map(|t| (t.project_id.clone(), t.thread_id.clone()));
+        // An update relaunch can only auto-resume the one active turn. Never
+        // interrupt background turns running in other threads; apply once they
+        // have finished and their results are safely stored.
+        let background_running = self.turns.values().any(|turn| {
+            !turn.finished
+                && !resume
+                    .as_ref()
+                    .is_some_and(|(pid, tid)| turn.project_id == *pid && turn.thread_id == *tid)
+        });
+        if background_running {
+            return;
+        }
         self.update_apply_tried = true;
-        let resume = if self.is_streaming() {
-            self.streaming_thread.clone()
-        } else {
-            None
-        };
         let handoff = crate::updater::Handoff {
             version,
             active_project_id: self.store.active_project_id.clone(),
@@ -1147,7 +1267,9 @@ impl BlackwallApp {
             return;
         }
         let _ = self.store.save();
-        self.cancel.store(true, Ordering::SeqCst);
+        for turn in self.turns.values() {
+            turn.cancel.store(true, Ordering::SeqCst);
+        }
         if crate::updater::apply_staged_update().is_ok() {
             // process::exit skips Drop (builtin/lifecycle shutdown): the new
             // process reuses healthy local servers, so nothing to tear down.
@@ -1238,9 +1360,9 @@ impl UiApp for BlackwallApp {
             }
         }
 
-        let has_pending_stream = self.drain_stream();
-        let streaming = self.is_streaming() || has_pending_stream;
-        if streaming {
+        self.drain_stream();
+        let streaming = self.is_streaming();
+        if self.any_streaming() {
             self.pulse_phase += dt * 4.5;
             animating = true;
         }
@@ -1338,7 +1460,7 @@ impl UiApp for BlackwallApp {
         }
 
         // Advance shimmer phase whenever any thread is actively generating
-        if self.streaming_thread.is_some() {
+        if self.any_streaming() {
             animating = true;
         }
 
@@ -1867,11 +1989,7 @@ impl UiApp for BlackwallApp {
                                                 },
                                             });
                                         }
-                                let is_streaming_here = self
-                                    .streaming_thread
-                                    .as_ref()
-                                    .map(|(sp, st)| sp == &pid && st == &tid)
-                                    .unwrap_or(false);
+                                let is_streaming_here = self.is_thread_streaming(&pid, &tid);
                                 {
                                     let dl = ui.draw_list_mut();
                                     let bg = if is_active {
@@ -2330,7 +2448,11 @@ impl UiApp for BlackwallApp {
 
             let mut toggle_think: Option<usize> = None;
             let mut toggle_work: Option<usize> = None;
-            let active_status = self.status_text.clone();
+            let active_status = if self.active_turn().is_some() {
+                self.active_status().to_string()
+            } else {
+                self.status_text.clone()
+            };
             let pulse_a = 0.58 + 0.42 * self.pulse_phase.sin();
             let mut measured_total_h = 0.0f32;
             if let Some(t) = self.store.active_thread() {
@@ -5480,8 +5602,20 @@ impl UiApp for BlackwallApp {
             if delete_hit.clicked {
                 if let Some(cd) = self.confirm_delete.take() {
                     match cd {
-                        ConfirmDelete::Project { id, .. } => self.store.delete_project(&id),
+                        ConfirmDelete::Project { id, .. } => {
+                            for turn in self.turns.values() {
+                                if turn.project_id == id {
+                                    turn.cancel.store(true, Ordering::SeqCst);
+                                }
+                            }
+                            self.store.delete_project(&id);
+                        }
                         ConfirmDelete::Thread { pid, tid, title } => {
+                            for turn in self.turns.values() {
+                                if turn.project_id == pid && turn.thread_id == tid {
+                                    turn.cancel.store(true, Ordering::SeqCst);
+                                }
+                            }
                             let pinned = self
                                 .store
                                 .projects
