@@ -166,6 +166,19 @@ fn parse_sse_chunk(data: &str) -> Option<ParsedSseChunk> {
         out.stream_error = Some(msg);
         return Some(out);
     }
+    // Pleiades reports backend generation failures in its stats field while
+    // still sending an HTTP-200 SSE chunk with an empty "stop" choice. Never
+    // mistake that for a successful blank answer.
+    if let Some(stats) = v.get("basalt_stats").and_then(Value::as_str) {
+        let stats = stats.trim();
+        if let Some(detail) = stats.strip_prefix("ERR ") {
+            out.stream_error = Some(format!(
+                "model backend error: {}; restart the provider server and try again",
+                detail.trim()
+            ));
+            return Some(out);
+        }
+    }
 
     let usage_obj = v.get("usage");
     let timings_obj = v.get("timings");
@@ -1229,8 +1242,22 @@ pub fn run_turn_with_metrics(req: RunRequest, mut on_event: impl FnMut(StreamEve
         let truncated_tool_call =
             (limit_reached && !pending_calls.is_empty()) || raw_tool_malformed;
         let empty_finish = emitted_visible_text.trim().is_empty();
+        let had_reasoning = !assistant_reasoning.is_empty();
 
         if pending_calls.is_empty() || (limit_reached && !pending_calls.is_empty()) {
+            // A completely silent completion (no prose, reasoning, or calls)
+            // is a provider/backend failure, not something to nudge eight
+            // times. Surface it once with the real reason and leave the thread
+            // immediately usable for the next prompt.
+            if empty_finish && !had_reasoning && !limit_reached && !raw_tool_malformed {
+                let reason = finish_reason.as_deref().unwrap_or("none");
+                let msg = format!(
+                    "provider returned an empty response with no content, reasoning, or tool calls (finish_reason: {reason})"
+                );
+                metrics.error = Some(msg.clone());
+                on_event(StreamEvent::Error(msg));
+                return metrics;
+            }
             if limit_reached || empty_finish || raw_tool_malformed {
                 if output_limit_recoveries >= MAX_OUTPUT_LIMIT_RECOVERIES {
                     let msg = if limit_reached {
@@ -1251,7 +1278,6 @@ pub fn run_turn_with_metrics(req: RunRequest, mut on_event: impl FnMut(StreamEve
                 // budget on more hidden reasoning.
                 downgrade_reasoning = true;
                 let content_partial = !emitted_visible_text.trim().is_empty();
-                let had_reasoning = !assistant_reasoning.is_empty();
                 if truncated_tool_call {
                     // Narration emitted before the incomplete tool call is not
                     // a final answer. Preserve it on screen as pre-tool work
@@ -1680,6 +1706,13 @@ mod tests {
         assert_eq!(err.stream_error.as_deref(), Some("Upstream overloaded"));
         let string_err = parse_sse_chunk(r#"{"error":"bad gateway"}"#).unwrap();
         assert_eq!(string_err.stream_error.as_deref(), Some("bad gateway"));
+        let backend_err = parse_sse_chunk(
+            r#"{"basalt_stats":"ERR write GEN: The pipe is being closed. (os error 232)","choices":[{"delta":{},"finish_reason":"stop","index":0}]}"#,
+        )
+        .unwrap();
+        let backend_msg = backend_err.stream_error.as_deref().unwrap();
+        assert!(backend_msg.contains("write GEN: The pipe is being closed"), "{backend_msg}");
+        assert!(backend_msg.contains("restart the provider server"), "{backend_msg}");
         let ok_with_null = parse_sse_chunk(r#"{"error":null,"choices":[{"delta":{"content":"Hi"}}]}"#).unwrap();
         assert!(ok_with_null.stream_error.is_none());
         assert_eq!(ok_with_null.content_delta.as_deref(), Some("Hi"));
@@ -2899,6 +2932,99 @@ line two
         assert_eq!(metrics.error.as_deref(), Some("provider error: Upstream overloaded, try again"));
         assert!(events.iter().any(|ev| matches!(ev, StreamEvent::Error(e) if e.contains("Upstream overloaded"))));
         assert!(!events.iter().any(|ev| matches!(ev, StreamEvent::Done)));
+        server.join().unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pleiades_backend_stats_failure_is_surfaced_without_a_retry_storm() {
+        use std::net::TcpListener;
+
+        let dir = std::env::temp_dir().join(format!(
+            "bw_basalt_error_e2e_{}",
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut s1, _) = listener.accept().unwrap();
+            let (_h1, _b1) = mock_read_http(&mut s1);
+            // Exact failure shape from Pleiades after its generation backend
+            // closes its pipe: HTTP 200, stats error, empty stop choice.
+            mock_sse_reply(
+                &mut s1,
+                &[json!({
+                    "basalt_stats":"ERR write GEN: The pipe is being closed. (os error 232)",
+                    "choices":[{"delta":{},"finish_reason":"stop","index":0}],
+                    "model":"Qwen4-35B-A3B-NVFP4",
+                    "object":"chat.completion.chunk"
+                })],
+            );
+            // No second request is accepted: the harness must not nudge this.
+        });
+
+        let req = mock_request(addr, &dir, Some("xhigh"), vec![user_msg("Try again there")]);
+        let mut events = Vec::new();
+        let metrics = run_turn_with_metrics(req, |ev| events.push(ev));
+        assert_eq!(metrics.steps, 0);
+        let error = metrics.error.expect("backend error surfaced");
+        assert!(error.contains("model backend error: write GEN: The pipe is being closed"), "{error}");
+        assert!(error.contains("restart the provider server and try again"), "{error}");
+        assert!(events.iter().any(|ev| matches!(ev, StreamEvent::Error(e) if e == &error)));
+        assert!(!events.iter().any(|ev| matches!(ev, StreamEvent::Done)));
+        assert!(!events.iter().any(|ev| matches!(ev, StreamEvent::Status(s) if s.contains("continuing") || s.contains("retrying"))));
+        server.join().unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn completely_empty_reply_fails_once_and_the_next_prompt_still_works() {
+        use std::net::TcpListener;
+
+        let dir = std::env::temp_dir().join(format!(
+            "bw_blank_once_e2e_{}",
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut s1, _) = listener.accept().unwrap();
+            let (_h1, _b1) = mock_read_http(&mut s1);
+            // A truly silent completion: no prose, no reasoning, no calls.
+            mock_sse_reply(&mut s1, &[json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]})]);
+            // The very next user prompt is a new turn and must reach the model
+            // normally, without inheriting any in-flight or recovery state.
+            let (mut s2, _) = listener.accept().unwrap();
+            let (_h2, _b2) = mock_read_http(&mut s2);
+            mock_sse_reply(
+                &mut s2,
+                &[
+                    json!({"choices":[{"index":0,"delta":{"content":"Second prompt works."}}]}),
+                    json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}),
+                ],
+            );
+        });
+
+        let req = mock_request(addr, &dir, Some("xhigh"), vec![user_msg("First prompt")]);
+        let mut first_events = Vec::new();
+        let first = run_turn_with_metrics(req, |ev| first_events.push(ev));
+        assert_eq!(first.steps, 1, "a silent response is a provider failure, not eight retries");
+        let err = first.error.expect("blank provider response must fail clearly");
+        assert!(err.contains("empty response with no content, reasoning, or tool calls"), "{err}");
+        assert!(err.contains("finish_reason: stop"), "{err}");
+        assert_eq!(first_events.iter().filter(|ev| matches!(ev, StreamEvent::Error(_))).count(), 1);
+        assert!(!first_events.iter().any(|ev| matches!(ev, StreamEvent::Status(s) if s.contains("Empty reply") || s.contains("continuing") || s.contains("retrying"))));
+        assert!(!first_events.iter().any(|ev| matches!(ev, StreamEvent::Done)));
+
+        let second_req = mock_request(addr, &dir, Some("xhigh"), vec![user_msg("Second prompt")]);
+        let mut second_events = Vec::new();
+        let second = run_turn_with_metrics(second_req, |ev| second_events.push(ev));
+        assert_eq!(second.error, None, "{second_events:?}");
+        assert_eq!(second.steps, 1);
+        assert_eq!(second.final_content, "Second prompt works.");
+        assert!(second_events.iter().any(|ev| matches!(ev, StreamEvent::Done)));
         server.join().unwrap();
         let _ = fs::remove_dir_all(&dir);
     }
