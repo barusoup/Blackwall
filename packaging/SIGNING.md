@@ -18,7 +18,7 @@ Self-signed certificates do not help: Windows does not trust them on other machi
 
 ## Releasing signed builds
 
-The release workflow now **refuses to publish unsigned assets**. `packaging/build-installer.ps1` signs both `blackwall.exe` (including the portable/auto-update asset) and `Blackwall-<version>-Setup.exe` with SHA-256 plus an RFC3161 timestamp, and verifies each signature.
+When signing secrets are configured, `packaging/build-installer.ps1` signs both `blackwall.exe` (including the portable/auto-update asset) and `Blackwall-<version>-Setup.exe` with SHA-256 plus an RFC3161 timestamp, and verifies each signature. Without signing credentials the workflow warns and publishes unsigned assets; a maintainer can set `BLACKWALL_REQUIRE_SIGNING=1` locally or in the workflow to make unsigned builds fail instead.
 
 For a PFX-backed OV certificate, add two GitHub Actions repository secrets:
 

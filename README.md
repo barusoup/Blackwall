@@ -40,7 +40,7 @@ Set `BLACKWALL_NO_UPDATE=1` to turn updates off. Debug builds never update.
 
 Version numbers are `major.minor.hotfix` (for example `0.1.0`). A release carries `blackwall-windows-x64.exe` plus a `.sha256` file with its checksum.
 
-Release binaries must be Authenticode-signed with a trusted code-signing certificate. The release workflow refuses to publish unsigned assets; see [packaging/SIGNING.md](packaging/SIGNING.md) for certificate options, GitHub secrets, and Microsoft Defender false-positive submission.
+Release binaries should be Authenticode-signed with a trusted code-signing certificate to avoid Windows Defender/SmartScreen false positives. The release workflow signs automatically when signing secrets are configured and otherwise warns and publishes unsigned assets; see [packaging/SIGNING.md](packaging/SIGNING.md) for certificate options, GitHub secrets, and Microsoft Defender false-positive submission.
 
 ## Install
 
