@@ -543,6 +543,15 @@ pub fn run_turn(req: RunRequest, on_event: impl FnMut(StreamEvent)) {
     let _ = run_turn_with_metrics(req, on_event);
 }
 
+fn output_limit_reached(reason: Option<&str>) -> bool {
+    reason.is_some_and(|r| {
+        matches!(
+            r.trim().to_ascii_lowercase().as_str(),
+            "length" | "max_tokens" | "max_output_tokens" | "token_limit"
+        )
+    })
+}
+
 pub fn run_turn_with_metrics(req: RunRequest, mut on_event: impl FnMut(StreamEvent)) -> TurnMetrics {
     let mut metrics = TurnMetrics::default();
     let modalities = request_modalities(&req);
@@ -609,6 +618,15 @@ pub fn run_turn_with_metrics(req: RunRequest, mut on_event: impl FnMut(StreamEve
     let mut emitted_content_before_tool = false;
     let mut emitted_content_bytes = 0usize;
     let mut interim_content_bytes = 0usize;
+    // A final reply may span several provider responses when the output limit
+    // cuts it off mid-thinking or mid-answer. These accumulate only the final
+    // reply bytes; if a recovery step instead calls tools, they revert to
+    // ordinary pre-final narration and are retracted on finalization.
+    let mut final_content_so_far = String::new();
+    let mut final_leading_separator_bytes = 0usize;
+    let mut output_limit_recoveries = 0u32;
+    let mut downgrade_reasoning = false;
+    const MAX_OUTPUT_LIMIT_RECOVERIES: u32 = 8;
     let mut usage_anchor: Option<UsageAnchor> = None;
     let mut next_compact_retry = 0u64;
 
@@ -717,11 +735,16 @@ pub fn run_turn_with_metrics(req: RunRequest, mut on_event: impl FnMut(StreamEve
         }
         if let Some(level) = req.reasoning_level.as_deref() {
             if is_builtin {
-                let think = !level.eq_ignore_ascii_case("off");
+                let think = !level.eq_ignore_ascii_case("off") && !downgrade_reasoning;
                 body["chat_template_kwargs"] = json!({ "enable_thinking": think });
             } else if !level.eq_ignore_ascii_case("off") {
-                body["reasoning_effort"] = json!(level);
+                // If thinking alone exhausted the output budget, continue with
+                // the lowest supported effort so more of the next response is
+                // available for an actual answer.
+                body["reasoning_effort"] = json!(if downgrade_reasoning { "low" } else { level });
             }
+        } else if is_builtin && downgrade_reasoning {
+            body["chat_template_kwargs"] = json!({ "enable_thinking": false });
         }
 
         let mut http = agent.post(&endpoint).set("Content-Type", "application/json");
@@ -746,7 +769,10 @@ pub fn run_turn_with_metrics(req: RunRequest, mut on_event: impl FnMut(StreamEve
         let mut pending_calls: Vec<(String, String, String)> = Vec::new();
         let mut finish_reason: Option<String> = None;
         let mut step_usage = StepUsage::default();
-        let mut need_step_sep = emitted_content_before_tool;
+        // Never insert a paragraph break into a final reply resumed after an
+        // output-limit continuation. A separator is still needed between
+        // retracted pre-tool narration and the first byte of the final reply.
+        let mut need_step_sep = emitted_content_before_tool && final_content_so_far.is_empty();
         let mut separator_emitted = 0usize;
 
         for line_res in reader.lines() {
@@ -825,25 +851,113 @@ pub fn run_turn_with_metrics(req: RunRequest, mut on_event: impl FnMut(StreamEve
         let completion_usage = step_usage.completion_tokens;
 
         if pending_calls.is_empty() {
-            metrics.final_content = assistant_content.clone();
-            if assistant_content.trim().is_empty()
-                && !assistant_reasoning.is_empty()
-                && finish_reason.as_deref() == Some("length")
-            {
-                let msg = "model hit the output token limit before finishing its reply".to_string();
-                metrics.error = Some(msg.clone());
-                on_event(StreamEvent::Error(msg));
-            } else {
-                // Working narration before tool calls stays visible while the
-                // agent works, then is retracted smoothly when the final reply
-                // arrives. Only the final reply is persisted for the turn.
-                on_event(StreamEvent::FinalizeAssistantReply {
-                    obsolete_prefix_bytes: interim_content_bytes.saturating_add(separator_emitted),
+            if output_limit_reached(finish_reason.as_deref()) {
+                if output_limit_recoveries >= MAX_OUTPUT_LIMIT_RECOVERIES {
+                    let msg = format!(
+                        "model hit the output token limit {MAX_OUTPUT_LIMIT_RECOVERIES} times in a row without finishing its reply"
+                    );
+                    metrics.error = Some(msg.clone());
+                    on_event(StreamEvent::Error(msg));
+                    return metrics;
+                }
+                output_limit_recoveries += 1;
+                // Do not let subsequent continuations spend the whole output
+                // budget on more hidden reasoning.
+                downgrade_reasoning = true;
+                let content_partial = !assistant_content.trim().is_empty();
+                // The separator between pre-tool narration and the final reply
+                // may have been emitted on the first, already-truncated final
+                // segment. Remember it for finalization even when the reply is
+                // completed on a later continuation response.
+                if final_content_so_far.is_empty() && separator_emitted > 0 {
+                    final_leading_separator_bytes = separator_emitted;
+                }
+                final_content_so_far.push_str(&assistant_content);
+
+                // Keep the partial output in the API-only conversation so the
+                // model can resume it. For reasoning-only truncation the
+                // marker gives providers that ignore reasoning_content enough
+                // context to answer instead of starting over.
+                let recovery_assistant = if content_partial {
+                    assistant_content.clone()
+                } else if assistant_reasoning.is_empty() {
+                    "[My previous attempt hit the output token limit before producing an answer.]".to_string()
+                } else {
+                    "[My previous attempt hit the output token limit while thinking and was cut off before producing an answer.]".to_string()
+                };
+                let mut recovery_msg = json!({
+                    "role": "assistant",
+                    "content": recovery_assistant,
                 });
-                on_event(StreamEvent::Done);
+                if !assistant_reasoning.is_empty() {
+                    recovery_msg["reasoning_content"] = Value::String(assistant_reasoning);
+                }
+                messages.push(recovery_msg);
+                let recovery_nudge = if content_partial {
+                    "Your previous reply was cut off by the output token limit. Continue seamlessly from the exact point where it stopped. Do not repeat any text already written; finish the answer."
+                } else if messages.last().and_then(|m| m.get("reasoning_content")).is_some() {
+                    "Your previous attempt was cut off by the output token limit while thinking. Continue from where that reasoning stopped; do not restart the task. Produce the final answer now, or call a tool only if one is still necessary."
+                } else {
+                    "Your previous response was cut off by the output token limit before producing any content. Continue the task and produce the next useful output now."
+                };
+                messages.push(json!({ "role": "user", "content": recovery_nudge }));
+
+                // The truncated response is now part of the prompt. Anchor real
+                // usage after the internal recovery messages so compaction can
+                // account for the resumed context.
+                usage_anchor = prompt_usage.map(|prompt| {
+                    let total_tokens = if let Some(completion) = completion_usage {
+                        prompt
+                            .saturating_add(completion)
+                            .saturating_add(compaction::estimate_messages_tokens(
+                                &messages[request_len.saturating_add(1)..],
+                            ))
+                    } else {
+                        prompt.saturating_add(compaction::estimate_messages_tokens(
+                            &messages[request_len..],
+                        ))
+                    };
+                    UsageAnchor {
+                        message_count: messages.len(),
+                        total_tokens,
+                    }
+                });
+                on_event(StreamEvent::Status(if content_partial {
+                    "Reply cut off — continuing…".into()
+                } else {
+                    "Thinking limit reached — continuing…".into()
+                }));
+                step += 1;
+                continue;
             }
+
+            metrics.final_content = format!("{final_content_so_far}{assistant_content}");
+            let leading_separator = final_leading_separator_bytes
+                + if final_content_so_far.is_empty() {
+                    separator_emitted
+                } else {
+                    0
+                };
+            // Working narration before tool calls stays visible while the
+            // agent works, then is retracted smoothly when the final reply
+            // arrives. Only the final reply is persisted for the turn. This
+            // also covers all partial final segments of a resumed reply.
+            on_event(StreamEvent::FinalizeAssistantReply {
+                obsolete_prefix_bytes: interim_content_bytes
+                    .saturating_add(leading_separator),
+            });
+            on_event(StreamEvent::Done);
             return metrics;
         }
+
+        // A recovery continuation may decide a tool is still needed. Then the
+        // partial text emitted during the truncated attempt was not the final
+        // reply after all: fold it into ordinary pre-tool narration so it is
+        // retracted when the real final reply arrives.
+        final_content_so_far.clear();
+        final_leading_separator_bytes = 0;
+        output_limit_recoveries = 0;
+        downgrade_reasoning = false;
 
         if !assistant_content.trim().is_empty() {
             emitted_content_before_tool = true;
@@ -1002,6 +1116,89 @@ pub fn fetch_models(provider: &ProviderConfig) -> Result<Vec<ModelSpec>, String>
 mod tests {
     use super::*;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn mock_read_http(stream: &mut std::net::TcpStream) -> (String, Value) {
+        use std::io::Read;
+        stream.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
+        let mut data = Vec::new();
+        let mut buf = [0u8; 8192];
+        loop {
+            let n = stream.read(&mut buf).unwrap();
+            assert!(n > 0, "client closed before completing request");
+            data.extend_from_slice(&buf[..n]);
+            let Some(pos) = data.windows(4).position(|w| w == b"\r\n\r\n") else {
+                continue;
+            };
+            let headers = String::from_utf8_lossy(&data[..pos]).to_string();
+            let length = headers
+                .lines()
+                .find_map(|line| {
+                    let (k, v) = line.split_once(':')?;
+                    k.eq_ignore_ascii_case("content-length")
+                        .then(|| v.trim().parse::<usize>().unwrap())
+                })
+                .unwrap_or(0);
+            if data.len() >= pos + 4 + length {
+                let body: Value = serde_json::from_slice(&data[pos + 4..pos + 4 + length]).unwrap();
+                return (headers, body);
+            }
+        }
+    }
+
+    fn mock_reply(stream: &mut std::net::TcpStream, content_type: &str, body: &str) {
+        use std::io::Write;
+        write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .unwrap();
+        stream.flush().unwrap();
+    }
+
+    fn mock_sse_reply(stream: &mut std::net::TcpStream, chunks: &[Value]) {
+        let mut sse = String::new();
+        for chunk in chunks {
+            sse.push_str(&format!("data: {chunk}\n\n"));
+        }
+        sse.push_str("data: [DONE]\n\n");
+        mock_reply(stream, "text/event-stream", &sse);
+    }
+
+    fn mock_request(
+        addr: std::net::SocketAddr,
+        dir: &std::path::Path,
+        reasoning_level: Option<&str>,
+        history: Vec<StoredMessage>,
+    ) -> RunRequest {
+        let provider = ProviderConfig {
+            display_name: "Mock".into(),
+            base_url: format!("http://{addr}/v1"),
+            api_key: Some("mock-key".into()),
+            models: vec![ModelSpec {
+                id: "mock-reasoner".into(),
+                display_name: Some("Mock Reasoner".into()),
+                reasoning_levels: vec!["off".into(), "low".into(), "high".into()],
+                enabled: true,
+                modalities: Some(ModelModalities::text_only()),
+                context_window: Some(32_000),
+            }],
+            lifecycle: None,
+        };
+        RunRequest {
+            provider,
+            modalities: ModelModalities::text_only(),
+            model_id: "mock-reasoner".into(),
+            reasoning_level: reasoning_level.map(str::to_string),
+            project_dir: dir.to_string_lossy().into_owned(),
+            history,
+            skills_dirs: Vec::new(),
+            mcp_manager: Arc::new(McpManager::in_memory(Vec::new())),
+            context_summary: None,
+            context_summary_covers: 0,
+            cancel: Arc::new(AtomicBool::new(false)),
+        }
+    }
 
     #[test]
     fn parse_sse_chunk_extracts_usage_timings_and_finish_reason() {
@@ -1661,6 +1858,230 @@ mod tests {
             let _ = fs::remove_dir(parent);
         }
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reasoning_only_output_limit_continues_instead_of_stopping() {
+        use std::net::TcpListener;
+
+        let dir = std::env::temp_dir().join(format!(
+            "bw_think_limit_e2e_{}",
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let truncated_reasoning =
+            "I need to work through this carefully. Step one is to establish the constraints, and then ";
+        let server = std::thread::spawn(move || {
+            let (mut s1, _) = listener.accept().unwrap();
+            let (_h1, b1) = mock_read_http(&mut s1);
+            mock_sse_reply(
+                &mut s1,
+                &[
+                    json!({"choices":[{"index":0,"delta":{"reasoning_content":truncated_reasoning}}]}),
+                    json!({"choices":[{"index":0,"delta":{},"finish_reason":"length"}]}),
+                    json!({"choices":[],"usage":{"prompt_tokens":120,"completion_tokens":80}}),
+                ],
+            );
+            // The harness must immediately ask the model to continue rather
+            // than surfacing an error or returning an empty final reply.
+            let (mut s2, _) = listener.accept().unwrap();
+            let (_h2, b2) = mock_read_http(&mut s2);
+            mock_sse_reply(
+                &mut s2,
+                &[
+                    json!({"choices":[{"index":0,"delta":{"content":"The final answer is 42."}}]}),
+                    json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}),
+                    json!({"choices":[],"usage":{"prompt_tokens":260,"completion_tokens":12}}),
+                ],
+            );
+            (b1, b2)
+        });
+
+        let req = mock_request(addr, &dir, Some("high"), vec![user_msg("Solve the puzzle.")]);
+        let mut events = Vec::new();
+        let metrics = run_turn_with_metrics(req, |ev| events.push(ev));
+        assert_eq!(metrics.error, None, "{events:?}");
+        assert_eq!(metrics.steps, 2, "one truncated attempt + one continuation");
+        assert_eq!(metrics.final_content, "The final answer is 42.");
+        assert_eq!(metrics.tool_calls, 0);
+        let reasoning: String = events
+            .iter()
+            .filter_map(|ev| match ev {
+                StreamEvent::ReasoningDelta(d) => Some(d.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(reasoning, truncated_reasoning);
+        let content: String = events
+            .iter()
+            .filter_map(|ev| match ev {
+                StreamEvent::ContentDelta(d) => Some(d.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(content, "The final answer is 42.");
+        assert!(events.iter().any(|ev| matches!(ev, StreamEvent::Status(s) if s.contains("continuing"))));
+        assert!(!events.iter().any(|ev| matches!(ev, StreamEvent::Error(_))));
+        assert!(events.iter().any(|ev| matches!(ev, StreamEvent::FinalizeAssistantReply { obsolete_prefix_bytes: 0 })));
+        assert!(events.iter().any(|ev| matches!(ev, StreamEvent::Done)));
+
+        let (b1, b2) = server.join().unwrap();
+        assert_eq!(b1["reasoning_effort"], "high");
+        // Recovery lowers reasoning effort so the continuation spends its
+        // output budget on an answer rather than another truncated monologue.
+        assert_eq!(b2["reasoning_effort"], "low");
+        let msgs = b2["messages"].as_array().unwrap();
+        assert_eq!(msgs.len(), 4, "system + user + recovery assistant + continuation nudge: {msgs:?}");
+        assert_eq!(msgs[1]["role"], "user");
+        assert_eq!(msgs[2]["role"], "assistant");
+        assert_eq!(msgs[2]["reasoning_content"], truncated_reasoning);
+        let marker = msgs[2]["content"].as_str().unwrap();
+        assert!(marker.contains("output token limit while thinking"), "{marker}");
+        assert_eq!(msgs[3]["role"], "user");
+        assert!(msgs[3]["content"].as_str().unwrap().contains("Continue from where that reasoning stopped"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn partial_final_reply_resumes_seamlessly_without_separator() {
+        use std::net::TcpListener;
+
+        let dir = std::env::temp_dir().join(format!(
+            "bw_reply_limit_e2e_{}",
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut s1, _) = listener.accept().unwrap();
+            let (_h1, b1) = mock_read_http(&mut s1);
+            mock_sse_reply(
+                &mut s1,
+                &[
+                    json!({"choices":[{"index":0,"delta":{"content":"The answer is "}}]}),
+                    json!({"choices":[{"index":0,"delta":{},"finish_reason":"length"}]}),
+                ],
+            );
+            let (mut s2, _) = listener.accept().unwrap();
+            let (_h2, b2) = mock_read_http(&mut s2);
+            mock_sse_reply(
+                &mut s2,
+                &[
+                    json!({"choices":[{"index":0,"delta":{"content":"42."}}]}),
+                    json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}),
+                ],
+            );
+            (b1, b2)
+        });
+
+        let req = mock_request(addr, &dir, Some("high"), vec![user_msg("What is the answer?")]);
+        let mut events = Vec::new();
+        let metrics = run_turn_with_metrics(req, |ev| events.push(ev));
+        assert_eq!(metrics.error, None, "{events:?}");
+        assert_eq!(metrics.steps, 2);
+        assert_eq!(metrics.final_content, "The answer is 42.");
+        let content: String = events
+            .iter()
+            .filter_map(|ev| match ev {
+                StreamEvent::ContentDelta(d) => Some(d.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(content, "The answer is 42.", "continuation must not insert paragraph breaks");
+        assert!(events.iter().any(|ev| matches!(ev, StreamEvent::FinalizeAssistantReply { obsolete_prefix_bytes: 0 })));
+
+        let (_b1, b2) = server.join().unwrap();
+        let msgs = b2["messages"].as_array().unwrap();
+        assert_eq!(msgs[2]["role"], "assistant");
+        assert_eq!(msgs[2]["content"], "The answer is ");
+        assert_eq!(msgs[3]["role"], "user");
+        assert!(msgs[3]["content"].as_str().unwrap().contains("Continue seamlessly"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resumed_reply_that_calls_a_tool_becomes_retractable_narration() {
+        use std::net::TcpListener;
+
+        let dir = std::env::temp_dir().join(format!(
+            "bw_reply_limit_tool_e2e_{}",
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("note.txt"), "NOTE_CONTENT").unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let partial = "I should inspect the note first.";
+        let server = std::thread::spawn(move || {
+            let (mut s1, _) = listener.accept().unwrap();
+            let (_h1, _b1) = mock_read_http(&mut s1);
+            mock_sse_reply(
+                &mut s1,
+                &[
+                    json!({"choices":[{"index":0,"delta":{"content":partial}}]}),
+                    json!({"choices":[{"index":0,"delta":{},"finish_reason":"length"}]}),
+                ],
+            );
+            // Continuation decides it needs a tool instead of finishing prose.
+            let (mut s2, _) = listener.accept().unwrap();
+            let (_h2, _b2) = mock_read_http(&mut s2);
+            mock_sse_reply(
+                &mut s2,
+                &[
+                    json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"read_file","arguments":"{\"path\":\"note.txt\"}"}}]}}]}),
+                    json!({"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}),
+                ],
+            );
+            let (mut s3, _) = listener.accept().unwrap();
+            let (_h3, _b3) = mock_read_http(&mut s3);
+            mock_sse_reply(
+                &mut s3,
+                &[
+                    json!({"choices":[{"index":0,"delta":{"content":"The note is present."}}]}),
+                    json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}),
+                ],
+            );
+        });
+
+        let req = mock_request(addr, &dir, Some("high"), vec![user_msg("Check the note.")]);
+        let mut events = Vec::new();
+        let metrics = run_turn_with_metrics(req, |ev| events.push(ev));
+        assert_eq!(metrics.error, None, "{events:?}");
+        assert_eq!(metrics.steps, 3);
+        assert_eq!(metrics.tool_names, vec!["read_file".to_string()]);
+        assert_eq!(metrics.final_content, "The note is present.");
+        let streamed: String = events
+            .iter()
+            .filter_map(|ev| match ev {
+                StreamEvent::ContentDelta(d) => Some(d.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(streamed, format!("{partial}The note is present."));
+        let obsolete = events
+            .iter()
+            .find_map(|ev| match ev {
+                StreamEvent::FinalizeAssistantReply { obsolete_prefix_bytes } => Some(*obsolete_prefix_bytes),
+                _ => None,
+            })
+            .expect("finalization");
+        assert_eq!(obsolete, partial.len(), "the abandoned partial reply is retracted as narration");
+        assert_eq!(&streamed[obsolete..], "The note is present.");
+        server.join().unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn output_limit_reason_variants_are_recognized() {
+        for reason in ["length", "max_tokens", "max_output_tokens", "token_limit", " LENGTH "] {
+            assert!(output_limit_reached(Some(reason)), "{reason}");
+        }
+        for reason in [None, Some("stop"), Some("tool_calls"), Some("content_filter")] {
+            assert!(!output_limit_reached(reason), "{reason:?}");
+        }
     }
 
     #[test]
