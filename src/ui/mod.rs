@@ -728,6 +728,9 @@ impl BlackwallApp {
                     if is_active {
                         self.status_text.clear();
                     }
+                    let viewing = self.store.active_project_id.as_deref() == Some(pid.as_str())
+                        && self.store.active_thread_id.as_deref() == Some(tid.as_str());
+                    self.store.mark_thread_finished(&pid, &tid, viewing);
                     dirty = true;
                 }
             }
@@ -1332,7 +1335,7 @@ impl BlackwallApp {
             turn_id,
             TurnState {
                 project_id,
-                thread_id,
+                thread_id: thread_id.clone(),
                 cancel: Arc::clone(&cancel),
                 status_text: String::new(),
                 pending_content: String::new(),
@@ -1353,8 +1356,10 @@ impl BlackwallApp {
         let mcp_manager = Arc::clone(&self.mcp_manager);
 
         std::thread::spawn(move || {
-            harness::run_turn(
+            let finished = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                harness::run_turn(
                 RunRequest {
+                    thread_id,
                     provider,
                     model_id,
                     modalities,
@@ -1373,7 +1378,18 @@ impl BlackwallApp {
                     }
                     waker.wake();
                 },
-            );
+                );
+            }));
+            if finished.is_err()
+                && let Ok(mut inbox) = stream_arc.lock()
+            {
+                inbox.events.push(TurnEvent {
+                    turn_id,
+                    event: StreamEvent::Error(
+                        "the model harness stopped unexpectedly while handling this turn; the thread is ready to continue with a new prompt".into(),
+                    ),
+                });
+            }
             waker.wake();
         });
     }
@@ -1499,19 +1515,13 @@ impl BlackwallApp {
         let Some(version) = staged_version else {
             return;
         };
-        let resume = self
-            .active_turn()
-            .map(|t| (t.project_id.clone(), t.thread_id.clone()));
-        // An update relaunch can only auto-resume the one active turn. Never
-        // interrupt background turns running in other threads; apply once they
-        // have finished and their results are safely stored.
-        let background_running = self.turns.values().any(|turn| {
-            !turn.finished
-                && !resume
-                    .as_ref()
-                    .is_some_and(|(pid, tid)| turn.project_id == *pid && turn.thread_id == *tid)
-        });
-        if background_running {
+        // Never interrupt an active turn for a silent update. A relaunch used
+        // to cancel the running model, pop its partial reply, and re-answer the
+        // prompt from scratch — duplicating commands and edits, and losing all
+        // in-turn tool progress. Defer until every turn has finished and its
+        // results (including the final transcript) are stored. The next frame
+        // applies the staged update silently.
+        if self.turns.values().any(|turn| !turn.finished) {
             return;
         }
         self.update_apply_tried = true;
@@ -1524,8 +1534,8 @@ impl BlackwallApp {
             model_id: self.current_model().map(|m| m.id.clone()),
             reasoning_level: self.current_reasoning_label(),
             sidebar_open: self.sidebar_open,
-            resume_project_id: resume.as_ref().map(|(pid, _)| pid.clone()),
-            resume_thread_id: resume.as_ref().map(|(_, tid)| tid.clone()),
+            resume_project_id: None,
+            resume_thread_id: None,
         };
         if crate::updater::write_handoff(&handoff).is_err() {
             return;

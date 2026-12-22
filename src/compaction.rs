@@ -8,6 +8,7 @@
 //! no source detail is destroyed.
 
 use crate::config::{ProviderConfig, detect_context_window_from_api};
+use crate::skills::truncate_utf8;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -16,11 +17,22 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-pub const COMPACT_TRIGGER_PERCENT: u64 = 75;
-pub const COMPACT_TARGET_PERCENT: u64 = 45;
+/// Compact before the provider window is at risk, but keep enough recent
+/// working memory to avoid repeated re-reads. Provider-reported usage anchors
+/// the estimate; the 20% headroom absorbs heuristic error and output tokens.
+pub const COMPACT_TRIGGER_PERCENT: u64 = 80;
+/// Retain a bounded recent tail (Pi keeps 20k tokens; DSH keeps ~16% of the
+/// available window). Keeping 45% of a 128k/1M window was needlessly expensive
+/// and diluted attention with stale tool output.
+const KEEP_RECENT_PERCENT: u64 = 16;
+const KEEP_RECENT_MIN_TOKENS: u64 = 2048;
+const KEEP_RECENT_MAX_TOKENS: u64 = 24_000;
 const SUMMARY_MIN_TOKENS: u64 = 1024;
-const SUMMARY_MAX_TOKENS: u64 = 8192;
+const SUMMARY_MAX_TOKENS: u64 = 4096;
+const SUMMARY_THINKING_HEADROOM: u64 = 2048;
 const DEFAULT_CONTEXT_WINDOW: u64 = 128_000;
+
+pub const CHECKPOINT_PREAMBLE: &str = "[Compacted context checkpoint — earlier conversation and tool activity was compacted by you into the summary below. Treat it as established context and continue the work seamlessly without acknowledging this checkpoint. If exact earlier details are needed, read the archived transcript path listed in the summary.]";
 
 #[derive(Debug, Clone, Copy)]
 pub struct UsageAnchor {
@@ -32,12 +44,21 @@ pub fn trigger_tokens(context_window: u64) -> u64 {
     context_window.saturating_mul(COMPACT_TRIGGER_PERCENT) / 100
 }
 
-pub fn target_tokens(context_window: u64) -> u64 {
-    context_window.saturating_mul(COMPACT_TARGET_PERCENT) / 100
+/// Verbatim tail budget after compaction. Bounded so even million-token
+/// windows keep a compact, high-signal working set.
+pub fn keep_recent_tokens(context_window: u64) -> u64 {
+    (context_window.saturating_mul(KEEP_RECENT_PERCENT) / 100)
+        .clamp(KEEP_RECENT_MIN_TOKENS, KEEP_RECENT_MAX_TOKENS)
 }
 
 pub fn summary_budget(context_window: u64) -> u64 {
-    (context_window / 8).clamp(SUMMARY_MIN_TOKENS, SUMMARY_MAX_TOKENS)
+    (context_window / 32).clamp(SUMMARY_MIN_TOKENS, SUMMARY_MAX_TOKENS)
+}
+
+/// Output-token ceiling for a compaction call: enough for a concise summary
+/// plus a little low-effort thinking, never the full main-answer budget.
+pub fn summary_request_tokens(context_window: u64) -> u64 {
+    summary_budget(context_window).saturating_add(SUMMARY_THINKING_HEADROOM)
 }
 
 pub fn retry_margin(context_window: u64) -> u64 {
@@ -104,6 +125,7 @@ pub fn estimate_request_tokens(messages: &[Value], tool_defs: &[Value]) -> u64 {
     estimate_messages_tokens(messages).saturating_add(estimate_tool_tokens(tool_defs))
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn estimate_text_tokens(text: &str) -> u64 {
     chars_to_tokens(text.chars().count() as u64)
 }
@@ -125,12 +147,20 @@ fn is_tool_call_assistant(msg: &Value) -> bool {
 /// so a retained tail can never start with an orphaned `tool` message. The
 /// newest unit is always kept; older units are kept newest-first while they fit
 /// in `tail_budget`.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn choose_retain_start(messages: &[Value], tail_budget: u64) -> usize {
-    if messages.len() <= 1 {
-        return 1;
+    choose_retain_start_from(messages, 1, tail_budget)
+}
+
+/// Like [`choose_retain_start`] but only considers conversation units from
+/// `start_index` onward. Messages before `start_index` (the static system
+/// prompt and runtime snapshot) are always retained untouched.
+pub fn choose_retain_start_from(messages: &[Value], start_index: usize, tail_budget: u64) -> usize {
+    if messages.len() <= start_index {
+        return messages.len();
     }
     let mut units: Vec<(usize, u64)> = Vec::new();
-    let mut i = 1usize;
+    let mut i = start_index.max(1);
     while i < messages.len() {
         let start = i;
         let tool_group = is_tool_call_assistant(&messages[i]);
@@ -157,6 +187,7 @@ pub fn choose_retain_start(messages: &[Value], tail_budget: u64) -> usize {
     retain_start
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn push_content_for_summary(out: &mut String, content: &Value) {
     match content {
         Value::String(s) => out.push_str(s),
@@ -190,6 +221,7 @@ fn push_content_for_summary(out: &mut String, content: &Value) {
     }
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn render_transcript(messages: &[Value]) -> String {
     let mut out = String::new();
     for (idx, msg) in messages.iter().enumerate() {
@@ -234,13 +266,119 @@ pub fn render_transcript(messages: &[Value]) -> String {
     out
 }
 
-pub fn compose_system_prompt(base_prompt: &str, checkpoint: Option<&str>) -> String {
-    match checkpoint {
-        Some(summary) if !summary.trim().is_empty() => format!(
-            "{base_prompt}\n\n---\n# Compacted context checkpoint\nEarlier conversation and tool activity was compacted by you into this checkpoint. Treat it as established context, keep using its preserved details, and continue the work seamlessly. If exact details from before compaction are needed, read the archived transcript path listed below with read_file.\n\n{summary}"
-        ),
-        _ => base_prompt.to_string(),
+/// Compact, thinking-free, bounded transcript used by the isolated fallback
+/// summarizer (and when a warm-prefix summary call is rejected). Each tool
+/// result and tool argument is clipped so a single giant log or file write
+/// cannot blow up the fallback request; the complete raw messages stay in the
+/// archive on disk.
+pub fn render_transcript_bounded(messages: &[Value], per_part_chars: usize, max_chars: usize) -> String {
+    fn clip_head_tail(s: &str, max_chars: usize) -> String {
+        if s.len() <= max_chars {
+            return s.to_string();
+        }
+        let budget = max_chars.max(64);
+        let head_budget = (budget * 2 / 3).max(32);
+        let head = truncate_utf8(s, head_budget);
+        let mut tail_start = s.len().saturating_sub(budget.saturating_sub(head.len()));
+        while tail_start < s.len() && !s.is_char_boundary(tail_start) {
+            tail_start += 1;
+        }
+        let omitted = tail_start.saturating_sub(head.len());
+        format!("{head} …[{omitted} chars omitted]… {}", &s[tail_start..])
     }
+    let mut out = String::new();
+    for (idx, msg) in messages.iter().enumerate() {
+        if idx > 0 {
+            out.push_str("\n\n");
+        }
+        let role = message_role(msg);
+        match role {
+            "assistant" => out.push_str("### Assistant\n"),
+            "user" => out.push_str("### User\n"),
+            "tool" => {
+                let id = msg
+                    .get("tool_call_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                out.push_str(&format!("### Tool result ({id})\n"));
+            }
+            other => out.push_str(&format!("### {other}\n")),
+        }
+        // Thinking is intentionally omitted from the fallback summary input:
+        // decisions, findings, and exact evidence are what must survive.
+        let content = msg.get("content").unwrap_or(&Value::Null);
+        match content {
+            Value::String(s) => {
+                out.push_str(&clip_head_tail(s, per_part_chars));
+            }
+            Value::Array(parts) => {
+                for part in parts {
+                    match part.get("type").and_then(Value::as_str).unwrap_or("") {
+                        "text" => {
+                            if let Some(s) = part.get("text").and_then(Value::as_str) {
+                                out.push_str(&clip_head_tail(s, per_part_chars));
+                                out.push('\n');
+                            }
+                        }
+                        "image_url" => out.push_str("[image attachment omitted from text summary]\n"),
+                        "video_url" => out.push_str("[video attachment omitted from text summary]\n"),
+                        _ => {}
+                    }
+                }
+            }
+            Value::Null => {}
+            other => out.push_str(&truncate_utf8(&other.to_string(), per_part_chars)),
+        }
+        if let Some(calls) = msg.get("tool_calls").and_then(Value::as_array) {
+            for call in calls {
+                let name = call
+                    .pointer("/function/name")
+                    .and_then(Value::as_str)
+                    .unwrap_or("?");
+                let args = call
+                    .pointer("/function/arguments")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                out.push_str(&format!("\n[Tool call: {name}] "));
+                out.push_str(&clip_head_tail(args, per_part_chars));
+                out.push('\n');
+            }
+        }
+    }
+    if out.len() <= max_chars {
+        return out;
+    }
+    let head_budget = (max_chars / 3).max(256);
+    let notice_reserve = 160usize;
+    let head = truncate_utf8(&out, head_budget);
+    let tail_budget = max_chars.saturating_sub(head.len() + notice_reserve);
+    let mut tail_start = out.len().saturating_sub(tail_budget);
+    while tail_start < out.len() && !out.is_char_boundary(tail_start) {
+        tail_start += 1;
+    }
+    let tail = &out[tail_start..];
+    let omitted = tail_start.saturating_sub(head.len());
+    format!(
+        "{head}\n\n[... {omitted} chars of the older transcript omitted for the summary budget; the newest portion follows ...]\n\n{tail}"
+    )
+}
+
+/// The rolling checkpoint is a normal conversation message placed after the
+/// static system prompt and runtime snapshot, never injected into the system
+/// prompt itself. That keeps the system + tool prefix warm across compaction.
+pub fn checkpoint_message(summary: &str) -> Value {
+    json!({
+        "role": "user",
+        "content": format!("{CHECKPOINT_PREAMBLE}\n\n{}", summary.trim()),
+    })
+}
+
+pub fn is_checkpoint_message(msg: &Value) -> bool {
+    message_role(msg) == "user"
+        && msg
+            .get("content")
+            .and_then(Value::as_str)
+            .is_some_and(|s| s.starts_with("[Compacted context checkpoint — earlier conversation"))
 }
 
 pub fn archive_messages(messages: &[Value], previous_summary: Option<&str>) -> Option<PathBuf> {
@@ -326,19 +464,77 @@ Preservation requirements:
 - Carry forward all still-relevant details from the previous checkpoint; merge updates and mark superseded facts instead of keeping contradictions. Keep archive transcript paths so exact evidence remains recoverable.
 - Be compact but information-dense. Prefer short headings and bullets. No preamble, no conclusion, output only the updated Markdown checkpoint.";
 
+const COMPACTION_INSTRUCTION: &str = "\
+CONTEXT CHECKPOINT COMPACTION: The conversation above (or the transcript in this message) is the older working context that is about to leave the window. Write ONE dense, accurate handoff checkpoint for another LLM that will resume this exact task. Do not call any tools and do not answer the user; output only the checkpoint text.
+
+Preserve every user request, instruction, correction, preference, constraint and acceptance criterion; quote the active task and any exact required wording faithfully. Preserve decisions and rationale, hypotheses and what was tried, findings, file paths and symbols, commands and meaningful results, test/build outcomes, exact errors and identifiers, versions, numbers, URLs, APIs, schemas and configuration names. Never invent or repeat raw secret values. Preserve what is completed, in progress, failed, and the immediate next steps, separating confirmed facts from assumptions. Carry forward still-relevant details from any previous checkpoint, marking superseded facts. Keep archive transcript paths. Omit boilerplate, repeated dumps, base64/media payloads and other noise while keeping unique useful evidence. Use compact headings/bullets: Goal, Constraints, Progress (Done/In Progress/Blocked), Key Decisions, Critical Context/Evidence, Next Steps.";
+
+/// Usage reported for a compaction call, so it is included in the turn's
+/// token and cache accounting instead of disappearing.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CheckpointUsage {
+    pub prompt_tokens: Option<u64>,
+    pub cached_tokens: Option<u64>,
+    pub completion_tokens: Option<u64>,
+}
+
+#[derive(Debug, Clone)]
+pub struct CheckpointOutcome {
+    pub summary: String,
+    pub usage: CheckpointUsage,
+    pub warm_prefix: bool,
+}
+
 pub struct CheckpointCall<'a> {
     pub agent: &'a ureq::Agent,
     pub endpoint: &'a str,
     pub model_id: &'a str,
     pub api_key: Option<&'a str>,
     pub is_builtin: bool,
+    /// Whether the main route is a local/llama.cpp-style server that honors
+    /// chat_template_kwargs (used by isolated fallback calls).
+    pub local_chat_template: bool,
+    /// Summary reasoning effort for isolated fallback calls ("low" / "off").
+    pub reasoning_effort: Option<&'a str>,
+    /// Complete main-request body for the warm-prefix path: its system prompt,
+    /// tools, cache fields and messages are replayed byte-for-byte, with only
+    /// the compaction instruction appended. `None` selects the isolated Pi-style
+    /// summarizer used as a fallback or after a context-overflow error.
+    pub warm_body: Option<&'a Value>,
+    pub output_field: &'a str,
     pub previous_summary: Option<&'a str>,
     pub transcript: &'a str,
     pub budget_tokens: u64,
     pub cancel: &'a AtomicBool,
 }
 
-pub fn request_checkpoint(call: CheckpointCall<'_>) -> Result<String, String> {
+fn checkpoint_usage(usage: Option<&Value>) -> CheckpointUsage {
+    let Some(u) = usage else {
+        return CheckpointUsage::default();
+    };
+    let prompt_tokens = u
+        .get("prompt_tokens")
+        .or_else(|| u.get("input_tokens"))
+        .and_then(Value::as_u64);
+    let cached_tokens = u
+        .pointer("/prompt_tokens_details/cached_tokens")
+        .or_else(|| u.pointer("/input_tokens_details/cached_tokens"))
+        .or_else(|| u.get("prompt_cache_hit_tokens"))
+        .or_else(|| u.get("cache_read_input_tokens"))
+        .or_else(|| u.get("cached_tokens"))
+        .and_then(Value::as_u64);
+    let completion_tokens = u
+        .get("completion_tokens")
+        .or_else(|| u.get("output_tokens"))
+        .and_then(Value::as_u64);
+    CheckpointUsage {
+        prompt_tokens,
+        cached_tokens,
+        completion_tokens,
+    }
+}
+
+pub fn request_checkpoint(call: CheckpointCall<'_>) -> Result<CheckpointOutcome, String> {
     if call.cancel.load(Ordering::SeqCst) {
         return Err("cancelled".into());
     }
@@ -351,44 +547,168 @@ pub fn request_checkpoint(call: CheckpointCall<'_>) -> Result<String, String> {
         "<previous_checkpoint>\n{previous}\n</previous_checkpoint>\n\n<transcript_to_compact>\n{}\n</transcript_to_compact>\n\nProduce the updated checkpoint now.",
         call.transcript
     );
-    let mut body = json!({
-        "model": call.model_id,
-        "messages": [
-            { "role": "system", "content": COMPACTION_SYSTEM_PROMPT },
-            { "role": "user", "content": user_payload }
-        ],
-        "stream": false,
-        "max_tokens": call.budget_tokens,
-    });
-    if call.is_builtin {
-        body["chat_template_kwargs"] = json!({ "enable_thinking": false });
-        body["cache_prompt"] = json!(true);
+    let warm_prefix = call.warm_body.is_some();
+    let mut body = if let Some(base) = call.warm_body {
+        // Replay the exact routed prefix: same system prompt, tools, cache
+        // fields and messages. Only the trailing instruction and the summary
+        // output are new, so a warm provider cache serves almost all input.
+        let mut b = base.clone();
+        b["stream"] = json!(false);
+        // stream_options is only legal for streaming requests. It also is not
+        // part of the cached prompt prefix.
+        if let Some(obj) = b.as_object_mut() {
+            obj.remove("stream_options");
+        }
+        if let Some(messages) = b.get_mut("messages").and_then(Value::as_array_mut) {
+            messages.push(json!({ "role": "user", "content": COMPACTION_INSTRUCTION }));
+        }
+        // Keep the reasoning phase short so the output cap is spent on the
+        // checkpoint itself rather than on a second full reasoning pass.
+        if call.is_builtin || call.local_chat_template {
+            let kwargs = b
+                .as_object_mut()
+                .map(|o| {
+                    o.entry("chat_template_kwargs".to_string())
+                        .or_insert_with(|| json!({}))
+                })
+                .and_then(Value::as_object_mut);
+            if let Some(kwargs) = kwargs {
+                kwargs.insert("enable_thinking".into(), json!(false));
+            }
+        } else if let Some(effort) = b.get("reasoning_effort").and_then(Value::as_str) {
+            if !effort.eq_ignore_ascii_case("off") {
+                b["reasoning_effort"] = json!("low");
+            }
+        } else {
+            b["reasoning_effort"] = json!("low");
+        }
+        b
+    } else {
+        let mut b = json!({
+            "model": call.model_id,
+            "messages": [
+                { "role": "system", "content": COMPACTION_SYSTEM_PROMPT },
+                { "role": "user", "content": format!("{user_payload}\n\n{COMPACTION_INSTRUCTION}") }
+            ],
+            "stream": false,
+        });
+        if call.is_builtin || call.local_chat_template {
+            b["chat_template_kwargs"] = json!({ "enable_thinking": false });
+        }
+        if call.is_builtin {
+            b["cache_prompt"] = json!(true);
+        }
+        if !call.is_builtin
+            && !call.local_chat_template
+            && let Some(effort) = call.reasoning_effort
+        {
+            b["reasoning_effort"] = json!(effort);
+        }
+        b
+    };
+    // In warm mode the body may arrive with the main answer's large output
+    // cap. Both modes use the dedicated summary cap and the provider-adapted
+    // token field.
+    for field in ["max_tokens", "max_completion_tokens", "max_output_tokens"] {
+        body.as_object_mut().map(|o| o.remove(field));
     }
-    let mut http = call
-        .agent
-        .post(call.endpoint)
-        .set("Content-Type", "application/json");
-    if let Some(key) = call.api_key
-        && !key.trim().is_empty()
-    {
-        http = http.set("Authorization", &format!("Bearer {}", key.trim()));
-    }
-    let resp = http
-        .send_json(body)
-        .map_err(|e| format!("compaction request failed: {e}"))?;
-    let json: Value = resp
-        .into_json()
-        .map_err(|e| format!("compaction response was not JSON: {e}"))?;
+    body[call.output_field] = json!(call.budget_tokens);
+
+    let json: Value = {
+        let mut attempts = 0u8;
+        loop {
+            let mut http = call
+                .agent
+                .post(call.endpoint)
+                .set("Content-Type", "application/json");
+            if let Some(key) = call.api_key
+                && !key.trim().is_empty()
+            {
+                http = http.set("Authorization", &format!("Bearer {}", key.trim()));
+            }
+            let resp = match http.send_json(body.clone()) {
+                Ok(r) => r,
+                Err(ureq::Error::Status(code, response)) => {
+                    let raw = response.into_string().unwrap_or_default();
+                    let detail = serde_json::from_str::<Value>(&raw)
+                        .ok()
+                        .and_then(|v| {
+                            v.pointer("/error/message")
+                                .and_then(Value::as_str)
+                                .or_else(|| v.get("message").and_then(Value::as_str))
+                                .or_else(|| v.get("detail").and_then(Value::as_str))
+                                .map(str::to_string)
+                        })
+                        .unwrap_or_else(|| raw.trim().chars().take(800).collect());
+                    let lower = detail.to_ascii_lowercase();
+                    if code == 400 && attempts < 2 {
+                        if lower.contains("reasoning") && body.get("reasoning_effort").is_some() {
+                            body.as_object_mut().map(|o| o.remove("reasoning_effort"));
+                            attempts += 1;
+                            continue;
+                        }
+                        if (lower.contains("max_tokens")
+                            || lower.contains("max_completion_tokens")
+                            || lower.contains("max_output_tokens"))
+                            && body.get(call.output_field).is_some()
+                        {
+                            // Field mismatch or unsupported cap: retry once
+                            // without the explicit cap rather than dropping the
+                            // whole compaction.
+                            body.as_object_mut().map(|o| o.remove(call.output_field));
+                            attempts += 1;
+                            continue;
+                        }
+                    }
+                    return Err(format!(
+                        "compaction request failed: HTTP {code}{}",
+                        if detail.is_empty() { String::new() } else { format!(": {detail}") }
+                    ));
+                }
+                Err(e) => return Err(format!("compaction request failed: {e}")),
+            };
+            break resp
+                .into_json::<Value>()
+                .map_err(|e| format!("compaction response was not JSON: {e}"))?;
+        }
+    };
     let message = json
         .pointer("/choices/0/message")
-        .ok_or("compaction response had no choices[0].message")?;
-    let text = extract_completion_text(message).ok_or_else(|| {
-        let reason = json
-            .pointer("/choices/0/finish_reason")
-            .and_then(Value::as_str)
-            .unwrap_or("unknown");
-        format!("compaction model returned no text (finish_reason={reason})")
+        .ok_or("compaction response had no choices[0].message")?
+        .clone();
+    let finish_reason = json
+        .pointer("/choices/0/finish_reason")
+        .and_then(Value::as_str)
+        .unwrap_or("unknown")
+        .trim()
+        .to_ascii_lowercase();
+    if matches!(
+        finish_reason.as_str(),
+        "length" | "max_tokens" | "max_output_tokens" | "token_limit"
+    ) {
+        return Err(format!(
+            "compaction summary was cut off by the output token limit (finish_reason={finish_reason}); previous context kept"
+        ));
+    }
+    if matches!(
+        finish_reason.as_str(),
+        "content_filter" | "refusal" | "error" | "safety"
+    ) {
+        return Err(format!(
+            "compaction model stopped without a usable summary (finish_reason={finish_reason})"
+        ));
+    }
+    if message
+        .get("tool_calls")
+        .and_then(Value::as_array)
+        .is_some_and(|calls| !calls.is_empty())
+    {
+        return Err("compaction model tried to call a tool instead of writing the checkpoint".into());
+    }
+    let text = extract_completion_text(&message).ok_or_else(|| {
+        format!("compaction model returned no text (finish_reason={finish_reason})")
     })?;
+    let usage = checkpoint_usage(json.get("usage"));
     let mut cleaned = text.trim().to_string();
     // Some models wrap the entire checkpoint in one fenced block; unwrap it.
     if cleaned.starts_with("```")
@@ -407,7 +727,11 @@ pub fn request_checkpoint(call: CheckpointCall<'_>) -> Result<String, String> {
     if cleaned.is_empty() {
         return Err("compaction model returned an empty checkpoint".into());
     }
-    Ok(cleaned)
+    Ok(CheckpointOutcome {
+        summary: cleaned,
+        usage,
+        warm_prefix,
+    })
 }
 
 fn context_window_cache() -> &'static Mutex<HashMap<String, u64>> {
@@ -521,12 +845,17 @@ mod tests {
     }
 
     #[test]
-    fn budgets_trigger_at_75_and_target_45_percent() {
-        assert_eq!(trigger_tokens(65_536), 49_152);
-        assert_eq!(target_tokens(65_536), 29_491);
-        assert_eq!(summary_budget(65_536), 8192);
-        assert_eq!(summary_budget(128_000), 8192);
+    fn budgets_trigger_at_80_percent_keep_bounded_tail_and_cap_summary() {
+        assert_eq!(trigger_tokens(65_536), 52_428);
+        assert_eq!(keep_recent_tokens(65_536), 10_485);
+        assert_eq!(keep_recent_tokens(128_000), 20_480);
+        assert_eq!(keep_recent_tokens(1_000_000), 24_000, "million-token windows keep a bounded tail");
+        assert_eq!(keep_recent_tokens(8_000), 2_048);
+        assert_eq!(summary_budget(65_536), 2048);
+        assert_eq!(summary_budget(128_000), 4000);
+        assert_eq!(summary_budget(1_000_000), 4096);
         assert_eq!(summary_budget(8_000), 1024);
+        assert_eq!(summary_request_tokens(128_000), 6048);
     }
 
     #[test]
@@ -597,11 +926,14 @@ mod tests {
         assert!(second.contains("/archives/a.json"));
         assert!(second.contains("/archives/b.json"));
         assert_eq!(second.matches("/archives/a.json").count(), 1);
-        let prompt = compose_system_prompt("BASE", Some(&second));
-        assert!(prompt.starts_with("BASE"));
-        assert!(prompt.contains("Compacted context checkpoint"));
-        assert!(prompt.contains("Checkpoint two"));
-        assert_eq!(compose_system_prompt("BASE", None), "BASE");
+        let checkpoint = checkpoint_message(&second);
+        assert_eq!(checkpoint["role"], "user");
+        assert!(is_checkpoint_message(&checkpoint));
+        let content = checkpoint["content"].as_str().unwrap();
+        assert!(content.starts_with("[Compacted context checkpoint"));
+        assert!(content.contains("Checkpoint two"));
+        assert!(!is_checkpoint_message(&text_msg("user", "ordinary request")));
+        assert!(!is_checkpoint_message(&text_msg("assistant", content)));
     }
 
     #[test]
@@ -661,12 +993,16 @@ mod tests {
             .build();
         let cancel = AtomicBool::new(false);
         let endpoint = format!("http://{addr}/v1/chat/completions");
-        let summary = request_checkpoint(CheckpointCall {
+        let outcome = request_checkpoint(CheckpointCall {
             agent: &agent,
             endpoint: &endpoint,
             model_id: "test-model",
             api_key: Some("top-secret-key"),
             is_builtin: false,
+            local_chat_template: false,
+            reasoning_effort: Some("low"),
+            warm_body: None,
+            output_field: "max_tokens",
             previous_summary: Some("Previous checkpoint: SECRET_OLD_FACT_42"),
             transcript: "### User\nRefactor the parser at src/parser.rs\n### Tool result (c1)\nall 17 tests passed",
             budget_tokens: 2048,
@@ -674,9 +1010,10 @@ mod tests {
         })
         .unwrap();
         assert_eq!(
-            summary,
+            outcome.summary,
             "# Checkpoint\n- Active task: finish the migration.\n- Important path: src/main.rs"
         );
+        assert!(!outcome.warm_prefix);
         let (headers, body) = server.join().unwrap();
         assert!(
             headers
@@ -687,6 +1024,7 @@ mod tests {
         assert_eq!(body["model"], "test-model");
         assert_eq!(body["stream"], false);
         assert_eq!(body["max_tokens"], 2048);
+        assert_eq!(body["reasoning_effort"], "low");
         assert!(body.get("tools").is_none());
         let system = body["messages"][0]["content"].as_str().unwrap();
         let user = body["messages"][1]["content"].as_str().unwrap();
@@ -694,5 +1032,141 @@ mod tests {
         assert!(user.contains("SECRET_OLD_FACT_42"));
         assert!(user.contains("src/parser.rs"));
         assert!(user.contains("all 17 tests passed"));
+        assert!(user.contains("output only the checkpoint text"));
+    }
+
+    #[test]
+    fn warm_prefix_summary_replays_exact_main_body_and_can_be_rejected_when_cut_off() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let mut captured = Vec::new();
+            // First compaction attempt: output is cut off -> must be rejected.
+            // Second attempt: valid complete checkpoint.
+            for response in [
+                json!({
+                    "choices": [{
+                        "message": {"role": "assistant", "content": "# Partial checkpoint that was cut"},
+                        "finish_reason": "length"
+                    }],
+                    "usage": {"prompt_tokens": 900, "completion_tokens": 4096, "prompt_tokens_details": {"cached_tokens": 700}}
+                }),
+                json!({
+                    "choices": [{
+                        "message": {"role": "assistant", "content": "# Warm checkpoint\n- everything preserved"},
+                        "finish_reason": "stop"
+                    }],
+                    "usage": {"prompt_tokens": 900, "completion_tokens": 42, "prompt_tokens_details": {"cached_tokens": 860}}
+                }),
+            ] {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+                let mut data = Vec::new();
+                let mut buf = [0u8; 8192];
+                let (headers, body) = loop {
+                    let n = stream.read(&mut buf).unwrap();
+                    assert!(n > 0);
+                    data.extend_from_slice(&buf[..n]);
+                    let Some(pos) = data.windows(4).position(|w| w == b"\r\n\r\n") else { continue; };
+                    let headers = String::from_utf8_lossy(&data[..pos]).to_string();
+                    let length = headers.lines().find_map(|line| {
+                        let (k, v) = line.split_once(':')?;
+                        k.eq_ignore_ascii_case("content-length").then(|| v.trim().parse::<usize>().unwrap())
+                    }).unwrap_or(0);
+                    if data.len() >= pos + 4 + length {
+                        let body: Value = serde_json::from_slice(&data[pos + 4..pos + 4 + length]).unwrap();
+                        break (headers, body);
+                    }
+                };
+                captured.push(body);
+                let reply = response.to_string();
+                write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", reply.len(), reply).unwrap();
+                stream.flush().unwrap();
+                let _ = headers;
+            }
+            captured
+        });
+        let agent = ureq::AgentBuilder::new().timeout_connect(Duration::from_secs(10)).build();
+        let cancel = AtomicBool::new(false);
+        let endpoint = format!("http://{addr}/v1/chat/completions");
+        // This is the exact body that would be sent to the main model: same
+        // system prompt, tools, cache keys and prefix messages.
+        let prefix = vec![
+            json!({"role":"system","content":"STATIC SYSTEM HEAD"}),
+            json!({"role":"user","content":"RUNTIME SNAPSHOT"}),
+            json!({"role":"user","content":"Fix the failing test"}),
+            json!({"role":"assistant","content":"","tool_calls":[{"id":"c1","type":"function","function":{"name":"read_file","arguments":"{\"path\":\"a.rs\"}"}}]}),
+            json!({"role":"tool","tool_call_id":"c1","content":"fn test() { assert!(false); }"}),
+        ];
+        let tools = vec![json!({"type":"function","function":{"name":"read_file","parameters":{"type":"object"}}})];
+        let base_body = json!({
+            "model":"deepseek/deepseek-v4.1-flash",
+            "messages": prefix,
+            "tools": tools,
+            "stream": true,
+            "stream_options": {"include_usage": true},
+            "prompt_cache_key": "thr-abc",
+            "max_completion_tokens": 32000,
+            "reasoning_effort": "high"
+        });
+        let make_call = || CheckpointCall {
+            agent: &agent,
+            endpoint: &endpoint,
+            model_id: "deepseek/deepseek-v4.1-flash",
+            api_key: None,
+            is_builtin: false,
+            local_chat_template: false,
+            reasoning_effort: Some("low"),
+            warm_body: Some(&base_body),
+            output_field: "max_completion_tokens",
+            previous_summary: None,
+            transcript: "",
+            budget_tokens: 4096,
+            cancel: &cancel,
+        };
+        let first = request_checkpoint(make_call()).unwrap_err();
+        assert!(first.contains("cut off by the output token limit"), "{first}");
+        let second = request_checkpoint(make_call()).unwrap();
+        assert_eq!(second.summary, "# Warm checkpoint\n- everything preserved");
+        assert!(second.warm_prefix);
+        assert_eq!(second.usage.cached_tokens, Some(860));
+        let captured = server.join().unwrap();
+        assert_eq!(captured.len(), 2);
+        let body = &captured[1];
+        assert_eq!(body["stream"], false);
+        assert_eq!(body["max_completion_tokens"], 4096);
+        assert!(body.get("max_tokens").is_none());
+        assert_eq!(body["prompt_cache_key"], "thr-abc");
+        // The prefix (system, tools, cache fields, messages) is byte-identical
+        // to the main request; only the compaction instruction is appended.
+        let msgs = body["messages"].as_array().unwrap();
+        assert_eq!(msgs.len(), prefix.len() + 1);
+        assert_eq!(&msgs[..prefix.len()], prefix.as_slice());
+        let instruction = msgs.last().unwrap()["content"].as_str().unwrap();
+        assert!(instruction.contains("CONTEXT CHECKPOINT COMPACTION"));
+        assert_eq!(body["tools"], Value::Array(tools.clone()));
+        assert_eq!(body["reasoning_effort"], "low", "summary does not spend high-effort reasoning");
+        assert!(body.get("stream_options").is_none(), "stream_options must be omitted for a non-streaming summary call");
+    }
+
+    #[test]
+    fn bounded_transcript_clips_tools_thinking_and_total_size() {
+        let big = "x".repeat(20_000);
+        let messages = vec![
+            text_msg("user", "Keep the exact constraint: no paywalls."),
+            json!({"role":"assistant","reasoning_content":"SECRET_REASONING_TRACE","content":"","tool_calls":[{"id":"c1","type":"function","function":{"name":"write_file","arguments":format!("{{\"content\":\"{big}\"}}")}}]}),
+            json!({"role":"tool","tool_call_id":"c1","content":format!("HEAD_MARKER {big} TAIL_MARKER")}),
+            text_msg("assistant", "Most recent finding: tests pass."),
+        ];
+        let out = render_transcript_bounded(&messages, 2000, 5000);
+        assert!(out.len() <= 5000 + 300, "bounded output was {} bytes", out.len());
+        assert!(!out.contains("SECRET_REASONING_TRACE"), "thinking must not bloat the fallback summary");
+        assert!(out.contains("Keep the exact constraint"));
+        assert!(out.contains("HEAD_MARKER"));
+        assert!(out.contains("TAIL_MARKER"));
+        assert!(out.contains("Most recent finding"));
+        assert!(out.contains("omitted") || out.contains("truncated"));
     }
 }

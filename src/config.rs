@@ -92,6 +92,12 @@ pub struct ModelSpec {
     /// runtime probing and model-family inference. May be set manually.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_window: Option<u64>,
+    /// Maximum answer/reasoning tokens for one model response. Auto-detected
+    /// from `/models` when reported; otherwise the harness uses a generous
+    /// bounded default and adapts if the provider rejects it. Override here if
+    /// a model's output limit is known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_output_tokens: Option<u64>,
 }
 
 /// Input modalities a chat model can consume. Mirrors the shape of
@@ -188,6 +194,55 @@ pub fn detect_context_window_from_api(item: &serde_json::Value) -> Option<u64> {
             serde_json::Value::Number(n) => n
                 .as_u64()
                 .or_else(|| n.as_f64().filter(|f| f.is_finite() && *f >= 1.0).map(|f| f as u64))
+                .filter(|n| *n >= 256),
+            serde_json::Value::String(s) => s
+                .trim()
+                .parse::<u64>()
+                .ok()
+                .filter(|n| *n >= 256),
+            _ => None,
+        }
+    }
+    fn find(value: &serde_json::Value, key: &str) -> Option<u64> {
+        let serde_json::Value::Object(map) = value else {
+            return None;
+        };
+        for (k, v) in map {
+            if k.eq_ignore_ascii_case(key)
+                && let Some(n) = positive(v)
+            {
+                return Some(n);
+            }
+        }
+        for v in map.values() {
+            if let Some(n) = find(v, key) {
+                return Some(n);
+            }
+        }
+        None
+    }
+    KEYS.iter().find_map(|key| find(item, key))
+}
+
+/// Extract the model's maximum output tokens from `/models` metadata, across
+/// the common provider spellings. Returning `None` lets the harness choose a
+/// bounded default instead of leaving the provider's small implicit limit in
+/// force.
+pub fn detect_max_output_from_api(item: &serde_json::Value) -> Option<u64> {
+    const KEYS: &[&str] = &[
+        "max_output_tokens",
+        "max_completion_tokens",
+        "output_token_limit",
+        "outputTokenLimit",
+        "output_token_limit_max",
+        "max_output_length",
+        "max_tokens",
+    ];
+    fn positive(value: &serde_json::Value) -> Option<u64> {
+        match value {
+            serde_json::Value::Number(n) => n
+                .as_u64()
+                .or_else(|| n.as_f64().filter(|f| f.is_finite() && *f >= 256.0).map(|f| f as u64))
                 .filter(|n| *n >= 256),
             serde_json::Value::String(s) => s
                 .trim()
@@ -591,6 +646,7 @@ mod tests {
             enabled: true,
             modalities: Some(ModelModalities::text_only()),
             context_window: Some(131_072),
+            max_output_tokens: Some(16_384),
         };
         assert_eq!(spec.effective_modalities(), ModelModalities::text_only());
     }
@@ -624,5 +680,27 @@ mod tests {
         );
         assert_eq!(detect_context_window_from_api(&json!({"max_tokens": 4096})), None);
         assert_eq!(detect_context_window_from_api(&json!({"context_length": "bogus"})), None);
+    }
+
+    #[test]
+    fn detects_output_limits_across_provider_shapes() {
+        assert_eq!(detect_max_output_from_api(&json!({"id": "a", "max_output_tokens": 32768})), Some(32768));
+        assert_eq!(
+            detect_max_output_from_api(&json!({"id": "b", "top_provider": {"max_completion_tokens": 16384}})),
+            Some(16384)
+        );
+        assert_eq!(detect_max_output_from_api(&json!({"id": "c", "max_tokens": 8192})), Some(8192));
+        assert_eq!(
+            detect_max_output_from_api(&json!({"id": "d", "capabilities": {"max_output_tokens": 65000}})),
+            Some(65000)
+        );
+        // Command Code-style metadata has no per-response cap; fall back to the
+        // harness's bounded default rather than reading context_length as output.
+        assert_eq!(
+            detect_max_output_from_api(&json!({"id": "e", "context_length": 1_000_000})),
+            None
+        );
+        assert_eq!(detect_max_output_from_api(&json!({"outputTokenLimit": "4096"})), Some(4096));
+        assert_eq!(detect_max_output_from_api(&json!({"max_output_tokens": 12})), None);
     }
 }

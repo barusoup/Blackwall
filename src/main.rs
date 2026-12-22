@@ -12,6 +12,7 @@ mod skill_manager;
 mod skills;
 mod store;
 mod tools;
+mod transcript;
 mod ui;
 mod updater;
 

@@ -493,6 +493,15 @@ fn parse_frontmatter(content: &str) -> Frontmatter {
 fn active_json(skill: &Skill, meta: Option<&ManagedMeta>) -> Value {
     let front = parse_frontmatter(&skill.content);
     let managed = skill.origin == SkillOrigin::Managed;
+    // Prompt injection is progressive: AGENTS.md is always active in full;
+    // every other skill contributes only its catalog line (name + summary).
+    // The body is loaded on demand through `action: "get"` instead of being
+    // resent on every model step.
+    let injected_bytes = if skill.name == "project/AGENTS.md" {
+        skill.content.len().min(crate::skills::MAX_SKILL_BYTES)
+    } else {
+        skill.name.len() + crate::skills::skill_description(skill).len() + 24
+    };
     json!({
         "name": skill.name,
         "origin": skill.origin.as_str(),
@@ -502,8 +511,8 @@ fn active_json(skill: &Skill, meta: Option<&ManagedMeta>) -> Value {
         "loaded": true,
         "path": skill.path,
         "bytes": skill.content.len(),
-        "injected_bytes": skill.content.len().min(crate::skills::MAX_SKILL_BYTES),
-        "prompt_truncated": skill.content.len() > crate::skills::MAX_SKILL_BYTES,
+        "injected_bytes": injected_bytes,
+        "prompt_truncated": false,
         "description": front.description.or(front.name),
         "source": meta.and_then(|m| m.source.clone()),
     })
@@ -511,6 +520,16 @@ fn active_json(skill: &Skill, meta: Option<&ManagedMeta>) -> Value {
 
 fn managed_json(name: &str, dir: &Path, content: &str, meta: &ManagedMeta) -> Value {
     let front = parse_frontmatter(content);
+    let injected_bytes = if meta.enabled {
+        name.len() + crate::skills::skill_description(&Skill {
+            name: name.to_string(),
+            path: dir.join("SKILL.md").to_string_lossy().into_owned(),
+            content: content.to_string(),
+            origin: SkillOrigin::Managed,
+        }).len() + 24
+    } else {
+        0
+    };
     json!({
         "name": name,
         "origin": "managed",
@@ -520,8 +539,10 @@ fn managed_json(name: &str, dir: &Path, content: &str, meta: &ManagedMeta) -> Va
         "loaded": meta.enabled,
         "path": dir.join("SKILL.md").to_string_lossy(),
         "bytes": content.len(),
-        "injected_bytes": if meta.enabled { content.len().min(crate::skills::MAX_SKILL_BYTES) } else { 0 },
-        "prompt_truncated": meta.enabled && content.len() > crate::skills::MAX_SKILL_BYTES,
+        "injected_bytes": injected_bytes,
+        // Bodies load on demand and are capped at MAX_GET_BYTES there; a long
+        // body remains usable via get/file reads, so the prompt is not truncated.
+        "prompt_truncated": false,
         "description": front.description.or(front.name),
         "source": meta.source,
         "added_at": meta.added_at,
@@ -815,7 +836,7 @@ mod tests {
     }
 
     #[test]
-    fn oversized_skill_is_stored_but_flagged_for_prompt_truncation() {
+    fn oversized_skill_is_stored_for_on_demand_loading() {
         let root = temp_dir("large");
         let manager = SkillsManager::with_root(
             root.clone(),
@@ -829,7 +850,14 @@ mod tests {
                 .unwrap(),
         );
         assert_eq!(added["skill"]["loaded"], true);
-        assert_eq!(added["skill"]["prompt_truncated"], true);
+        // Only the catalog line enters the prompt; the body is fetched on
+        // demand with action=get, so adding a long skill does not inflate
+        // every subsequent request.
+        assert_eq!(added["skill"]["prompt_truncated"], false);
+        assert!(
+            added["skill"]["injected_bytes"].as_u64().unwrap()
+                < crate::skills::MAX_SKILL_BYTES as u64
+        );
         let active = manager.active();
         let large = active.iter().find(|s| s.name == "large").unwrap();
         assert!(large.content.len() > crate::skills::MAX_SKILL_BYTES);

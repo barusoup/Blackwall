@@ -1,3 +1,7 @@
+---
+name: skill-manager
+description: Find, review, install, author, update, enable, disable, or remove Blackwall's persistent managed skills.
+---
 # Managing your own skills
 
 Blackwall gives you a `manage_skills` tool for your own persistent skills. They live in Blackwall's managed skills directory (shown by `action: "list"`), are injected into your system prompt automatically, and take effect on your next model step without restarting the app. Built-in, project, and user-configured directory skills are visible but read-only.

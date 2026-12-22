@@ -1,3 +1,7 @@
+---
+name: mcp-servers
+description: Add, update, reload, enable, disable, or remove Blackwall's own MCP servers live with manage_mcp.
+---
 # Blackwall MCP servers
 
 Blackwall has its own built-in MCP registry. You can add, change, enable, disable, reload, and remove its servers live with the `manage_mcp` tool. Never tell the user to restart Blackwall or edit its config by hand for these changes, and do not hand-edit Blackwall's `config.json` when `manage_mcp` is available.
