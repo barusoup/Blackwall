@@ -19,7 +19,7 @@ use std::fs;
 use std::io::{BufRead, BufReader};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone)]
 pub enum StreamEvent {
@@ -46,8 +46,8 @@ pub enum StreamEvent {
 
 pub struct RunRequest {
     /// Durable thread id: used for the prompt-cache key, per-thread API
-    /// transcript persistence, tool-output spill storage, and telemetry.
-    /// Empty disables those side effects (useful in isolated tests).
+    /// transcript persistence, and telemetry. Empty disables those side
+    /// effects (useful in isolated tests).
     pub thread_id: String,
     pub provider: ProviderConfig,
     pub model_id: String,
@@ -884,12 +884,34 @@ fn retry_delay(attempt: u32, retry_after: Option<&str>) -> Duration {
     if let Some(raw) = retry_after
         && let Ok(secs) = raw.trim().parse::<u64>()
     {
-        return Duration::from_secs(secs.clamp(1, 10));
+        // Honor the server's requested delay exactly (including zero).
+        return Duration::from_secs(secs);
     }
     match attempt {
         1 => Duration::from_millis(500),
         2 => Duration::from_millis(1500),
         _ => Duration::from_millis(4000),
+    }
+}
+
+/// Wait for `delay`, checking cancellation frequently. Returns `true` when
+/// cancelled. Recovery retries have no attempt ceiling; this is what lets the
+/// user stop a retry loop promptly instead of imposing a hard limit.
+fn sleep_unless_cancelled(delay: Duration, cancel: &AtomicBool) -> bool {
+    let deadline = Instant::now().checked_add(delay);
+    loop {
+        if cancel.load(Ordering::SeqCst) {
+            return true;
+        }
+        let Some(deadline) = deadline else {
+            std::thread::sleep(Duration::from_millis(50));
+            continue;
+        };
+        let now = Instant::now();
+        if now >= deadline {
+            return false;
+        }
+        std::thread::sleep((deadline - now).min(Duration::from_millis(50)));
     }
 }
 
@@ -1054,22 +1076,6 @@ fn emit_visible_content(
         }
         *emitted_content_bytes += display.len();
         on_event(StreamEvent::ContentDelta(display));
-    }
-}
-
-fn safe_thread_segment(thread_id: &str) -> String {
-    thread_id
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' { c } else { '_' })
-        .collect()
-}
-
-fn tool_spill_dir(thread_id: &str) -> std::path::PathBuf {
-    let root = crate::config::data_dir();
-    if thread_id.is_empty() {
-        root.join("tool-output")
-    } else {
-        root.join("threads").join(safe_thread_segment(thread_id)).join("tool-output")
     }
 }
 
@@ -1523,17 +1529,6 @@ fn run_turn_inner(req: RunRequest, mut on_event: impl FnMut(StreamEvent)) -> Tur
     let mut usage_anchor: Option<UsageAnchor> = None;
     let mut next_compact_retry = 0u64;
     let mut pending_force_compact: Option<String> = None;
-    let mut overflow_recoveries = 0u32;
-    let spill_nonce = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let mut spill_seq = 0usize;
-    const MAX_OUTPUT_LIMIT_RECOVERIES: u32 = 12;
-    const MAX_TRANSPORT_RECOVERIES: u32 = 4;
-    const MAX_EMPTY_RETRIES: u32 = 2;
-    const MAX_HTTP_RETRIES: u32 = 3;
-    const MAX_PARAM_RETRIES: u32 = 8;
 
     on_event(StreamEvent::Status("Thinking…".into()));
 
@@ -1728,9 +1723,8 @@ fn run_turn_inner(req: RunRequest, mut on_event: impl FnMut(StreamEvent)) -> Tur
         }
 
         let request_len = messages.len();
-        // ----- Request with bounded transport/parameter/overflow recovery -----
-        let mut http_retries_step = 0u32;
-        let mut param_retries = 0u32;
+        // ----- Request with adaptive parameter/overflow recovery; transient
+        // transport failures retry until the request succeeds or is cancelled -----
         let resp = loop {
             let body = build_main_body(
                 &req,
@@ -1762,33 +1756,37 @@ fn run_turn_inner(req: RunRequest, mut on_event: impl FnMut(StreamEvent)) -> Tur
                     } else {
                         format!("request failed: HTTP {code}: {detail}")
                     };
-                    if is_context_overflow(&lower) && overflow_recoveries < 2 {
-                        overflow_recoveries += 1;
+                    if is_context_overflow(&lower) {
                         pending_force_compact = Some(rendered);
                         on_event(StreamEvent::Status(
                             "Context window full — compacting and retrying…".into(),
                         ));
                         continue 'turn;
                     }
-                    if code == 400 && param_retries < MAX_PARAM_RETRIES {
+                    if code == 400 {
                         let reasoning_sent = body.get("reasoning_effort").is_some()
                             || body
                                 .pointer("/chat_template_kwargs/enable_thinking")
                                 .is_some();
                         if adapt_request_tuning(&mut tuning, &lower, reasoning_sent) {
-                            param_retries += 1;
                             continue;
                         }
                     }
-                    if is_transient_status(code) && http_retries_step < MAX_HTTP_RETRIES {
-                        http_retries_step += 1;
+                    if is_transient_status(code) {
                         metrics.http_retries += 1;
-                        let delay = retry_delay(http_retries_step, retry_after.as_deref());
+                        let delay = retry_delay(metrics.http_retries, retry_after.as_deref());
+                        let when = if delay.is_zero() {
+                            "immediately".to_string()
+                        } else {
+                            format!("in {}s", delay.as_secs().max(1))
+                        };
                         on_event(StreamEvent::Status(format!(
-                            "Provider busy (HTTP {code}) — retrying in {}s…",
-                            delay.as_secs().max(1)
+                            "Provider busy (HTTP {code}) — retrying {when}…"
                         )));
-                        std::thread::sleep(delay);
+                        if sleep_unless_cancelled(delay, &req.cancel) {
+                            on_event(StreamEvent::Done);
+                            return metrics;
+                        }
                         continue;
                     }
                     metrics.error = Some(rendered.clone());
@@ -1796,21 +1794,17 @@ fn run_turn_inner(req: RunRequest, mut on_event: impl FnMut(StreamEvent)) -> Tur
                     return metrics;
                 }
                 Err(e) => {
-                    let rendered = format!("request failed: {e}");
-                    if http_retries_step < MAX_HTTP_RETRIES {
-                        http_retries_step += 1;
-                        metrics.http_retries += 1;
-                        let delay = retry_delay(http_retries_step, None);
-                        on_event(StreamEvent::Status(format!(
-                            "Connection problem — retrying in {}s…",
-                            delay.as_secs().max(1)
-                        )));
-                        std::thread::sleep(delay);
-                        continue;
+                    metrics.http_retries += 1;
+                    let delay = retry_delay(metrics.http_retries, None);
+                    on_event(StreamEvent::Status(format!(
+                        "Connection problem ({e}) — retrying in {}s…",
+                        delay.as_secs().max(1),
+                    )));
+                    if sleep_unless_cancelled(delay, &req.cancel) {
+                        on_event(StreamEvent::Done);
+                        return metrics;
                     }
-                    metrics.error = Some(rendered.clone());
-                    on_event(StreamEvent::Error(rendered));
-                    return metrics;
+                    continue;
                 }
             }
         };
@@ -2022,9 +2016,9 @@ fn run_turn_inner(req: RunRequest, mut on_event: impl FnMut(StreamEvent)) -> Tur
         let truncated_tool_call =
             ((limit_reached || !complete) && !pending_calls.is_empty()) || raw_tool_malformed;
 
-        // Completely silent completion: retry a couple of times (DSH/Pi retry
-        // EMPTY_RESPONSE), then fail clearly without a retry storm and leave the
-        // thread immediately usable for the next prompt.
+        // Completely silent completion: keep retrying (with status and a short
+        // pause) until the model answers or the user cancels. There is no
+        // attempt ceiling that turns a slow/empty backend into a hard failure.
         if complete
             && !limit_reached
             && pending_calls.is_empty()
@@ -2032,23 +2026,16 @@ fn run_turn_inner(req: RunRequest, mut on_event: impl FnMut(StreamEvent)) -> Tur
             && !had_reasoning
             && !raw_tool_malformed
         {
-            if metrics.empty_retries < MAX_EMPTY_RETRIES {
-                metrics.empty_retries += 1;
-                on_event(StreamEvent::Status(format!(
-                    "Empty reply — retrying ({}/{})…",
-                    metrics.empty_retries, MAX_EMPTY_RETRIES
-                )));
-                std::thread::sleep(Duration::from_millis(350));
-                continue 'turn;
+            metrics.empty_retries += 1;
+            on_event(StreamEvent::Status(format!(
+                "Empty reply — retrying (attempt {})…",
+                metrics.empty_retries
+            )));
+            if sleep_unless_cancelled(Duration::from_millis(350), &req.cancel) {
+                on_event(StreamEvent::Done);
+                return metrics;
             }
-            let reason = finish_reason.as_deref().unwrap_or("none");
-            let msg = format!(
-                "provider returned an empty response with no content, reasoning, or tool calls after {} attempts (finish_reason: {reason})",
-                MAX_EMPTY_RETRIES + 1
-            );
-            metrics.error = Some(msg.clone());
-            on_event(StreamEvent::Error(msg));
-            return metrics;
+            continue 'turn;
         }
 
         // Normal completion with a non-empty answer and no tool calls. (A
@@ -2097,51 +2084,23 @@ fn run_turn_inner(req: RunRequest, mut on_event: impl FnMut(StreamEvent)) -> Tur
                 && pending_calls.is_empty()
                 && !raw_tool_malformed;
             if interrupted && no_output {
-                // Nothing reached the UI or conversation yet: retrying the exact
-                // same request is safe and keeps cache warm.
-                if metrics.transport_recoveries < MAX_TRANSPORT_RECOVERIES {
-                    metrics.transport_recoveries += 1;
-                    let detail = read_error
-                        .clone()
-                        .unwrap_or_else(|| "stream ended without a finish reason or [DONE]".into());
-                    on_event(StreamEvent::Status(format!(
-                        "Stream interrupted ({detail}) — retrying…"
-                    )));
-                    let delay = retry_delay(metrics.transport_recoveries, None);
-                    std::thread::sleep(delay.min(Duration::from_millis(1500)));
-                    continue 'turn;
+                // Nothing reached the UI or conversation yet: retrying the
+                // exact same request is safe and keeps the prefix cache warm.
+                metrics.transport_recoveries += 1;
+                let detail = read_error
+                    .clone()
+                    .unwrap_or_else(|| "stream ended without a finish reason or [DONE]".into());
+                on_event(StreamEvent::Status(format!(
+                    "Stream interrupted ({detail}) — retrying (attempt {})…",
+                    metrics.transport_recoveries
+                )));
+                let delay = retry_delay(metrics.transport_recoveries, None)
+                    .min(Duration::from_millis(1500));
+                if sleep_unless_cancelled(delay, &req.cancel) {
+                    on_event(StreamEvent::Done);
+                    return metrics;
                 }
-                let msg = format!(
-                    "model stream was interrupted before producing any output after {} attempts{}",
-                    MAX_TRANSPORT_RECOVERIES + 1,
-                    read_error.map(|e| format!(": {e}")).unwrap_or_default()
-                );
-                metrics.error = Some(msg.clone());
-                on_event(StreamEvent::Error(msg));
-                return metrics;
-            }
-            let cap_hit = if limit_reached || raw_tool_malformed {
-                metrics.output_limit_recoveries >= MAX_OUTPUT_LIMIT_RECOVERIES
-            } else {
-                metrics.transport_recoveries >= MAX_TRANSPORT_RECOVERIES
-            };
-            if cap_hit {
-                let msg = if limit_reached {
-                    format!(
-                        "model was still hitting the output token limit after {MAX_OUTPUT_LIMIT_RECOVERIES} continuation attempts without finishing its reply"
-                    )
-                } else if raw_tool_malformed {
-                    format!(
-                        "model kept producing incomplete or malformed tool calls after {MAX_OUTPUT_LIMIT_RECOVERIES} attempts"
-                    )
-                } else {
-                    format!(
-                        "model stream kept ending early after {MAX_TRANSPORT_RECOVERIES} continuation attempts"
-                    )
-                };
-                metrics.error = Some(msg.clone());
-                on_event(StreamEvent::Error(msg));
-                return metrics;
+                continue 'turn;
             }
             if limit_reached || raw_tool_malformed {
                 metrics.output_limit_recoveries += 1;
@@ -2328,17 +2287,10 @@ fn run_turn_inner(req: RunRequest, mut on_event: impl FnMut(StreamEvent)) -> Tur
             &mut session,
             &mut on_event,
         );
-        let spill_dir = tool_spill_dir(&req.thread_id);
-        for (call_idx, (id, output, images)) in outputs.into_iter().enumerate() {
-            // Bound every tool result before it enters history. Large raw
-            // output is never lost: it is spilled to a per-thread file and the
-            // model receives head + tail + the exact retrieval path.
-            spill_seq += 1;
-            let shaped = tools::shape_tool_output(
-                &output,
-                &spill_dir,
-                &format!("tool-{spill_nonce}-{spill_seq}-{call_idx}"),
-            );
+        for (id, output, images) in outputs.into_iter() {
+            // Every tool result reaches the model in full. There is no
+            // harness-side character budget that drops the middle of a result.
+            let shaped = output;
             if !images.is_empty() && modalities.image {
                 // Frame tool results ride as native image parts so an
                 // image-capable model actually sees the extracted frames.
@@ -3899,7 +3851,7 @@ line two
     }
 
     #[test]
-    fn completely_empty_reply_fails_once_and_the_next_prompt_still_works() {
+    fn empty_replies_retry_beyond_the_old_limit_and_the_next_prompt_still_works() {
         use std::net::TcpListener;
 
         let dir = std::env::temp_dir().join(format!(
@@ -3910,12 +3862,22 @@ line two
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let server = std::thread::spawn(move || {
-            // A truly silent completion is retried twice, then surfaced once.
-            for _ in 0..3 {
+            // Four silent completions exceed the old fixed cap of two empty
+            // retries; the turn must still keep trying and recover.
+            for _ in 0..4 {
                 let (mut s, _) = listener.accept().unwrap();
                 let (_h, _b) = mock_read_http(&mut s);
                 mock_sse_reply(&mut s, &[json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]})]);
             }
+            let (mut ok, _) = listener.accept().unwrap();
+            let (_h, _b) = mock_read_http(&mut ok);
+            mock_sse_reply(
+                &mut ok,
+                &[
+                    json!({"choices":[{"index":0,"delta":{"content":"Recovered after empty replies."}}]}),
+                    json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}),
+                ],
+            );
             // The very next user prompt is a new turn and must reach the model
             // normally, without inheriting any in-flight or recovery state.
             let (mut s2, _) = listener.accept().unwrap();
@@ -3932,16 +3894,19 @@ line two
         let req = mock_request(addr, &dir, Some("xhigh"), vec![user_msg("First prompt")]);
         let mut first_events = Vec::new();
         let first = run_turn_with_metrics(req, |ev| first_events.push(ev));
-        assert_eq!(first.steps, 3, "a silent response is retried twice, then surfaced once");
-        assert_eq!(first.empty_retries, 2);
-        let err = first.error.expect("blank provider response must fail clearly");
-        assert!(err.contains("empty response with no content, reasoning, or tool calls"), "{err}");
-        assert!(err.contains("after 3 attempts"), "{err}");
-        assert!(err.contains("finish_reason: stop"), "{err}");
-        assert_eq!(first_events.iter().filter(|ev| matches!(ev, StreamEvent::Error(_))).count(), 1);
-        assert_eq!(first_events.iter().filter(|ev| matches!(ev, StreamEvent::Status(s) if s.contains("Empty reply — retrying"))).count(), 2);
-        assert!(!first_events.iter().any(|ev| matches!(ev, StreamEvent::Status(s) if s.contains("continuing"))));
-        assert!(!first_events.iter().any(|ev| matches!(ev, StreamEvent::Done)));
+        assert_eq!(first.error, None, "{first_events:?}");
+        assert_eq!(first.steps, 5, "four empty replies followed by one successful answer");
+        assert_eq!(first.empty_retries, 4);
+        assert_eq!(first.final_content, "Recovered after empty replies.");
+        assert_eq!(first_events.iter().filter(|ev| matches!(ev, StreamEvent::Error(_))).count(), 0);
+        assert_eq!(
+            first_events
+                .iter()
+                .filter(|ev| matches!(ev, StreamEvent::Status(s) if s.contains("Empty reply — retrying")))
+                .count(),
+            4
+        );
+        assert!(first_events.iter().any(|ev| matches!(ev, StreamEvent::Done)));
 
         let second_req = mock_request(addr, &dir, Some("xhigh"), vec![user_msg("Second prompt")]);
         let mut second_events = Vec::new();
@@ -3955,7 +3920,7 @@ line two
     }
 
     #[test]
-    fn http_error_body_is_included_and_refusal_finish_reasons_do_not_loop() {
+    fn transient_http_errors_retry_without_a_fixed_ceiling_and_refusals_are_terminal() {
         use std::io::Write;
         use std::net::TcpListener;
 
@@ -3969,8 +3934,9 @@ line two
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let server = std::thread::spawn(move || {
-            // Rate limiting is transient: initial attempt + 3 bounded retries.
-            for _ in 0..4 {
+            // Rate limiting is transient. Five retries exceed the old bound of
+            // three and must still be followed by the real successful answer.
+            for _ in 0..5 {
                 let (mut s, _) = listener.accept().unwrap();
                 let (_h, _b) = mock_read_http(&mut s);
                 let body = r#"{"error":{"message":"Rate limit exceeded for this model"}}"#;
@@ -3982,17 +3948,51 @@ line two
                 .unwrap();
                 s.flush().unwrap();
             }
+            let (mut s, _) = listener.accept().unwrap();
+            let (_h, _b) = mock_read_http(&mut s);
+            mock_sse_reply(
+                &mut s,
+                &[
+                    json!({"choices":[{"index":0,"delta":{"content":"Answered after rate limits."}}]}),
+                    json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}),
+                ],
+            );
+        });
+        let req = mock_request(addr, &dir, Some("high"), vec![user_msg("Hello.")]);
+        let mut events = Vec::new();
+        let metrics = run_turn_with_metrics(req, |ev| events.push(ev));
+        assert_eq!(metrics.error, None, "{events:?}");
+        assert_eq!(metrics.final_content, "Answered after rate limits.");
+        assert_eq!(metrics.steps, 1);
+        assert_eq!(metrics.http_retries, 5, "429 is retried until the provider answers");
+        assert!(events.iter().any(|ev| matches!(ev, StreamEvent::Done)));
+        server.join().unwrap();
+
+        // 2) A non-transient HTTP error surfaces its body once, with no retries.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let (_h, _b) = mock_read_http(&mut s);
+            let body = r#"{"error":{"message":"Invalid API key for this provider"}}"#;
+            write!(
+                s,
+                "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+            s.flush().unwrap();
         });
         let req = mock_request(addr, &dir, Some("high"), vec![user_msg("Hello.")]);
         let metrics = run_turn_with_metrics(req, |_| {});
-        let error = metrics.error.expect("HTTP error surfaced");
-        assert!(error.contains("HTTP 429"), "{error}");
-        assert!(error.contains("Rate limit exceeded for this model"), "{error}");
+        let error = metrics.error.expect("non-transient HTTP error surfaced");
+        assert!(error.contains("HTTP 401"), "{error}");
+        assert!(error.contains("Invalid API key for this provider"), "{error}");
         assert_eq!(metrics.steps, 0);
-        assert_eq!(metrics.http_retries, 3, "429 is retried a bounded number of times");
+        assert_eq!(metrics.http_retries, 0, "non-transient errors are not retried");
         server.join().unwrap();
 
-        // 2) A deliberate provider refusal is terminal, never retried.
+        // 3) A deliberate provider refusal is terminal, never retried.
         for finish in ["content_filter", "refusal", "error", "safety"] {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let addr = listener.local_addr().unwrap();
@@ -4013,6 +4013,57 @@ line two
             assert!(!events.iter().any(|ev| matches!(ev, StreamEvent::Done)), "{finish}");
             server.join().unwrap();
         }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn long_retry_after_is_honored_without_blocking_cancellation() {
+        use std::io::Write;
+        use std::net::TcpListener;
+        use std::sync::mpsc;
+        use std::time::Instant;
+
+        let dir = make_live_temp_dir("cancel_retry_wait");
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let (_h, _b) = mock_read_http(&mut s);
+            let body = r#"{"error":{"message":"Rate limit exceeded for this model"}}"#;
+            write!(
+                s,
+                "HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json\r\nRetry-After: 3600\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+            s.flush().unwrap();
+        });
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut req = mock_request(addr, &dir, Some("high"), vec![user_msg("Hello.")]);
+        req.cancel = Arc::clone(&cancel);
+        let (waiting_tx, waiting_rx) = mpsc::channel::<()>();
+        let worker = std::thread::spawn(move || {
+            let mut events = Vec::new();
+            let metrics = run_turn_with_metrics(req, |ev| {
+                if matches!(&ev, StreamEvent::Status(s) if s.contains("Provider busy (HTTP 429)")) {
+                    let _ = waiting_tx.send(());
+                }
+                events.push(ev);
+            });
+            (metrics, events)
+        });
+        waiting_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("retry status should be emitted before the long wait");
+        let cancelled_at = Instant::now();
+        cancel.store(true, Ordering::SeqCst);
+        let (metrics, events) = worker.join().expect("cancelled retry wait should return promptly");
+        assert!(cancelled_at.elapsed() < Duration::from_secs(3), "cancel took {:?}", cancelled_at.elapsed());
+        assert_eq!(metrics.http_retries, 1);
+        assert_eq!(metrics.error, None, "cancellation is not an error");
+        assert!(events.iter().any(|ev| matches!(ev, StreamEvent::Done)));
+        assert!(!events.iter().any(|ev| matches!(ev, StreamEvent::Error(_))));
+        server.join().unwrap();
         let _ = fs::remove_dir_all(&dir);
     }
 

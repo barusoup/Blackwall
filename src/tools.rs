@@ -1,10 +1,9 @@
 use crate::skills::truncate_utf8;
 use serde_json::{json, Value};
 use std::fs;
-use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 const MAX_READ_LINES: usize = 250;
@@ -117,7 +116,7 @@ pub fn builtin_tools() -> Vec<Value> {
             "type": "function",
             "function": {
                 "name": "run_command",
-                "description": "Run a shell command in the workspace and return exit code and output. Large output is capped inline; the full text is saved to a file named in the notice.",
+                "description": "Run a shell command in the workspace and return its complete exit code and stdout/stderr output.",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -1225,12 +1224,6 @@ fn search_one_file(
     }
 }
 
-fn read_stream(mut stream: impl Read) -> Vec<u8> {
-    let mut out = Vec::new();
-    let _ = stream.read_to_end(&mut out);
-    out
-}
-
 /// Strip ANSI CSI and OSC escape sequences from shell output.
 pub fn strip_ansi(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
@@ -1270,133 +1263,6 @@ pub fn strip_ansi(s: &str) -> String {
     out
 }
 
-/// Byte budget for a tool result handed to the model. Results longer than this
-/// are represented by a bounded head + omission notice + bounded tail, with the
-/// complete raw text spilled to a file.
-pub const MAX_TOOL_RESULT_CHARS: usize = 20_000;
-/// Byte budget for the head of a truncated tool result. Counted in UTF-8 bytes,
-/// like [`MAX_TOOL_RESULT_CHARS`], so Unicode never pushes the result over budget.
-pub const TOOL_RESULT_HEAD_CHARS: usize = 5_000;
-
-/// Shape a tool result for the model.
-///
-/// If `raw` fits within [`MAX_TOOL_RESULT_CHARS`] bytes it is returned unchanged
-/// and nothing is written. Otherwise the complete raw text is written to
-/// `spill_dir/<file_stem>.txt` (creating `spill_dir` as needed) and the returned
-/// string is a bounded head (up to [`TOOL_RESULT_HEAD_CHARS`] bytes), an
-/// omission notice naming the absolute spill path plus byte/line counts, and a
-/// bounded tail. All slicing is UTF-8-safe, and the shaped result stays within
-/// [`MAX_TOOL_RESULT_CHARS`] bytes whenever the notice fits in the budget. If
-/// the spill write fails, the head and tail are still returned with a notice
-/// that the spill failed.
-pub fn shape_tool_output(raw: &str, spill_dir: &std::path::Path, file_stem: &str) -> String {
-    shape_tool_output_with_limits(
-        raw,
-        spill_dir,
-        file_stem,
-        MAX_TOOL_RESULT_CHARS,
-        TOOL_RESULT_HEAD_CHARS,
-    )
-}
-
-/// Byte-bounded core of [`shape_tool_output`], parameterized so tests can probe
-/// tiny/odd limits without panicking. When `max_bytes` is too small to hold the
-/// notice, the notice is still emitted (the result may then exceed `max_bytes`).
-fn shape_tool_output_with_limits(
-    raw: &str,
-    spill_dir: &Path,
-    file_stem: &str,
-    max_bytes: usize,
-    head_bytes: usize,
-) -> String {
-    if raw.len() <= max_bytes {
-        return raw.to_string();
-    }
-
-    let total_bytes = raw.len();
-    let total_lines = raw.lines().count();
-    let stem = if file_stem.trim().is_empty() {
-        "tool_output"
-    } else {
-        file_stem
-    };
-    let spill_path = spill_dir.join(format!("{stem}.txt"));
-
-    // Only truncated output touches the filesystem.
-    let spill_result: Result<(), String> = (|| {
-        fs::create_dir_all(spill_dir).map_err(|e| e.to_string())?;
-        fs::write(&spill_path, raw.as_bytes()).map_err(|e| e.to_string())
-    })();
-    let display_path = display_abs_path(&spill_path);
-    let spill_error = spill_result.err();
-
-    let notice = |omitted: usize| -> String {
-        if let Some(err) = &spill_error {
-            format!(
-                "\n\n[... output trimmed for context: {total_bytes} bytes / {total_lines} lines total; omitted {omitted} bytes. Full-output spill failed: {err} (path: {display_path}). Inspect earlier output or rerun a narrower command. ...]\n\n"
-            )
-        } else {
-            format!(
-                "\n\n[... output trimmed for context: {total_bytes} bytes / {total_lines} lines total; omitted {omitted} bytes. Full output saved at {display_path}. Use read_file with start_line/end_line or search_files on that path to inspect omitted parts. ...]\n\n"
-            )
-        }
-    };
-
-    // Budget in bytes: head + notice + tail <= max_bytes whenever it fits.
-    // Size the notice pessimistically first (omitted <= total_bytes, so the
-    // actual notice can only be shorter); this keeps the final string bounded.
-    let estimate = notice(total_bytes).len();
-    let head = truncate_utf8(raw, head_bytes.min(max_bytes));
-    let tail_budget = max_bytes.saturating_sub(head.len().saturating_add(estimate));
-    let tail = utf8_suffix(raw, tail_budget);
-    let omitted = total_bytes.saturating_sub(head.len().saturating_add(tail.len()));
-    let notice = notice(omitted);
-
-    let mut shaped = String::with_capacity(head.len() + notice.len() + tail.len());
-    shaped.push_str(head);
-    shaped.push_str(&notice);
-    shaped.push_str(tail);
-    shaped
-}
-
-/// Absolute path for display in notices. Prefers the canonical path (resolving
-/// `..`/symlinks) and strips the Windows `\\?\` verbatim prefix so the path is
-/// usable with `read_file`.
-fn display_abs_path(path: &Path) -> String {
-    let abs = fs::canonicalize(path).unwrap_or_else(|_| {
-        if path.is_absolute() {
-            path.to_path_buf()
-        } else {
-            std::env::current_dir()
-                .map(|cwd| cwd.join(path))
-                .unwrap_or_else(|_| path.to_path_buf())
-        }
-    });
-    let text = abs.to_string_lossy().into_owned();
-    #[cfg(windows)]
-    {
-        if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
-            return format!(r"\\{rest}");
-        }
-        if let Some(rest) = text.strip_prefix(r"\\?\") {
-            return rest.to_string();
-        }
-    }
-    text
-}
-
-/// Last at most `max_bytes` bytes of `s`, never splitting a UTF-8 code point.
-fn utf8_suffix(s: &str, max_bytes: usize) -> &str {
-    if s.len() <= max_bytes {
-        return s;
-    }
-    let mut start = s.len() - max_bytes;
-    while start < s.len() && !s.is_char_boundary(start) {
-        start += 1;
-    }
-    &s[start..]
-}
-
 #[cfg(windows)]
 fn kill_process_tree(pid: u32) {
     use std::os::windows::process::CommandExt;
@@ -1411,6 +1277,120 @@ fn kill_process_tree(pid: u32) {
         .stderr(Stdio::null())
         .creation_flags(CREATE_NO_WINDOW)
         .status();
+}
+
+/// A Windows Job Object grouping the command with every descendant it creates.
+/// `TerminateJobObject` stops even grandchildren whose intermediate parent has
+/// already exited (the case `taskkill /T` cannot discover). The job deliberately
+/// does not use kill-on-close, so a background server started intentionally by
+/// a completed command is left alone; only cancellation/explicit timeout stops
+/// the group.
+#[cfg(windows)]
+struct ProcessJob {
+    handle: windows_sys::Win32::Foundation::HANDLE,
+}
+
+#[cfg(windows)]
+impl ProcessJob {
+    fn assign(pid: u32) -> Option<Self> {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::JobObjects::{AssignProcessToJobObject, CreateJobObjectW};
+        use windows_sys::Win32::System::Threading::{
+            OpenProcess, PROCESS_SET_QUOTA, PROCESS_TERMINATE,
+        };
+        unsafe {
+            let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+            if job.is_null() {
+                return None;
+            }
+            let process = OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, 0, pid);
+            if process.is_null() {
+                CloseHandle(job);
+                return None;
+            }
+            let assigned = AssignProcessToJobObject(job, process) != 0;
+            CloseHandle(process);
+            if !assigned {
+                CloseHandle(job);
+                return None;
+            }
+            Some(Self { handle: job })
+        }
+    }
+
+    fn terminate(&self) {
+        unsafe {
+            let _ = windows_sys::Win32::System::JobObjects::TerminateJobObject(self.handle, 1);
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for ProcessJob {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = windows_sys::Win32::Foundation::CloseHandle(self.handle);
+        }
+    }
+}
+
+/// A private temporary file used to capture child output. Using files instead
+/// of anonymous pipes means a detached grandchild that inherited the handles
+/// can never keep a finished tool call blocked waiting for EOF.
+static RUN_CAPTURE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+struct CapturedOutput {
+    path: PathBuf,
+    file: Option<fs::File>,
+}
+
+impl CapturedOutput {
+    fn create(tag: &str) -> Result<Self, String> {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let seq = RUN_CAPTURE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir();
+        for attempt in 0..16u64 {
+            let path = dir.join(format!(
+                "blackwall-run-{}-{nanos}-{seq}-{attempt}.{tag}",
+                std::process::id()
+            ));
+            match fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path)
+            {
+                Ok(file) => {
+                    return Ok(Self {
+                        path,
+                        file: Some(file),
+                    });
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(format!("run_command: create output capture: {e}")),
+            }
+        }
+        Err("run_command: could not allocate a unique output capture file".into())
+    }
+
+    fn take_file(&mut self) -> fs::File {
+        self.file.take().expect("capture file already handed off")
+    }
+
+    fn read(&self) -> Vec<u8> {
+        fs::read(&self.path).unwrap_or_default()
+    }
+}
+
+impl Drop for CapturedOutput {
+    fn drop(&mut self) {
+        // Close our handle first if the child never took ownership (for
+        // example, a failed spawn), then remove the capture file.
+        self.file.take();
+        let _ = fs::remove_file(&self.path);
+    }
 }
 
 fn tool_run_command(
@@ -1447,25 +1427,22 @@ fn tool_run_command(
         c
     };
 
+    let mut stdout_capture = CapturedOutput::create("out")?;
+    let mut stderr_capture = CapturedOutput::create("err")?;
     let mut child = cmd
         .current_dir(&work_dir)
         .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stdout(Stdio::from(stdout_capture.take_file()))
+        .stderr(Stdio::from(stderr_capture.take_file()))
         .spawn()
         .map_err(|e| format!("run_command: {e}"))?;
     #[cfg(windows)]
     let child_pid = child.id();
-
-    // Drain stdout and stderr concurrently before waiting so >4KB pipes never deadlock on Windows.
-    let stdout_handle = child
-        .stdout
-        .take()
-        .map(|s| std::thread::spawn(move || read_stream(s)));
-    let stderr_handle = child
-        .stderr
-        .take()
-        .map(|s| std::thread::spawn(move || read_stream(s)));
+    // Assign immediately after spawn, before PowerShell has time to launch
+    // grandchildren. Failure to create/assign the job is non-fatal: taskkill
+    // remains the fallback cleanup path.
+    #[cfg(windows)]
+    let child_job = ProcessJob::assign(child_pid);
 
     let start = Instant::now();
     let deadline = timeout_secs.and_then(|secs| start.checked_add(Duration::from_secs(secs)));
@@ -1480,11 +1457,14 @@ fn tool_run_command(
             }
             Ok(None) => {
                 if cancel.load(Ordering::SeqCst) {
-                    // On Windows PowerShell grandchildren can hold the stdout/stderr pipes
-                    // open; kill the whole tree before reaping the direct child so the
-                    // reader threads finish promptly.
+                    // Stop descendants before reaping the direct child.
                     #[cfg(windows)]
-                    kill_process_tree(child_pid);
+                    {
+                        if let Some(job) = child_job.as_ref() {
+                            job.terminate();
+                        }
+                        kill_process_tree(child_pid);
+                    }
                     let _ = child.kill();
                     let _ = child.wait();
                     killed_reason = Some("[cancelled]".into());
@@ -1492,7 +1472,12 @@ fn tool_run_command(
                 }
                 if deadline.is_some_and(|d| Instant::now() >= d) {
                     #[cfg(windows)]
-                    kill_process_tree(child_pid);
+                    {
+                        if let Some(job) = child_job.as_ref() {
+                            job.terminate();
+                        }
+                        kill_process_tree(child_pid);
+                    }
                     let _ = child.kill();
                     let _ = child.wait();
                     killed_reason = Some(format!("[timed out after {}s]", timeout_secs.unwrap_or(0)));
@@ -1507,8 +1492,12 @@ fn tool_run_command(
         }
     }
 
-    let out_bytes = stdout_handle.and_then(|h| h.join().ok()).unwrap_or_default();
-    let err_bytes = stderr_handle.and_then(|h| h.join().ok()).unwrap_or_default();
+    // The command is finished when the direct process exits. Any detached
+    // process it intentionally left running keeps its own inherited handles;
+    // it must not hold this tool call open. Reading the files snapshots exactly
+    // what the command produced without waiting for those descendants.
+    let out_bytes = stdout_capture.read();
+    let err_bytes = stderr_capture.read();
 
     let mut combined = String::new();
     let stdout_str = strip_ansi(&String::from_utf8_lossy(&out_bytes));
@@ -2286,206 +2275,111 @@ mod tests {
     }
 
     #[test]
-    fn shape_tool_output_short_output_is_unchanged_and_writes_no_file() {
-        let base = make_temp_dir("shape_short");
-        let spill_dir = base.join("spill");
-        let raw = "short output\nwith two lines — ünicode 🙂";
-        let shaped = shape_tool_output(raw, &spill_dir, "short");
-        assert_eq!(shaped, raw);
-        assert!(!spill_dir.exists(), "short output must not create the spill dir");
-
-        // Exactly at the budget is still a pass-through.
-        let at_limit = "x".repeat(MAX_TOOL_RESULT_CHARS);
-        let shaped_at_limit = shape_tool_output(&at_limit, &spill_dir, "at_limit");
-        assert_eq!(shaped_at_limit, at_limit);
-        assert!(!spill_dir.exists(), "output at the budget must not spill");
-
-        let _ = fs::remove_dir_all(base);
+    fn run_command_returns_large_output_in_full_without_truncation() {
+        let dir = make_temp_dir("run_large");
+        let pdir = dir.to_string_lossy().to_string();
+        let cancel = AtomicBool::new(false);
+        let mut session = ToolSession::new();
+        let cmd = "$s = 'Z' * 60000; Write-Output ('HEAD-' + $s + '-TAIL')";
+        let res = exec_builtin("run_command", &json!({"command": cmd}), &pdir, &cancel, &mut session);
+        assert!(res.starts_with("exit_code: 0"), "{}", &res[..res.len().min(200)]);
+        assert!(res.contains("HEAD-"), "head missing from result of {} bytes", res.len());
+        assert!(res.contains("-TAIL"), "tail missing from result of {} bytes", res.len());
+        assert!(res.len() > 60_000, "large output was truncated to {} bytes", res.len());
+        assert!(!res.contains("output trimmed"), "output must not be truncated or spilled");
+        let _ = fs::remove_dir_all(dir);
     }
 
+    #[cfg(windows)]
     #[test]
-    fn shape_tool_output_large_ascii_is_bounded_with_head_tail_notice_and_spill() {
-        let base = make_temp_dir("shape_large");
-        let spill_dir = base.join("nested").join("spill");
-        let mut raw = String::from("HEAD-MARKER-START\n");
-        for i in 0..1000 {
-            raw.push_str(&format!("row {i:04} abcdefghijklmnopqrstuvwxyz\n"));
-        }
-        raw.push_str("MIDDLE-OMITTED-MARKER\n");
-        for i in 1000..2000 {
-            raw.push_str(&format!("row {i:04} abcdefghijklmnopqrstuvwxyz\n"));
-        }
-        raw.push_str("TAIL-MARKER-END\n");
-        assert!(raw.len() > MAX_TOOL_RESULT_CHARS);
+    fn run_command_does_not_wait_for_a_detached_background_process() {
+        let dir = make_temp_dir("run_detached");
+        let pdir = dir.to_string_lossy().to_string();
+        let cancel = AtomicBool::new(false);
+        let mut session = ToolSession::new();
+        // This background PowerShell inherits the stdout handle of the command
+        // and sleeps well past the assertion window. The tool call must return
+        // as soon as the direct PowerShell exits instead of blocking on EOF.
+        let cmd = r#"cmd /c "start /b powershell -NoProfile -Command Start-Sleep -Seconds 6"; Write-Output started"#;
+        let started = Instant::now();
+        let res = exec_builtin("run_command", &json!({"command": cmd}), &pdir, &cancel, &mut session);
+        let elapsed = started.elapsed();
+        assert!(res.starts_with("exit_code: 0"), "{res}");
+        assert!(res.contains("started"), "{res}");
+        assert!(elapsed < Duration::from_secs(3), "run_command waited {:?} for a detached process", elapsed);
+        let _ = fs::remove_dir_all(dir);
+    }
 
-        let spill_path = spill_dir.join("big_ascii.txt");
-        let shaped = shape_tool_output(&raw, &spill_dir, "big_ascii");
+    #[cfg(windows)]
+    #[test]
+    fn process_job_terminates_a_detached_grandchild() {
+        use std::os::windows::process::CommandExt;
+        use std::process::{Command, Stdio};
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::Threading::{OpenProcess, WaitForSingleObject};
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        const SYNCHRONIZE_ACCESS: u32 = 0x0010_0000;
 
-        // Bounded, with the head marker at the start and the tail marker at the end.
-        assert!(
-            shaped.len() <= MAX_TOOL_RESULT_CHARS,
-            "shaped length {} exceeds budget {}",
-            shaped.len(),
-            MAX_TOOL_RESULT_CHARS
+        let dir = make_temp_dir("job_tree");
+        let pid_file = dir.join("grandchild.pid");
+        let script = format!(
+            "$g = Start-Process -FilePath powershell -ArgumentList '-NoProfile','-Command','Start-Sleep -Seconds 30' -PassThru -WindowStyle Hidden; Set-Content -LiteralPath '{}' -Value $g.Id; Start-Sleep -Seconds 30",
+            pid_file.display()
         );
-        assert!(shaped.starts_with("HEAD-MARKER-START\n"));
-        assert!(shaped.ends_with("TAIL-MARKER-END\n"));
-        assert!(!shaped.contains("MIDDLE-OMITTED-MARKER"), "middle should be omitted from inline output");
-        assert!(shaped.contains("[... output trimmed for context:"));
-        assert!(shaped.contains("Full output saved at "));
-        assert!(shaped.contains("Use read_file with start_line/end_line or search_files on that path"));
+        let mut child = Command::new("powershell")
+            .args(["-NoProfile", "-Command", &script])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .expect("spawn powershell launcher");
+        let launcher_pid = child.id();
+        let job = ProcessJob::assign(launcher_pid).expect("assign launcher to a job object");
 
-        // Split the shaped string into head, notice, and tail.
-        let notice_start = shaped.find("\n\n[... output trimmed").expect("notice start");
-        let end_marker = " ...]\n\n";
-        let notice_end =
-            notice_start + shaped[notice_start..].find(end_marker).expect("notice end") + end_marker.len();
-        let notice = &shaped[notice_start..notice_end];
-        let head = &shaped[..notice_start];
-        let tail = &shaped[notice_end..];
-        assert_eq!(head.len(), TOOL_RESULT_HEAD_CHARS, "ASCII head should use the full head budget");
-        assert!(raw.starts_with(head));
-        assert!(tail.len() > MAX_TOOL_RESULT_CHARS / 2, "tail should carry a substantial remainder");
-        assert!(raw.ends_with(tail));
-        let omitted = raw.len() - head.len() - tail.len();
-        assert!(omitted > 0);
-
-        // Notice carries byte/line counts, omitted bytes, and the absolute spill path.
-        assert!(notice.contains(&format!("{} bytes / {} lines total", raw.len(), raw.lines().count())));
-        assert!(notice.contains(&format!("omitted {omitted} bytes")));
-        let abs_path = display_abs_path(&spill_path);
-        assert!(Path::new(&abs_path).is_absolute(), "spill path should be absolute: {abs_path}");
-        assert!(notice.contains(&format!("Full output saved at {abs_path}.")), "notice: {notice}");
-        assert!(!abs_path.starts_with(r"\\?\"), "verbatim prefix should be stripped: {abs_path}");
-
-        // The spilled file is complete and byte-identical to the raw output.
-        assert!(spill_path.is_file(), "spilled file should exist at {abs_path}");
-        assert_eq!(fs::read(&spill_path).unwrap(), raw.as_bytes());
-
-        let _ = fs::remove_dir_all(base);
-    }
-
-    #[test]
-    fn shape_tool_output_is_utf8_safe_at_head_and_tail_boundaries() {
-        let base = make_temp_dir("shape_unicode");
-        let spill_dir = base.join("spill");
-        // 3-byte and 4-byte code points guarantee the byte budgets fall mid-character.
-        let raw = format!("HEAD-é-日\n{}\n-TAIL-🙂\n", "日🦀".repeat(3000));
-        assert!(raw.len() > MAX_TOOL_RESULT_CHARS);
-
-        let shaped = shape_tool_output(&raw, &spill_dir, "unicode_大");
-        assert!(shaped.len() <= MAX_TOOL_RESULT_CHARS, "shaped {} bytes", shaped.len());
-        assert!(!shaped.contains('\u{FFFD}'), "no replacement characters from a bad slice");
-        assert!(shaped.starts_with("HEAD-é-日\n"));
-        assert!(shaped.ends_with("\n-TAIL-🙂\n"));
-        assert!(shaped.contains(&format!("{} bytes / 3 lines total", raw.len())));
-        assert!(shaped.contains("[... output trimmed for context:"));
-
-        let notice_start = shaped.find("\n\n[... output trimmed").unwrap();
-        let end_marker = " ...]\n\n";
-        let notice_end =
-            notice_start + shaped[notice_start..].find(end_marker).unwrap() + end_marker.len();
-        let head = &shaped[..notice_start];
-        let tail = &shaped[notice_end..];
-        assert!(head.len() <= TOOL_RESULT_HEAD_CHARS);
-        assert!(!head.is_empty() && !tail.is_empty());
-        assert!(raw.starts_with(head));
-        assert!(raw.ends_with(tail));
-        let omitted = raw.len() - head.len() - tail.len();
-        assert!(omitted > 0);
-        assert!(shaped.contains(&format!("omitted {omitted} bytes")));
-
-        let spill_path = spill_dir.join("unicode_大.txt");
-        assert_eq!(fs::read(&spill_path).unwrap(), raw.as_bytes());
-        assert!(shaped.contains(&display_abs_path(&spill_path)));
-
-        let _ = fs::remove_dir_all(base);
-    }
-
-    #[test]
-    fn shape_tool_output_auto_creates_spill_dir() {
-        let base = make_temp_dir("shape_dir");
-        let spill_dir = base.join("deeply").join("nested").join("spill");
-        assert!(!spill_dir.exists());
-        let raw = "nested spill line\n".repeat(2000);
-        assert!(raw.len() > MAX_TOOL_RESULT_CHARS);
-
-        let shaped = shape_tool_output(&raw, &spill_dir, "nested");
-        assert!(spill_dir.is_dir(), "spill dir should be created automatically");
-        let spill_path = spill_dir.join("nested.txt");
-        assert!(spill_path.is_file());
-        assert_eq!(fs::read(&spill_path).unwrap(), raw.as_bytes());
-        assert!(shaped.contains(&display_abs_path(&spill_path)));
-
-        let _ = fs::remove_dir_all(base);
-    }
-
-    #[test]
-    fn shape_tool_output_survives_tiny_limits_and_spill_write_failure() {
-        let base = make_temp_dir("shape_limits");
-        let end_marker = " ...]\n\n";
-
-        // A spill "directory" that is actually a regular file makes the write fail.
-        let blocker = base.join("not_a_dir");
-        fs::write(&blocker, "x").unwrap();
-        let raw = "alpha-é-日-🦀\n".repeat(1500);
-        assert!(raw.len() > MAX_TOOL_RESULT_CHARS);
-        let shaped = shape_tool_output(&raw, &blocker, "odd-name");
-        assert!(shaped.len() <= MAX_TOOL_RESULT_CHARS, "shaped {} bytes", shaped.len());
-        assert!(shaped.contains("[... output trimmed for context:"));
-        assert!(shaped.contains("Full-output spill failed:"), "notice should report failed spill");
-        assert!(shaped.contains("not_a_dir"));
-        assert!(!blocker.join("odd-name.txt").exists());
-        let notice_start = shaped.find("\n\n[... output trimmed").unwrap();
-        let notice_end =
-            notice_start + shaped[notice_start..].find(end_marker).unwrap() + end_marker.len();
-        let head = &shaped[..notice_start];
-        let tail = &shaped[notice_end..];
-        assert!(head.len() <= TOOL_RESULT_HEAD_CHARS);
-        assert!(raw.starts_with(head));
-        assert!(!tail.is_empty(), "tail should still be shown when the spill fails");
-        assert!(raw.ends_with(tail));
-        let omitted = raw.len() - head.len() - tail.len();
-        assert!(omitted > 0);
-        assert!(shaped.contains(&format!("omitted {omitted} bytes")));
-
-        // Tiny/odd limits over multibyte text never panic and always slice on char boundaries.
-        let odd = "aé日🦀\n".repeat(40);
-        for (max, head_budget) in [
-            (0usize, 0usize),
-            (1, 1),
-            (2, 7),
-            (3, 2),
-            (5, 3),
-            (11, 4),
-            (31, 16),
-            (100, 1),
-            (100, 99),
-            (440, 100),
-            (1000, 500),
-        ] {
-            let dir = base.join(format!("limits_{max}_{head_budget}"));
-            let out = shape_tool_output_with_limits(&odd, &dir, "odd", max, head_budget);
-            if odd.len() <= max {
-                assert_eq!(out, odd);
-                assert!(!dir.exists());
-                continue;
+        let mut grandchild_pid = None;
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(10) {
+            if let Ok(text) = fs::read_to_string(&pid_file)
+                && let Ok(pid) = text.trim().parse::<u32>()
+            {
+                grandchild_pid = Some(pid);
+                break;
             }
-            assert!(dir.join("odd.txt").is_file(), "max={max} head={head_budget}");
-            assert_eq!(fs::read(dir.join("odd.txt")).unwrap(), odd.as_bytes());
-            assert!(out.contains("[... output trimmed for context:"), "max={max} head={head_budget}");
-            let ns = out.find("\n\n[... output trimmed").unwrap();
-            let ne = ns + out[ns..].find(end_marker).unwrap() + end_marker.len();
-            let head = &out[..ns];
-            let tail = &out[ne..];
-            assert!(head.len() <= head_budget, "head exceeded budget for max={max} head={head_budget}");
-            assert!(odd.starts_with(head), "head is not a raw prefix for max={max} head={head_budget}");
-            assert!(odd.ends_with(tail), "tail is not a raw suffix for max={max} head={head_budget}");
-            let omitted = odd.len() - head.len() - tail.len();
-            assert!(out.contains(&format!("omitted {omitted} bytes")));
+            std::thread::sleep(Duration::from_millis(25));
         }
+        let grandchild_pid = grandchild_pid.expect("grandchild should start and report its PID");
+        job.terminate();
 
-        let _ = fs::remove_dir_all(base);
+        let wait_start = Instant::now();
+        let mut launcher_exited = false;
+        while wait_start.elapsed() < Duration::from_secs(5) {
+            if let Ok(Some(_)) = child.try_wait() {
+                launcher_exited = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        let grandchild_gone = unsafe {
+            let handle = OpenProcess(SYNCHRONIZE_ACCESS, 0, grandchild_pid);
+            if handle.is_null() {
+                true
+            } else {
+                let status = WaitForSingleObject(handle, 5000);
+                CloseHandle(handle);
+                status == 0
+            }
+        };
+        if !launcher_exited {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        if !grandchild_gone {
+            kill_process_tree(grandchild_pid);
+        }
+        assert!(launcher_exited, "terminating the job should stop the direct PowerShell process");
+        assert!(grandchild_gone, "terminating the job should stop a detached grandchild");
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[cfg(windows)]

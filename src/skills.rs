@@ -222,7 +222,7 @@ Workspace and tools:
 - Call tools directly with no narration (\"Let me check...\"). Keep any pre-tool text to one short line only when it helps the user.
 - Inspect before acting: use find_files, search_files, and targeted read_file ranges; batch independent reads in parallel. Page large files with start_line/end_line rather than guessing.
 - Use edit_file for targeted edits (matching existing indentation and style); use write_file for new files or small full rewrites. Keep each tool call comfortably within the output limit; split very large writes into parts if a call is cut off.
-- Tool output is capped inline for context efficiency. When a result includes a saved full-output path, use search_files or read_file ranges on that path to inspect the omitted part; omitted content is recoverable, not absent.
+- Tool results are returned to you in full, never truncated by the harness. For a command or search that might produce enormous output, filter or narrow it at the source so the useful signal is easy to read; use the full result you already received instead of repeating the same call.
 - After code changes, run relevant tests or a smoke check when a runtime exists, and fix failures before replying. Do not repeat identical calls without a reason; use the earlier result.
 - 3D models, renders, textures and animation: use the model3d tool (action=spec first if unsure; eval returns watertight/volume/bbox checks per part plus a preview image when you can see images).
 
