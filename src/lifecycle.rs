@@ -34,7 +34,9 @@ pub fn ensure_started_and_loaded(lc: &ServerLifecycle) -> Result<(), String> {
     let (up, loaded) = check_health(lc);
     if !up {
         if let Some(cmd_str) = lc.start_cmd.as_deref() {
-            let mut cmd = Command::new(cmd_str);
+            // Allow a quoted executable path in config while still passing
+            // arguments separately via start_args.
+            let mut cmd = Command::new(cmd_str.trim().trim_matches('"'));
             cmd.args(&lc.start_args)
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
@@ -46,30 +48,63 @@ pub fn ensure_started_and_loaded(lc: &ServerLifecycle) -> Result<(), String> {
             cmd.creation_flags(CREATE_NO_WINDOW);
             cmd.spawn().map_err(|e| format!("start server: {e}"))?;
 
-            let deadline = Instant::now() + Duration::from_secs(15);
+            let deadline = Instant::now() + Duration::from_secs(30);
+            let mut came_up = false;
             while Instant::now() < deadline {
                 let (now_up, _) = check_health(lc);
                 if now_up {
+                    came_up = true;
                     break;
                 }
                 std::thread::sleep(Duration::from_millis(200));
+            }
+            if !came_up {
+                return Err(format!(
+                    "server did not become healthy{} within 30s",
+                    lc.health_url
+                        .as_deref()
+                        .map(|u| format!(" at {u}"))
+                        .unwrap_or_default()
+                ));
             }
         } else {
             return Err("server is not reachable and no start_cmd is configured".into());
         }
     }
 
-    if !loaded
-        && let Some(load_url) = lc.load_url.as_deref() {
-            let body = lc.load_body.clone().unwrap_or_else(|| serde_json::json!({}));
-            let agent = ureq::AgentBuilder::new()
-                .timeout(Duration::from_secs(120))
-                .build();
-            agent
-                .post(load_url)
-                .send_json(body)
-                .map_err(|e| format!("load model: {e}"))?;
+    if !loaded {
+        let Some(load_url) = lc.load_url.as_deref() else {
+            return Err(
+                "server is running but the model is not loaded and no load_url is configured"
+                    .into(),
+            );
+        };
+        let body = lc
+            .load_body
+            .clone()
+            .unwrap_or_else(|| serde_json::json!({}));
+        let agent = ureq::AgentBuilder::new()
+            // Loading a large local model can take minutes (disk reads, GPU
+            // init); do not cut the loader off while it is working.
+            .timeout(Duration::from_secs(240))
+            .build();
+        agent
+            .post(load_url)
+            .send_json(body)
+            .map_err(|e| format!("load model: {e}"))?;
+        // The load endpoint may return before the model is actually ready.
+        let deadline = Instant::now() + Duration::from_secs(240);
+        loop {
+            let (up_now, now_loaded) = check_health(lc);
+            if up_now && now_loaded {
+                break;
+            }
+            if Instant::now() >= deadline {
+                return Err("model load did not report ready within 240s".into());
+            }
+            std::thread::sleep(Duration::from_millis(250));
         }
+    }
     Ok(())
 }
 
@@ -78,7 +113,7 @@ pub fn request_unload(lc: &ServerLifecycle) {
         let agent = ureq::AgentBuilder::new()
             .timeout(Duration::from_secs(5))
             .build();
-        let _ = agent.post(url).call();
+        let _ = agent.post(url).send_json(serde_json::json!({}));
     }
 }
 
@@ -87,6 +122,6 @@ pub fn request_shutdown(lc: &ServerLifecycle) {
         let agent = ureq::AgentBuilder::new()
             .timeout(Duration::from_secs(5))
             .build();
-        let _ = agent.post(url).call();
+        let _ = agent.post(url).send_json(serde_json::json!({}));
     }
 }

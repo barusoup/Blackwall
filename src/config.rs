@@ -70,6 +70,12 @@ pub struct ProviderConfig {
     pub models: Vec<ModelSpec>,
     #[serde(default)]
     pub lifecycle: Option<ServerLifecycle>,
+    /// Some local OpenAI-compatible wrappers silently drop the request's
+    /// `tools` array before it reaches the model. Enabling this includes the
+    /// live tool names, descriptions, and parameter schemas in the static
+    /// system prompt so the model can emit a real tool call in its own markup.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub inline_tools: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -193,13 +199,13 @@ pub fn detect_context_window_from_api(item: &serde_json::Value) -> Option<u64> {
         match value {
             serde_json::Value::Number(n) => n
                 .as_u64()
-                .or_else(|| n.as_f64().filter(|f| f.is_finite() && *f >= 1.0).map(|f| f as u64))
+                .or_else(|| {
+                    n.as_f64()
+                        .filter(|f| f.is_finite() && *f >= 1.0)
+                        .map(|f| f as u64)
+                })
                 .filter(|n| *n >= 256),
-            serde_json::Value::String(s) => s
-                .trim()
-                .parse::<u64>()
-                .ok()
-                .filter(|n| *n >= 256),
+            serde_json::Value::String(s) => s.trim().parse::<u64>().ok().filter(|n| *n >= 256),
             _ => None,
         }
     }
@@ -242,13 +248,13 @@ pub fn detect_max_output_from_api(item: &serde_json::Value) -> Option<u64> {
         match value {
             serde_json::Value::Number(n) => n
                 .as_u64()
-                .or_else(|| n.as_f64().filter(|f| f.is_finite() && *f >= 256.0).map(|f| f as u64))
+                .or_else(|| {
+                    n.as_f64()
+                        .filter(|f| f.is_finite() && *f >= 256.0)
+                        .map(|f| f as u64)
+                })
                 .filter(|n| *n >= 256),
-            serde_json::Value::String(s) => s
-                .trim()
-                .parse::<u64>()
-                .ok()
-                .filter(|n| *n >= 256),
+            serde_json::Value::String(s) => s.trim().parse::<u64>().ok().filter(|n| *n >= 256),
             _ => None,
         }
     }
@@ -274,7 +280,10 @@ pub fn detect_max_output_from_api(item: &serde_json::Value) -> Option<u64> {
 }
 
 fn modality_token_flags(token: &str, out: &mut ModelModalities, seen_input: &mut bool) {
-    let t = token.trim().trim_matches(|c| c == '"' || c == '\'').to_ascii_lowercase();
+    let t = token
+        .trim()
+        .trim_matches(|c| c == '"' || c == '\'')
+        .to_ascii_lowercase();
     for part in t.split(|c: char| !c.is_ascii_alphanumeric()) {
         match part {
             "text" | "txt" => {
@@ -320,8 +329,14 @@ fn collect_modality_value(v: &serde_json::Value, out: &mut ModelModalities, seen
                     continue;
                 }
                 match key.as_str() {
-                    "vision" | "image" | "images" | "image_input" | "supports_image"
-                    | "supports_vision" | "supports_image_input" | "imagein" => {
+                    "vision"
+                    | "image"
+                    | "images"
+                    | "image_input"
+                    | "supports_image"
+                    | "supports_vision"
+                    | "supports_image_input"
+                    | "imagein" => {
                         out.image = true;
                         *seen = true;
                     }
@@ -377,7 +392,12 @@ pub fn detect_modalities_from_api(
         }
     }
     if let Some(arch) = item.get("architecture") {
-        for key in ["input_modalities", "supported_modalities", "modality", "modalities"] {
+        for key in [
+            "input_modalities",
+            "supported_modalities",
+            "modality",
+            "modalities",
+        ] {
             if let Some(v) = arch.get(key) {
                 collect_modality_value(v, &mut out, &mut seen);
             }
@@ -405,10 +425,7 @@ pub fn detect_modalities_from_api(
 
     // Ambiguous free-text hints in name/description fields.
     let mut hay = format!("{} {}", model_id, display_name.unwrap_or("")).to_ascii_lowercase();
-    if let Some(d) = item
-        .get("description")
-        .and_then(serde_json::Value::as_str)
-    {
+    if let Some(d) = item.get("description").and_then(serde_json::Value::as_str) {
         hay.push(' ');
         hay.push_str(&d.to_ascii_lowercase());
     }
@@ -556,6 +573,10 @@ fn default_true() -> bool {
     true
 }
 
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 impl AppConfig {
     pub fn load() -> Self {
         let p = config_path();
@@ -570,7 +591,8 @@ impl AppConfig {
     /// Serialize to `path` atomically. Caller holds the config lock. Returns
     /// the text written so live-reloaders can recognize their own write.
     pub(crate) fn write_locked(&self, path: &std::path::Path) -> Result<String, String> {
-        let text = serde_json::to_string_pretty(self).map_err(|e| format!("serialize config: {e}"))?;
+        let text =
+            serde_json::to_string_pretty(self).map_err(|e| format!("serialize config: {e}"))?;
         write_config_text(path, &text)?;
         Ok(text)
     }
@@ -678,20 +700,36 @@ mod tests {
             detect_context_window_from_api(&json!({"meta": {"n_ctx_train": 131072}})),
             Some(131072)
         );
-        assert_eq!(detect_context_window_from_api(&json!({"max_tokens": 4096})), None);
-        assert_eq!(detect_context_window_from_api(&json!({"context_length": "bogus"})), None);
+        assert_eq!(
+            detect_context_window_from_api(&json!({"max_tokens": 4096})),
+            None
+        );
+        assert_eq!(
+            detect_context_window_from_api(&json!({"context_length": "bogus"})),
+            None
+        );
     }
 
     #[test]
     fn detects_output_limits_across_provider_shapes() {
-        assert_eq!(detect_max_output_from_api(&json!({"id": "a", "max_output_tokens": 32768})), Some(32768));
         assert_eq!(
-            detect_max_output_from_api(&json!({"id": "b", "top_provider": {"max_completion_tokens": 16384}})),
+            detect_max_output_from_api(&json!({"id": "a", "max_output_tokens": 32768})),
+            Some(32768)
+        );
+        assert_eq!(
+            detect_max_output_from_api(
+                &json!({"id": "b", "top_provider": {"max_completion_tokens": 16384}})
+            ),
             Some(16384)
         );
-        assert_eq!(detect_max_output_from_api(&json!({"id": "c", "max_tokens": 8192})), Some(8192));
         assert_eq!(
-            detect_max_output_from_api(&json!({"id": "d", "capabilities": {"max_output_tokens": 65000}})),
+            detect_max_output_from_api(&json!({"id": "c", "max_tokens": 8192})),
+            Some(8192)
+        );
+        assert_eq!(
+            detect_max_output_from_api(
+                &json!({"id": "d", "capabilities": {"max_output_tokens": 65000}})
+            ),
             Some(65000)
         );
         // Command Code-style metadata has no per-response cap; fall back to the
@@ -700,7 +738,13 @@ mod tests {
             detect_max_output_from_api(&json!({"id": "e", "context_length": 1_000_000})),
             None
         );
-        assert_eq!(detect_max_output_from_api(&json!({"outputTokenLimit": "4096"})), Some(4096));
-        assert_eq!(detect_max_output_from_api(&json!({"max_output_tokens": 12})), None);
+        assert_eq!(
+            detect_max_output_from_api(&json!({"outputTokenLimit": "4096"})),
+            Some(4096)
+        );
+        assert_eq!(
+            detect_max_output_from_api(&json!({"max_output_tokens": 12})),
+            None
+        );
     }
 }

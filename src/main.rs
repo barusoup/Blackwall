@@ -16,9 +16,9 @@ mod transcript;
 mod ui;
 mod updater;
 
+use dream::ui::Color;
 use dream::ui::app::{AppIcon, AppOptions, RunError, ThemeMode, run};
 use dream::ui::theme::Theme;
-use dream::ui::Color;
 
 fn blackwall_theme() -> Theme {
     let mut t = Theme::dark_theme();
@@ -48,8 +48,10 @@ fn main() -> Result<(), RunError> {
         .size(1240.0, 800.0)
         .theme(ThemeMode::Custom(blackwall_theme()))
         .decorations(false)
-        .idle_trim(false)
-        .low_power_gpu(false);
+        // UI-only desktop app: prefer the low-power adapter on hybrid systems
+        // and let Dream return cold driver/renderer pages to the OS while idle.
+        .idle_trim(true)
+        .low_power_gpu(true);
     if let Ok(icon) = AppIcon::from_bytes(include_bytes!("../assets/app/blackwall-icon-256.png")) {
         opts = opts.icon(icon);
     }

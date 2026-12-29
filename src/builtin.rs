@@ -1,4 +1,4 @@
-use crate::config::{data_dir, AppConfig, ModelModalities, ModelSpec, ProviderConfig};
+use crate::config::{AppConfig, ModelModalities, ModelSpec, ProviderConfig, data_dir};
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::PathBuf;
@@ -18,10 +18,7 @@ pub const BUILTIN_CTX: u32 = 65536;
 #[derive(Debug, Clone)]
 pub enum BuiltinStatus {
     NotInstalled,
-    Downloading {
-        done_bytes: u64,
-        total_bytes: u64,
-    },
+    Downloading { done_bytes: u64, total_bytes: u64 },
     Ready,
     Starting,
     Running,
@@ -133,14 +130,15 @@ pub fn current_status() -> BuiltinStatus {
     };
     if matches!(guard.status, BuiltinStatus::Running)
         && let Some(c) = guard.child.as_mut()
-            && let Ok(Some(_)) = c.try_wait() {
-                guard.child = None;
-                guard.status = if is_installed() {
-                    BuiltinStatus::Ready
-                } else {
-                    BuiltinStatus::NotInstalled
-                };
-            }
+        && let Ok(Some(_)) = c.try_wait()
+    {
+        guard.child = None;
+        guard.status = if is_installed() {
+            BuiltinStatus::Ready
+        } else {
+            BuiltinStatus::NotInstalled
+        };
+    }
     guard.status.clone()
 }
 
@@ -165,6 +163,7 @@ pub fn default_provider_config() -> ProviderConfig {
             max_output_tokens: Some(16_384),
         }],
         lifecycle: None,
+        inline_tools: false,
     }
 }
 
@@ -182,27 +181,35 @@ fn detect_gpu_capable() -> bool {
     let smi_out = {
         use std::os::windows::process::CommandExt;
         Command::new("nvidia-smi")
-            .args(["--query-gpu=name,memory.total", "--format=csv,noheader,nounits"])
+            .args([
+                "--query-gpu=name,memory.total",
+                "--format=csv,noheader,nounits",
+            ])
             .creation_flags(0x0800_0000)
             .output()
     };
     #[cfg(not(windows))]
     let smi_out = Command::new("nvidia-smi")
-        .args(["--query-gpu=name,memory.total", "--format=csv,noheader,nounits"])
+        .args([
+            "--query-gpu=name,memory.total",
+            "--format=csv,noheader,nounits",
+        ])
         .output();
 
     if let Ok(out) = smi_out
-        && out.status.success() {
-            let text = String::from_utf8_lossy(&out.stdout);
-            for line in text.lines() {
-                if let Some((_name, mem_str)) = line.rsplit_once(',')
-                    && let Ok(mib) = mem_str.trim().parse::<u64>()
-                        && mib >= 5800 {
-                            return true;
-                        }
+        && out.status.success()
+    {
+        let text = String::from_utf8_lossy(&out.stdout);
+        for line in text.lines() {
+            if let Some((_name, mem_str)) = line.rsplit_once(',')
+                && let Ok(mib) = mem_str.trim().parse::<u64>()
+                && mib >= 5800
+            {
+                return true;
             }
-            // nvidia-smi succeeded and no NVIDIA GPU met 6 GB; keep checking other adapters below.
         }
+        // nvidia-smi succeeded and no NVIDIA GPU met 6 GB; keep checking other adapters below.
+    }
 
     // 2. Fallback: Windows WMI adapter check (handles AMD / Intel Arc discrete GPUs
     //    while rejecting obvious iGPUs and software renderers).
@@ -334,11 +341,10 @@ pub fn sync_provider(config: &mut AppConfig) -> bool {
         config.providers.insert(0, default_provider_config());
         return true;
     }
-    if !installed
-        && let Some(idx) = existing {
-            config.providers.remove(idx);
-            return true;
-        }
+    if !installed && let Some(idx) = existing {
+        config.providers.remove(idx);
+        return true;
+    }
     false
 }
 
@@ -555,12 +561,13 @@ pub fn start_download() {
     std::thread::spawn(move || {
         #[cfg(windows)]
         if find_engine_exe().is_none()
-            && let Err(e) = download_engine() {
-                if e != "__CANCELLED__" && !is_cancelled(&flag) {
-                    set_status(BuiltinStatus::Error(e));
-                }
-                return;
+            && let Err(e) = download_engine()
+        {
+            if e != "__CANCELLED__" && !is_cancelled(&flag) {
+                set_status(BuiltinStatus::Error(e));
             }
+            return;
+        }
         #[cfg(not(windows))]
         if find_engine_exe().is_none() {
             set_status(BuiltinStatus::Error(
@@ -578,12 +585,13 @@ pub fn start_download() {
                 BUILTIN_MODEL_URL,
                 &model_path(),
                 "Downloading Nemotron 3.5 Bolt E2B…",
-            ) {
-                if e != "__CANCELLED__" && !is_cancelled(&flag) {
-                    set_status(BuiltinStatus::Error(e));
-                }
-                return;
+            )
+        {
+            if e != "__CANCELLED__" && !is_cancelled(&flag) {
+                set_status(BuiltinStatus::Error(e));
             }
+            return;
+        }
         if !is_cancelled(&flag) {
             set_status(BuiltinStatus::Ready);
         }
@@ -595,7 +603,11 @@ fn health_ok() -> bool {
     let agent = ureq::AgentBuilder::new()
         .timeout(Duration::from_millis(800))
         .build();
-    agent.get(&url).call().map(|r| r.status() == 200).unwrap_or(false)
+    agent
+        .get(&url)
+        .call()
+        .map(|r| r.status() == 200)
+        .unwrap_or(false)
 }
 
 /// Start the built-in `llama-server` tuned for 6GB+ GPUs:
@@ -605,8 +617,9 @@ pub fn ensure_running() -> Result<(), String> {
         set_status(BuiltinStatus::Running);
         return Ok(());
     }
-    let exe = find_engine_exe()
-        .ok_or_else(|| "built-in engine not installed; click Download in Settings → Providers".to_string())?;
+    let exe = find_engine_exe().ok_or_else(|| {
+        "built-in engine not installed; click Download in Settings → Providers".to_string()
+    })?;
     let model = model_path();
     if !is_model_downloaded() {
         return Err("built-in model not downloaded; click Download in Settings → Providers".into());
@@ -667,7 +680,9 @@ pub fn ensure_running() -> Result<(), String> {
         }
         std::thread::sleep(Duration::from_millis(250));
     }
-    set_status(BuiltinStatus::Error("built-in server timed out starting".into()));
+    set_status(BuiltinStatus::Error(
+        "built-in server timed out starting".into(),
+    ));
     Err("built-in server timed out starting".into())
 }
 
@@ -726,20 +741,23 @@ pub fn remove_files() -> Result<(), String> {
         }
         let mut ok = true;
         if model_part.exists()
-            && let Err(e) = fs::remove_file(&model_part) {
-                last_err = Some(format!("remove temp model: {e}"));
-                ok = false;
-            }
+            && let Err(e) = fs::remove_file(&model_part)
+        {
+            last_err = Some(format!("remove temp model: {e}"));
+            ok = false;
+        }
         if model.exists()
-            && let Err(e) = fs::remove_file(&model) {
-                last_err = Some(format!("remove model: {e}"));
-                ok = false;
-            }
+            && let Err(e) = fs::remove_file(&model)
+        {
+            last_err = Some(format!("remove model: {e}"));
+            ok = false;
+        }
         if dir.exists()
-            && let Err(e) = fs::remove_dir_all(&dir) {
-                last_err = Some(format!("remove builtin dir: {e}"));
-                ok = false;
-            }
+            && let Err(e) = fs::remove_dir_all(&dir)
+        {
+            last_err = Some(format!("remove builtin dir: {e}"));
+            ok = false;
+        }
         if ok && !model.exists() && !dir.exists() {
             set_status(BuiltinStatus::NotInstalled);
             return Ok(());

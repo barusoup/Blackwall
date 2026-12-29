@@ -8,11 +8,11 @@ use crate::media;
 use crate::store::{Store, StoredMessage};
 use dream::ui::app::{AppContext, UiApp};
 use dream::ui::font::FontId;
+use dream::ui::icons::Icon;
 use dream::ui::layout::{Justify, LayoutAlign as Align, Style};
 use dream::ui::tokens::TypeRole;
-use dream::ui::icons::Icon;
-use dream::ui::widgets::adapters::{Button, ButtonVariant, Text};
-use dream::ui::widgets::{AutoScroll, IconFit, TextFieldStyle, Ui, UiCursor};
+use dream::ui::widgets::adapters::{ButtonVariant, Text};
+use dream::ui::widgets::{AutoScroll, ButtonStyle, IconFit, TextFieldStyle, Ui, UiCursor};
 use dream::ui::{Color, Rect};
 use icons::{BrandIcons, ModelBrand};
 use std::collections::{HashMap, HashSet};
@@ -29,7 +29,7 @@ const BG_USER_MSG: Color = Color::rgba(32, 32, 32, 255);
 const BG_ACTIVE_ROW: Color = Color::rgba(30, 30, 30, 255);
 const BG_HOVER: Color = Color::rgba(34, 34, 34, 255);
 const BG_CODE: Color = Color::rgba(23, 23, 23, 255);
-const BG_TEXT_SELECTION: Color = Color::rgba(58, 126, 222, 86);
+const BG_TEXT_SELECTION: Color = Color::rgba(242, 242, 242, 64);
 const BORDER_SUBTLE: Color = Color::rgba(40, 40, 40, 255);
 const BORDER_DIV: Color = Color::rgba(28, 28, 28, 255);
 
@@ -123,7 +123,11 @@ fn floor_text_boundary(text: &str, byte: usize) -> usize {
     b
 }
 
-fn selection_text_between(lines: &[markdown::SelectableLine], a: TextPoint, b: TextPoint) -> String {
+fn selection_text_between(
+    lines: &[markdown::SelectableLine],
+    a: TextPoint,
+    b: TextPoint,
+) -> String {
     let (start, end) = if a <= b { (a, b) } else { (b, a) };
     if start == end {
         return String::new();
@@ -164,9 +168,7 @@ fn split_retracted_reply(combined: &str, obsolete_prefix_bytes: usize) -> Option
         return None;
     }
     let interim = combined[..drop_bytes].trim().to_string();
-    let final_reply = combined[drop_bytes..]
-        .trim_start_matches('\n')
-        .to_string();
+    let final_reply = combined[drop_bytes..].trim_start_matches('\n').to_string();
     Some((interim, final_reply))
 }
 
@@ -229,6 +231,44 @@ fn with_alpha(c: Color, a: f32) -> Color {
     Color::rgba(c.r, c.g, c.b, (a.clamp(0.0, 1.0) * 255.0).round() as u8)
 }
 
+/// Advance one modal/popup fade toward its visible target. Reversing mid-fade
+/// starts from the current opacity (never a second, desynced timer), and the
+/// timestamps/durations stay frame-rate independent.
+fn advance_fade(
+    value: &mut f32,
+    visible: bool,
+    dt: f32,
+    fade_in: f32,
+    fade_out: f32,
+    animating: &mut bool,
+) {
+    let target = if visible { 1.0 } else { 0.0 };
+    if (*value - target).abs() <= 0.001 {
+        *value = target;
+        return;
+    }
+    let duration = if visible { fade_in } else { fade_out }.max(0.001);
+    let step = dt.max(0.0) / duration;
+    if *value < target {
+        *value = (*value + step).min(target);
+    } else {
+        *value = (*value - step).max(target);
+    }
+    if (*value - target).abs() <= 0.001 {
+        *value = target;
+    } else {
+        *animating = true;
+    }
+}
+
+/// Keep modal content aligned with its animated visibility: input is blocked
+/// until the fade-out is completely gone, and nothing can interact underneath
+/// a modal that is still fading in or out.
+#[inline]
+fn modal_layer_active(visible: bool, t: f32) -> bool {
+    visible || t > 0.001
+}
+
 #[derive(Clone, Debug)]
 struct ExitingThread {
     pid: String,
@@ -238,15 +278,32 @@ struct ExitingThread {
     started: Instant,
 }
 
+#[derive(Clone)]
 enum ConfirmDelete {
-    Project { id: String, name: String },
-    Thread { pid: String, tid: String, title: String },
+    Project {
+        id: String,
+        name: String,
+    },
+    Thread {
+        pid: String,
+        tid: String,
+        title: String,
+    },
 }
 
 #[derive(Clone, Debug)]
 enum ContextTarget {
-    Project { id: String, name: String, pinned: bool },
-    Thread { pid: String, tid: String, title: String, pinned: bool },
+    Project {
+        id: String,
+        name: String,
+        pinned: bool,
+    },
+    Thread {
+        pid: String,
+        tid: String,
+        title: String,
+        pinned: bool,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -272,13 +329,14 @@ pub struct BlackwallApp {
     expanded_thinking: HashSet<usize>,
     think_expand_t: HashMap<usize, (bool, Instant, f32, f32)>,
     proj_expand_t: HashMap<String, (bool, Instant, f32, f32)>,
-    proj_y_anim: HashMap<String, f32>,
     thr_y_anim: HashMap<String, f32>,
     thr_appear: HashMap<String, Instant>,
     thr_exiting: Vec<ExitingThread>,
     confirm_delete: Option<ConfirmDelete>,
+    confirm_delete_ghost: Option<ConfirmDelete>,
     confirm_delete_t: f32,
     context_menu: Option<ContextMenu>,
+    context_menu_ghost: Option<ContextMenu>,
     context_menu_t: f32,
     turns: HashMap<u64, TurnState>,
     next_turn_id: u64,
@@ -304,12 +362,20 @@ pub struct BlackwallApp {
     /// (outside the composer), enabling type-anywhere-to-focus behavior.
     main_pane_focused: bool,
     composer_cursor: usize,
+    /// Selection anchor for the prompt field. Equal to `composer_cursor` when
+    /// there is no selection; otherwise the two bytes order the selection.
+    composer_anchor: usize,
+    /// True while a pointer drag is choosing a prompt-field selection.
+    composer_selecting: bool,
+    /// Preferred x while moving vertically through wrapped prompt lines.
+    composer_desired_x: Option<f32>,
     composer_scroll: f32,
     composer_input_h: f32,
     attachments: Vec<String>,
     att_thumbs: HashMap<String, Option<Arc<dream::texture::GpuTexture>>>,
     att_strip_h: f32,
     preview_media: Option<String>,
+    preview_media_ghost: Option<String>,
     preview_media_t: f32,
     preview_tex: Option<(String, Arc<dream::texture::GpuTexture>, u32, u32)>,
     preview_player: Option<(
@@ -366,24 +432,26 @@ impl BlackwallApp {
         let mut selected_provider = 0usize;
         let mut selected_model = 0usize;
         if let Some(dp) = config.default_provider.as_deref()
-            && let Some(idx) = config.providers.iter().position(|p| p.display_name == dp) {
-                selected_provider = idx;
-                if let Some(dm) = config.default_model.as_deref()
-                    && let Some(mi) = config.providers[idx].models.iter().position(|m| m.id == dm) {
-                        selected_model = mi;
-                    }
+            && let Some(idx) = config.providers.iter().position(|p| p.display_name == dp)
+        {
+            selected_provider = idx;
+            if let Some(dm) = config.default_model.as_deref()
+                && let Some(mi) = config.providers[idx].models.iter().position(|m| m.id == dm)
+            {
+                selected_model = mi;
             }
+        }
         let mut selected_reasoning = 0usize;
         if let Some(dr) = config.default_reasoning_level.as_deref()
             && let Some(p) = config.providers.get(selected_provider)
-                && let Some(m) = p.models.get(selected_model)
-                    && let Some(ri) = m
-                        .reasoning_levels
-                        .iter()
-                        .position(|l| l.eq_ignore_ascii_case(dr))
-                    {
-                        selected_reasoning = ri;
-                    }
+            && let Some(m) = p.models.get(selected_model)
+            && let Some(ri) = m
+                .reasoning_levels
+                .iter()
+                .position(|l| l.eq_ignore_ascii_case(dr))
+        {
+            selected_reasoning = ri;
+        }
         let settings_prov_sel = config
             .providers
             .get(selected_provider)
@@ -418,13 +486,14 @@ impl BlackwallApp {
             expanded_thinking: HashSet::new(),
             think_expand_t: HashMap::new(),
             proj_expand_t: HashMap::new(),
-            proj_y_anim: HashMap::new(),
             thr_y_anim: HashMap::new(),
             thr_appear: HashMap::new(),
             thr_exiting: Vec::new(),
             confirm_delete: None,
+            confirm_delete_ghost: None,
             confirm_delete_t: 0.0,
             context_menu: None,
+            context_menu_ghost: None,
             context_menu_t: 0.0,
             turns: HashMap::new(),
             next_turn_id: 1,
@@ -448,12 +517,16 @@ impl BlackwallApp {
             composer_focused: true,
             main_pane_focused: false,
             composer_cursor: 0,
+            composer_anchor: 0,
+            composer_selecting: false,
+            composer_desired_x: None,
             composer_scroll: 0.0,
             composer_input_h: 0.0,
             attachments: Vec::new(),
             att_thumbs: HashMap::new(),
             att_strip_h: 0.0,
             preview_media: None,
+            preview_media_ghost: None,
             preview_media_t: 0.0,
             preview_tex: None,
             preview_player: None,
@@ -622,7 +695,9 @@ impl BlackwallApp {
     }
 
     fn active_status(&self) -> &str {
-        self.active_turn().map(|t| t.status_text.as_str()).unwrap_or("")
+        self.active_turn()
+            .map(|t| t.status_text.as_str())
+            .unwrap_or("")
     }
 
     fn drain_stream(&mut self) -> bool {
@@ -696,7 +771,10 @@ impl BlackwallApp {
                     summary,
                     covered_history,
                 } => {
-                    if self.store.set_context_summary(&pid, &tid, summary, covered_history) {
+                    if self
+                        .store
+                        .set_context_summary(&pid, &tid, summary, covered_history)
+                    {
                         dirty = true;
                     }
                     turn.status_text = "Context compacted".into();
@@ -704,7 +782,9 @@ impl BlackwallApp {
                         self.status_text = "Context compacted".into();
                     }
                 }
-                StreamEvent::FinalizeAssistantReply { obsolete_prefix_bytes } => {
+                StreamEvent::FinalizeAssistantReply {
+                    obsolete_prefix_bytes,
+                } => {
                     turn.pending_finalize = Some(obsolete_prefix_bytes);
                     turn.force_flush = true;
                 }
@@ -761,7 +841,8 @@ impl BlackwallApp {
             } else {
                 0.022
             };
-            let has_pending = !turn.pending_content.is_empty() || !turn.pending_reasoning.is_empty();
+            let has_pending =
+                !turn.pending_content.is_empty() || !turn.pending_reasoning.is_empty();
             if has_pending && (turn.force_flush || elapsed >= flush_interval) {
                 let r_chunk = std::mem::take(&mut turn.pending_reasoning);
                 let c_chunk = std::mem::take(&mut turn.pending_content);
@@ -783,8 +864,7 @@ impl BlackwallApp {
                         }
                         if !c_chunk.is_empty() {
                             if last.content.is_empty() {
-                                animate_asst_key =
-                                    Some(format!("{}:{asst_idx}", turn.thread_id));
+                                animate_asst_key = Some(format!("{}:{asst_idx}", turn.thread_id));
                             }
                             last.content.push_str(&c_chunk);
                         }
@@ -884,7 +964,12 @@ impl BlackwallApp {
         true
     }
 
-    fn selection_point_in_line(ui: &mut Ui, lines: &[markdown::SelectableLine], line_idx: usize, x: f32) -> TextPoint {
+    fn selection_point_in_line(
+        ui: &mut Ui,
+        lines: &[markdown::SelectableLine],
+        line_idx: usize,
+        x: f32,
+    ) -> TextPoint {
         let line = &lines[line_idx];
         let mut best_byte = 0usize;
         let mut best_dist = f32::INFINITY;
@@ -906,7 +991,10 @@ impl BlackwallApp {
                 }
             }
         }
-        TextPoint { line: line_idx, byte: best_byte }
+        TextPoint {
+            line: line_idx,
+            byte: best_byte,
+        }
     }
 
     fn selection_line_hit(lines: &[markdown::SelectableLine], x: f32, y: f32) -> Option<usize> {
@@ -922,7 +1010,12 @@ impl BlackwallApp {
             .map(|(i, _)| i)
     }
 
-    fn selection_nearest_point(ui: &mut Ui, lines: &[markdown::SelectableLine], x: f32, y: f32) -> Option<TextPoint> {
+    fn selection_nearest_point(
+        ui: &mut Ui,
+        lines: &[markdown::SelectableLine],
+        x: f32,
+        y: f32,
+    ) -> Option<TextPoint> {
         if lines.is_empty() {
             return None;
         }
@@ -1009,7 +1102,10 @@ impl BlackwallApp {
             if inp.nav.select_all {
                 let first = TextPoint { line: 0, byte: 0 };
                 let last_idx = lines.len() - 1;
-                let last = TextPoint { line: last_idx, byte: lines[last_idx].text.len() };
+                let last = TextPoint {
+                    line: last_idx,
+                    byte: lines[last_idx].text.len(),
+                };
                 self.text_selection = Some(ChatTextSelection {
                     thread_id: thread_id.to_string(),
                     anchor: first,
@@ -1041,6 +1137,7 @@ impl BlackwallApp {
         } else {
             (sel.focus, sel.anchor)
         };
+        let mut rects = Vec::new();
         for li in start.line..=end.line.min(lines.len().saturating_sub(1)) {
             let Some(line) = lines.get(li) else {
                 continue;
@@ -1058,25 +1155,46 @@ impl BlackwallApp {
             if to <= from {
                 continue;
             }
-            let mut rects = Vec::new();
+            // One continuous highlight per visual line, spanning inline code
+            // padding and style changes instead of leaving broken blue slabs.
+            let mut sx = line.x;
+            let mut ex = line.x + line.w;
+            let mut found_start = false;
+            let mut found_end = false;
             for chunk in &line.chunks {
                 let cs = chunk.byte_start;
                 let ce = cs + chunk.text.len();
-                if ce <= from || cs >= to {
-                    continue;
+                if !found_start && from < ce && to > cs {
+                    let local_from = from.saturating_sub(cs).min(chunk.text.len());
+                    sx = chunk.x
+                        + ui.measure(&chunk.text[..local_from], chunk.font, chunk.px)
+                            .0;
+                    found_start = true;
                 }
-                let local_from = from.saturating_sub(cs).min(chunk.text.len());
-                let local_to = to.saturating_sub(cs).min(chunk.text.len());
-                let sx = chunk.x + ui.measure(&chunk.text[..local_from], chunk.font, chunk.px).0;
-                let ex = chunk.x + ui.measure(&chunk.text[..local_to], chunk.font, chunk.px).0;
-                if ex > sx + 0.05 {
-                    rects.push(Rect::new(sx, line.y + 1.0, (ex - sx).max(1.0), (line.h - 2.0).max(2.0)));
+                if found_start && to > cs && from < ce {
+                    let local_to = to.saturating_sub(cs).min(chunk.text.len());
+                    ex = chunk.x + ui.measure(&chunk.text[..local_to], chunk.font, chunk.px).0;
+                    found_end = true;
+                    if to <= ce {
+                        break;
+                    }
                 }
             }
-            let dl = ui.draw_list_mut();
-            for rect in rects {
-                dl.rect(rect, BG_TEXT_SELECTION);
+            if !found_end {
+                ex = sx.max(ex);
             }
+            if ex > sx + 0.05 {
+                rects.push(Rect::new(
+                    sx,
+                    line.y + 1.0,
+                    (ex - sx).max(1.0),
+                    (line.h - 2.0).max(2.0),
+                ));
+            }
+        }
+        let dl = ui.draw_list_mut();
+        for rect in rects {
+            dl.round_rect(rect, 2.0, BG_TEXT_SELECTION);
         }
     }
 
@@ -1123,6 +1241,256 @@ impl BlackwallApp {
             .next()
             .map(|c| i + c.len_utf8())
             .unwrap_or(s.len())
+    }
+
+    fn composer_selection(&self) -> Option<(usize, usize)> {
+        let a = Self::clamp_char_boundary(&self.composer_text, self.composer_anchor);
+        let b = Self::clamp_char_boundary(&self.composer_text, self.composer_cursor);
+        (a != b).then_some((a.min(b), a.max(b)))
+    }
+
+    fn composer_selection_text(&self) -> Option<String> {
+        self.composer_selection()
+            .map(|(start, end)| self.composer_text[start..end].to_string())
+    }
+
+    fn composer_insert(&mut self, insert: &str) {
+        if insert.is_empty() {
+            return;
+        }
+        let at = if let Some((start, end)) = self.composer_selection() {
+            self.composer_text.replace_range(start..end, insert);
+            start + insert.len()
+        } else {
+            let at = Self::clamp_char_boundary(&self.composer_text, self.composer_cursor);
+            self.composer_text.insert_str(at, insert);
+            at + insert.len()
+        };
+        self.composer_cursor = at;
+        self.composer_anchor = at;
+        self.composer_desired_x = None;
+    }
+
+    fn composer_delete_selection(&mut self) -> bool {
+        let Some((start, end)) = self.composer_selection() else {
+            return false;
+        };
+        self.composer_text.drain(start..end);
+        self.composer_cursor = start;
+        self.composer_anchor = start;
+        self.composer_desired_x = None;
+        true
+    }
+
+    fn composer_backspace(&mut self, word: bool) -> bool {
+        if self.composer_delete_selection() {
+            return true;
+        }
+        if self.composer_cursor == 0 {
+            return false;
+        }
+        let target = if word {
+            Self::prev_word_boundary(&self.composer_text, self.composer_cursor)
+        } else {
+            Self::prev_char_boundary(&self.composer_text, self.composer_cursor)
+        };
+        self.composer_text.drain(target..self.composer_cursor);
+        self.composer_cursor = target;
+        self.composer_anchor = target;
+        self.composer_desired_x = None;
+        true
+    }
+
+    fn composer_delete_forward(&mut self) -> bool {
+        if self.composer_delete_selection() {
+            return true;
+        }
+        if self.composer_cursor >= self.composer_text.len() {
+            return false;
+        }
+        let next = Self::next_char_boundary(&self.composer_text, self.composer_cursor);
+        self.composer_text.drain(self.composer_cursor..next);
+        self.composer_anchor = self.composer_cursor;
+        self.composer_desired_x = None;
+        true
+    }
+
+    fn composer_move_horizontal(&mut self, left: bool, word: bool, extend: bool) {
+        if !extend {
+            if let Some((start, end)) = self.composer_selection() {
+                let byte = if left { start } else { end };
+                self.composer_cursor = byte;
+                self.composer_anchor = byte;
+                self.composer_desired_x = None;
+                return;
+            }
+        }
+        let target = match (left, word) {
+            (true, true) => Self::prev_word_boundary(&self.composer_text, self.composer_cursor),
+            (true, false) => Self::prev_char_boundary(&self.composer_text, self.composer_cursor),
+            (false, true) => Self::next_word_boundary(&self.composer_text, self.composer_cursor),
+            (false, false) => Self::next_char_boundary(&self.composer_text, self.composer_cursor),
+        };
+        self.composer_cursor = target;
+        if !extend {
+            self.composer_anchor = target;
+        }
+        self.composer_desired_x = None;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn composer_move_vertical(
+        &mut self,
+        ui: &mut Ui,
+        up: bool,
+        extend: bool,
+        font: FontId,
+        size: f32,
+        width: f32,
+        line_height: f32,
+    ) {
+        let byte = Self::clamp_char_boundary(&self.composer_text, self.composer_cursor);
+        let (cx, cy, line) =
+            ui.wrapped_caret(&self.composer_text, byte, font, size, width, line_height);
+        let last_line = ui
+            .wrapped_caret(
+                &self.composer_text,
+                self.composer_text.len(),
+                font,
+                size,
+                width,
+                line_height,
+            )
+            .2;
+        if (up && line == 0) || (!up && line >= last_line) {
+            return;
+        }
+        let advance = ui.wrapped_line_advance(font, size, line_height).max(1.0);
+        let desired_x = self.composer_desired_x.unwrap_or(cx);
+        let target_y = if up { cy - advance } else { cy + advance };
+        let target = ui.wrapped_byte_at(
+            &self.composer_text,
+            font,
+            size,
+            width,
+            line_height,
+            desired_x,
+            target_y.max(0.0),
+        );
+        self.composer_cursor = target;
+        if !extend {
+            self.composer_anchor = target;
+        }
+        self.composer_desired_x = Some(desired_x);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn composer_move_line_edge(
+        &mut self,
+        ui: &mut Ui,
+        end: bool,
+        document: bool,
+        extend: bool,
+        font: FontId,
+        size: f32,
+        width: f32,
+        line_height: f32,
+    ) {
+        let target = if document {
+            if end { self.composer_text.len() } else { 0 }
+        } else {
+            let byte = Self::clamp_char_boundary(&self.composer_text, self.composer_cursor);
+            let (_, _, line) =
+                ui.wrapped_caret(&self.composer_text, byte, font, size, width, line_height);
+            let advance = ui.wrapped_line_advance(font, size, line_height).max(1.0);
+            ui.wrapped_byte_at(
+                &self.composer_text,
+                font,
+                size,
+                width,
+                line_height,
+                if end { width + 4096.0 } else { 0.0 },
+                line as f32 * advance,
+            )
+        };
+        self.composer_cursor = target;
+        if !extend {
+            self.composer_anchor = target;
+        }
+        self.composer_desired_x = None;
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn paint_composer_selection(
+        &self,
+        ui: &mut Ui,
+        input_rect: Rect,
+        scroll: f32,
+        font: FontId,
+        size: f32,
+        width: f32,
+        line_height: f32,
+    ) {
+        let Some((start, end)) = self.composer_selection() else {
+            return;
+        };
+        if start >= end || width <= 0.0 {
+            return;
+        }
+        let advance = ui.wrapped_line_advance(font, size, line_height).max(1.0);
+        let rect_h = (advance - 3.0).max(10.0);
+        let mut rects: Vec<Rect> = Vec::new();
+        let (mut run_x, mut run_y, mut run_line) =
+            ui.wrapped_caret(&self.composer_text, start, font, size, width, line_height);
+        let mut run_min_x = run_x;
+        let mut run_max_x = run_x;
+        let mut byte = start;
+        while byte < end {
+            let next = Self::next_char_boundary(&self.composer_text, byte).min(end);
+            let (nx, _ny, nline) =
+                ui.wrapped_caret(&self.composer_text, next, font, size, width, line_height);
+            if nline == run_line {
+                run_min_x = run_min_x.min(nx);
+                run_max_x = run_max_x.max(nx);
+            } else {
+                // The selection crosses a soft wrap or a newline. Fill the
+                // rest of the old visual line, then start the next one at x=0.
+                if width > run_min_x + 0.05 {
+                    rects.push(Rect::new(
+                        input_rect.x + run_min_x,
+                        input_rect.y + run_y - scroll + 1.0,
+                        (width - run_min_x).max(1.0),
+                        rect_h,
+                    ));
+                }
+                for line in (run_line + 1)..nline {
+                    rects.push(Rect::new(
+                        input_rect.x,
+                        input_rect.y + line as f32 * advance - scroll + 1.0,
+                        width.max(1.0),
+                        rect_h,
+                    ));
+                }
+                run_line = nline;
+                run_y = nline as f32 * advance;
+                run_min_x = 0.0;
+                run_max_x = nx;
+                run_x = nx;
+            }
+            byte = next;
+        }
+        if run_max_x > run_min_x + 0.05 {
+            let _ = run_x;
+            rects.push(Rect::new(
+                input_rect.x + run_min_x,
+                input_rect.y + run_y - scroll + 1.0,
+                (run_max_x - run_min_x).max(1.0),
+                rect_h,
+            ));
+        }
+        let dl = ui.draw_list_mut();
+        for rect in rects {
+            dl.round_rect(rect, 2.0, BG_TEXT_SELECTION);
+        }
     }
 
     fn prev_word_boundary(s: &str, idx: usize) -> usize {
@@ -1189,7 +1557,12 @@ impl BlackwallApp {
                     .current_model()
                     .map(|m| m.id.clone())
                     .unwrap_or_else(|| "default".into());
-                (p, mid, self.current_reasoning_label(), self.current_modalities())
+                (
+                    p,
+                    mid,
+                    self.current_reasoning_label(),
+                    self.current_modalities(),
+                )
             } else if crate::builtin::is_gpu_capable() {
                 (
                     crate::builtin::default_provider_config(),
@@ -1198,23 +1571,24 @@ impl BlackwallApp {
                     ModelModalities::text_only(),
                 )
             } else {
-            self.status_text = "Add a provider in settings".into();
-            self.show_settings = true;
-            return;
-        };
+                self.status_text = "Add a provider in settings".into();
+                self.show_settings = true;
+                return;
+            };
 
         if self.store.active_thread().is_none()
-            && let Some(pid) = self.store.active_project_id.clone() {
-                let title: String = text.chars().take(36).collect();
-                let title = if title.is_empty() {
-                    "New thread".into()
-                } else {
-                    title
-                };
-                if let Some(new_tid) = self.store.create_thread(&pid, title) {
-                    self.thr_appear.insert(new_tid, Instant::now());
-                }
+            && let Some(pid) = self.store.active_project_id.clone()
+        {
+            let title: String = text.chars().take(36).collect();
+            let title = if title.is_empty() {
+                "New thread".into()
+            } else {
+                title
+            };
+            if let Some(new_tid) = self.store.create_thread(&pid, title) {
+                self.thr_appear.insert(new_tid, Instant::now());
             }
+        }
         let active_tid = self.store.active_thread_id.clone().unwrap_or_default();
         // Attachments live as copies inside this thread's storage from now
         // on, so deleting/moving the user's original file cannot matter.
@@ -1267,6 +1641,9 @@ impl BlackwallApp {
         self.text_selection = None;
         self.composer_text.clear();
         self.composer_cursor = 0;
+        self.composer_anchor = 0;
+        self.composer_selecting = false;
+        self.composer_desired_x = None;
         self.composer_scroll = 0.0;
         self.spawn_turn(cx, provider, model_id, reasoning_level, modalities);
     }
@@ -1298,10 +1675,7 @@ impl BlackwallApp {
                 }
             })
             .collect();
-        let summary = t
-            .context_summary
-            .clone()
-            .filter(|s| !s.trim().is_empty());
+        let summary = t.context_summary.clone().filter(|s| !s.trim().is_empty());
         if summary.is_none() {
             return (all, None, 0);
         }
@@ -1358,26 +1732,26 @@ impl BlackwallApp {
         std::thread::spawn(move || {
             let finished = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 harness::run_turn(
-                RunRequest {
-                    thread_id,
-                    provider,
-                    model_id,
-                    modalities,
-                    reasoning_level,
-                    project_dir,
-                    history,
-                    skills_dirs,
-                    mcp_manager,
-                    context_summary,
-                    context_summary_covers,
-                    cancel,
-                },
-                |ev| {
-                    if let Ok(mut inbox) = stream_arc.lock() {
-                        inbox.events.push(TurnEvent { turn_id, event: ev });
-                    }
-                    waker.wake();
-                },
+                    RunRequest {
+                        thread_id,
+                        provider,
+                        model_id,
+                        modalities,
+                        reasoning_level,
+                        project_dir,
+                        history,
+                        skills_dirs,
+                        mcp_manager,
+                        context_summary,
+                        context_summary_covers,
+                        cancel,
+                    },
+                    |ev| {
+                        if let Ok(mut inbox) = stream_arc.lock() {
+                            inbox.events.push(TurnEvent { turn_id, event: ev });
+                        }
+                        waker.wake();
+                    },
                 );
             }));
             if finished.is_err()
@@ -1404,18 +1778,23 @@ impl BlackwallApp {
         self.sidebar_open = h.sidebar_open;
         self.sidebar_t = if h.sidebar_open { 1.0 } else { 0.0 };
         if let Some(pname) = &h.provider_name
-            && let Some(pi) = self.config.providers.iter().position(|p| &p.display_name == pname) {
-                self.selected_provider = pi;
-                self.model_menu_tab = pi;
-                if let Some(mid) = &h.model_id
-                    && let Some(mi) = self.config.providers[pi]
-                        .models
-                        .iter()
-                        .position(|m| &m.id == mid)
-                    {
-                        self.selected_model = mi;
-                    }
+            && let Some(pi) = self
+                .config
+                .providers
+                .iter()
+                .position(|p| &p.display_name == pname)
+        {
+            self.selected_provider = pi;
+            self.model_menu_tab = pi;
+            if let Some(mid) = &h.model_id
+                && let Some(mi) = self.config.providers[pi]
+                    .models
+                    .iter()
+                    .position(|m| &m.id == mid)
+            {
+                self.selected_model = mi;
             }
+        }
         if let Some(level) = &h.reasoning_level {
             let levels = self.available_reasoning_levels();
             if let Some(ri) = levels.iter().position(|l| l.eq_ignore_ascii_case(level)) {
@@ -1423,9 +1802,10 @@ impl BlackwallApp {
             }
         }
         if let Some(pid) = &h.active_project_id
-            && self.store.projects.iter().any(|p| &p.id == pid) {
-                self.store.active_project_id = Some(pid.clone());
-            }
+            && self.store.projects.iter().any(|p| &p.id == pid)
+        {
+            self.store.active_project_id = Some(pid.clone());
+        }
         if let Some(tid) = &h.active_thread_id {
             let exists = self
                 .store
@@ -1439,6 +1819,7 @@ impl BlackwallApp {
         }
         if !h.composer_text.is_empty() {
             self.composer_cursor = h.composer_text.len();
+            self.composer_anchor = self.composer_cursor;
             self.composer_text = h.composer_text;
         }
 
@@ -1576,10 +1957,37 @@ impl BlackwallApp {
         st.size = ui.theme().tokens.type_style(TypeRole::Body).size;
         st.text = FG_TEXT;
         st.text_disabled = FG_MUTED;
-        st.accent = FG_DIM;
+        st.accent = FG_TEXT;
         st.caret = FG_TEXT;
+        st.selection_alpha = 64;
         st.caret_inset = 4.0;
         st.text_inset = 4.0;
+        st
+    }
+
+    fn with_opacity_text_field_style(mut st: TextFieldStyle, opacity: f32) -> TextFieldStyle {
+        let o = opacity.clamp(0.0, 1.0);
+        st.text = with_alpha(st.text, o);
+        st.text_disabled = with_alpha(st.text_disabled, o);
+        st.normal = with_alpha(st.normal, o);
+        st.hover = with_alpha(st.hover, o);
+        st.accent = with_alpha(st.accent, o);
+        st.caret = with_alpha(st.caret, o);
+        st.selection_alpha = (f32::from(st.selection_alpha) * o).round() as u8;
+        st
+    }
+
+    fn with_opacity_button_style(mut st: ButtonStyle, opacity: f32) -> ButtonStyle {
+        let o = opacity.clamp(0.0, 1.0);
+        st.text = with_alpha(st.text, o);
+        st.text_hover = with_alpha(st.text_hover, o);
+        st.text_disabled = with_alpha(st.text_disabled, o);
+        st.normal = with_alpha(st.normal, o);
+        st.hover = with_alpha(st.hover, o);
+        st.pressed = with_alpha(st.pressed, o);
+        st.accent = with_alpha(st.accent, o);
+        st.border = st.border.map(|c| with_alpha(c, o));
+        st.on_icon = with_alpha(st.on_icon, o);
         st
     }
 
@@ -1598,10 +2006,11 @@ impl Drop for BlackwallApp {
         crate::builtin::stop();
         for p in &self.config.providers {
             if let Some(lc) = &p.lifecycle
-                && lc.auto_shutdown {
-                    lifecycle::request_unload(lc);
-                    lifecycle::request_shutdown(lc);
-                }
+                && lc.auto_shutdown
+            {
+                lifecycle::request_unload(lc);
+                lifecycle::request_shutdown(lc);
+            }
         }
     }
 }
@@ -1622,6 +2031,18 @@ impl UiApp for BlackwallApp {
         }
 
         let mut animating = false;
+        // Keep the last visible payload while an overlay fades out so our
+        // closing animation has something real to draw until opacity reaches
+        // zero (instead of vanishing on the frame the bool flips).
+        if self.confirm_delete.is_some() {
+            self.confirm_delete_ghost = self.confirm_delete.clone();
+        }
+        if self.context_menu.is_some() {
+            self.context_menu_ghost = self.context_menu.clone();
+        }
+        if self.preview_media.is_some() {
+            self.preview_media_ghost = self.preview_media.clone();
+        }
         const SIDEBAR_ANIM_SECS: f32 = 0.24;
         if let Some((start, from_t, to_t)) = self.sidebar_anim {
             let p = (now.duration_since(start).as_secs_f32() / SIDEBAR_ANIM_SECS).clamp(0.0, 1.0);
@@ -1641,97 +2062,66 @@ impl UiApp for BlackwallApp {
             animating = true;
         }
 
-        // Subtle, fast popup opacity fades (no sliding or bouncing)
-        let mm_target = if self.model_menu_open { 1.0 } else { 0.0 };
-        if (self.model_menu_t - mm_target).abs() > 0.004 {
-            let step = dt / if self.model_menu_open { 0.10 } else { 0.08 };
-            if self.model_menu_t < mm_target {
-                self.model_menu_t = (self.model_menu_t + step).min(mm_target);
-            } else {
-                self.model_menu_t = (self.model_menu_t - step).max(mm_target);
-            }
-            animating = true;
-        } else {
-            self.model_menu_t = mm_target;
-        }
-
-        let rm_target = if self.reasoning_menu_open { 1.0 } else { 0.0 };
-        if (self.reasoning_menu_t - rm_target).abs() > 0.004 {
-            let step = dt / if self.reasoning_menu_open { 0.10 } else { 0.08 };
-            if self.reasoning_menu_t < rm_target {
-                self.reasoning_menu_t = (self.reasoning_menu_t + step).min(rm_target);
-            } else {
-                self.reasoning_menu_t = (self.reasoning_menu_t - step).max(rm_target);
-            }
-            animating = true;
-        } else {
-            self.reasoning_menu_t = rm_target;
-        }
-
-        let st_target = if self.show_settings { 1.0 } else { 0.0 };
-        if (self.settings_t - st_target).abs() > 0.004 {
-            let step = dt / if self.show_settings { 0.12 } else { 0.09 };
-            if self.settings_t < st_target {
-                self.settings_t = (self.settings_t + step).min(st_target);
-            } else {
-                self.settings_t = (self.settings_t - step).max(st_target);
-            }
-            animating = true;
-        } else {
-            self.settings_t = st_target;
-        }
-
-        let ap_target = if self.show_add_provider { 1.0 } else { 0.0 };
-        if (self.add_prov_t - ap_target).abs() > 0.004 {
-            let step = dt / if self.show_add_provider { 0.12 } else { 0.09 };
-            if self.add_prov_t < ap_target {
-                self.add_prov_t = (self.add_prov_t + step).min(ap_target);
-            } else {
-                self.add_prov_t = (self.add_prov_t - step).max(ap_target);
-            }
-            animating = true;
-        } else {
-            self.add_prov_t = ap_target;
-        }
-
-        let cd_target = if self.confirm_delete.is_some() { 1.0 } else { 0.0 };
-        if (self.confirm_delete_t - cd_target).abs() > 0.004 {
-            let step = dt / if self.confirm_delete.is_some() { 0.09 } else { 0.07 };
-            if self.confirm_delete_t < cd_target {
-                self.confirm_delete_t = (self.confirm_delete_t + step).min(cd_target);
-            } else {
-                self.confirm_delete_t = (self.confirm_delete_t - step).max(cd_target);
-            }
-            animating = true;
-        } else {
-            self.confirm_delete_t = cd_target;
-        }
-
-        let cm_target = if self.context_menu.is_some() { 1.0 } else { 0.0 };
-        if (self.context_menu_t - cm_target).abs() > 0.004 {
-            let step = dt / if self.context_menu.is_some() { 0.08 } else { 0.06 };
-            if self.context_menu_t < cm_target {
-                self.context_menu_t = (self.context_menu_t + step).min(cm_target);
-            } else {
-                self.context_menu_t = (self.context_menu_t - step).max(cm_target);
-            }
-            animating = true;
-        } else {
-            self.context_menu_t = cm_target;
-        }
-
-        let pm_target = if self.preview_media.is_some() { 1.0 } else { 0.0 };
-        if (self.preview_media_t - pm_target).abs() > 0.004 {
-            let step = dt / if self.preview_media.is_some() { 0.10 } else { 0.08 };
-            if self.preview_media_t < pm_target {
-                self.preview_media_t = (self.preview_media_t + step).min(pm_target);
-            } else {
-                self.preview_media_t = (self.preview_media_t - step).max(pm_target);
-            }
-            animating = true;
-        } else {
-            self.preview_media_t = pm_target;
-        }
+        // Subtle, fast popup opacity fades (no sliding or bouncing). Every
+        // overlay shares the same current-opacity state for drawing and input
+        // blocking, so closing never hands clicks to the UI underneath while
+        // the old surface is still visible.
+        advance_fade(
+            &mut self.model_menu_t,
+            self.model_menu_open,
+            dt,
+            0.10,
+            0.08,
+            &mut animating,
+        );
+        advance_fade(
+            &mut self.reasoning_menu_t,
+            self.reasoning_menu_open,
+            dt,
+            0.10,
+            0.08,
+            &mut animating,
+        );
+        advance_fade(
+            &mut self.settings_t,
+            self.show_settings,
+            dt,
+            0.12,
+            0.09,
+            &mut animating,
+        );
+        advance_fade(
+            &mut self.add_prov_t,
+            self.show_add_provider,
+            dt,
+            0.12,
+            0.09,
+            &mut animating,
+        );
+        advance_fade(
+            &mut self.confirm_delete_t,
+            self.confirm_delete.is_some(),
+            dt,
+            0.09,
+            0.07,
+            &mut animating,
+        );
+        advance_fade(
+            &mut self.context_menu_t,
+            self.context_menu.is_some(),
+            dt,
+            0.08,
+            0.06,
+            &mut animating,
+        );
+        advance_fade(
+            &mut self.preview_media_t,
+            self.preview_media.is_some(),
+            dt,
+            0.10,
+            0.08,
+            &mut animating,
+        );
 
         // Advance shimmer phase whenever any thread is actively generating
         if self.any_streaming() {
@@ -1763,20 +2153,23 @@ impl UiApp for BlackwallApp {
         let mut detected_models_saved = false;
         {
             if let Ok(mut pm) = self.pending_models.lock()
-                && !pm.is_empty() {
-                    let updates: Vec<(String, Vec<ModelSpec>)> = std::mem::take(&mut *pm);
-                    for (url, detected) in updates {
-                        if let Some(p) = self
-                            .config
-                            .providers
-                            .iter_mut()
-                            .find(|p| p.base_url.trim_end_matches('/') == url.trim_end_matches('/'))
-                            && p.models.is_empty() && !detected.is_empty() {
-                                p.models = detected;
-                                detected_models_saved = true;
-                            }
+                && !pm.is_empty()
+            {
+                let updates: Vec<(String, Vec<ModelSpec>)> = std::mem::take(&mut *pm);
+                for (url, detected) in updates {
+                    if let Some(p) = self
+                        .config
+                        .providers
+                        .iter_mut()
+                        .find(|p| p.base_url.trim_end_matches('/') == url.trim_end_matches('/'))
+                        && p.models.is_empty()
+                        && !detected.is_empty()
+                    {
+                        p.models = detected;
+                        detected_models_saved = true;
                     }
                 }
+            }
         }
         if detected_models_saved {
             self.save_config();
@@ -1800,10 +2193,12 @@ impl UiApp for BlackwallApp {
             ap_w,
             ap_h,
         );
-        let top_blocking = self.confirm_delete.is_some()
-            || self.context_menu.is_some()
-            || self.preview_media.is_some();
-        let any_modal_blocking = top_blocking || self.show_add_provider || self.show_settings;
+        let top_blocking = modal_layer_active(self.confirm_delete.is_some(), self.confirm_delete_t)
+            || modal_layer_active(self.context_menu.is_some(), self.context_menu_t)
+            || modal_layer_active(self.preview_media.is_some(), self.preview_media_t);
+        let any_modal_blocking = top_blocking
+            || modal_layer_active(self.show_add_provider, self.add_prov_t)
+            || modal_layer_active(self.show_settings, self.settings_t);
         if any_modal_blocking {
             // Block ALL background clicks and hovers behind any open modal/popup/scrim.
             // Each topmost active modal temporarily enables its own input rect right before drawing.
@@ -1837,19 +2232,31 @@ impl UiApp for BlackwallApp {
                 dl.rect(Rect::new(sb_w - 1.0, body_y, 1.0, body_h), BORDER_DIV);
             }
             // Hairline bottom seam under title bar
-            dl.rect(
-                Rect::new(screen.x, body_y - 1.0, screen.w, 1.0),
-                BORDER_DIV,
-            );
+            dl.rect(Rect::new(screen.x, body_y - 1.0, screen.w, 1.0), BORDER_DIV);
             // Subtle outer borderless window frame
             dl.round_ring(screen, 0.0, 1.0, BORDER_SUBTLE);
         }
 
         // ---------- 1. Custom borderless title bar with exact-rect controls ----------
         let toggle_rect = Rect::new(screen.x + 8.0, screen.y + 5.0, 28.0, 28.0);
-        let close_rect = Rect::new(screen.x + screen.w - WIN_BTN_W, screen.y, WIN_BTN_W, HEADER_HEIGHT);
-        let max_rect = Rect::new(screen.x + screen.w - WIN_BTN_W * 2.0, screen.y, WIN_BTN_W, HEADER_HEIGHT);
-        let min_rect = Rect::new(screen.x + screen.w - WIN_BTN_W * 3.0, screen.y, WIN_BTN_W, HEADER_HEIGHT);
+        let close_rect = Rect::new(
+            screen.x + screen.w - WIN_BTN_W,
+            screen.y,
+            WIN_BTN_W,
+            HEADER_HEIGHT,
+        );
+        let max_rect = Rect::new(
+            screen.x + screen.w - WIN_BTN_W * 2.0,
+            screen.y,
+            WIN_BTN_W,
+            HEADER_HEIGHT,
+        );
+        let min_rect = Rect::new(
+            screen.x + screen.w - WIN_BTN_W * 3.0,
+            screen.y,
+            WIN_BTN_W,
+            HEADER_HEIGHT,
+        );
         let drag_rect = Rect::new(
             screen.x + 120.0,
             screen.y,
@@ -1922,7 +2329,11 @@ impl UiApp for BlackwallApp {
             Rect::new(screen.x + 42.0, screen.y, 260.0, HEADER_HEIGHT),
             Style::row().fill().align(Align::Center).gap(8.0),
             |ui| {
-                ui.add(Text::new("Blackwall (Alpha)").role(TypeRole::Body).color(FG_DIM));
+                ui.add(
+                    Text::new("Blackwall (Alpha)")
+                        .role(TypeRole::Body)
+                        .color(FG_DIM),
+                );
                 ui.add(
                     Text::new(concat!("v", env!("CARGO_PKG_VERSION")))
                         .role(TypeRole::Caption)
@@ -1962,28 +2373,26 @@ impl UiApp for BlackwallApp {
             let mut add_thread_proj: Option<String> = None;
             let mut open_ctx: Option<ContextMenu> = None;
             let mut select_thread: Option<(String, String)> = None;
-            let right_clicked_pos = if !top_blocking
-                && !self.show_add_provider
-                && !self.show_settings
-                && ui.input().mouse_right_pressed
-                && sb_w > 40.0
-            {
-                Some(ui.input().mouse)
-            } else {
-                None
-            };
+            let right_clicked_pos =
+                if !any_modal_blocking && ui.input().mouse_right_pressed && sb_w > 40.0 {
+                    Some(ui.input().mouse)
+                } else {
+                    None
+                };
 
             // Clip all sidebar drawing strictly inside `sb_rect` during open/close slide
             ui.draw_list_mut().push_clip(sb_rect);
 
             // Projects header row
             let proj_hdr_rect = Rect::new(slide_x + pad_x, cur_y, inner_w, 26.0);
-            let add_proj_rect = Rect::new(proj_hdr_rect.x + inner_w - 25.0, cur_y + 2.0, 22.0, 22.0);
+            let add_proj_rect =
+                Rect::new(proj_hdr_rect.x + inner_w - 25.0, cur_y + 2.0, 22.0, 22.0);
             let add_proj_hit = hit_rect(ui, add_proj_rect);
             if add_proj_hit.hovered && sb_w > 40.0 {
                 pointer_cursor = true;
             }
-            let add_proj_hov = self.anim_hover("sb_add_proj", add_proj_hit.hovered, dt, &mut animating);
+            let add_proj_hov =
+                self.anim_hover("sb_add_proj", add_proj_hit.hovered, dt, &mut animating);
             {
                 let dl = ui.draw_list_mut();
                 if add_proj_hov > 0.005 {
@@ -2001,19 +2410,29 @@ impl UiApp for BlackwallApp {
                 Rect::new(proj_hdr_rect.x + 4.0, cur_y, inner_w - 30.0, 26.0),
                 Style::row().fill().align(Align::Center),
                 |ui| {
-                    ui.add(Text::new("Projects").role(TypeRole::Caption).color(FG_MUTED));
+                    ui.add(
+                        Text::new("Projects")
+                            .role(TypeRole::Caption)
+                            .color(FG_MUTED),
+                    );
                 },
             );
-            if add_proj_hit.clicked && sb_w > 40.0
-                && let Some(folder) = rfd::FileDialog::new().pick_folder() {
-                    let path = folder.to_string_lossy().into_owned();
-                    let name = folder
-                        .file_name()
-                        .map(|n| n.to_string_lossy().into_owned())
-                        .unwrap_or_else(|| path.clone());
-                    self.store.create_project(name, path);
-                    let _ = self.store.save();
+            if add_proj_hit.clicked
+                && sb_w > 40.0
+                && let Some(folder) = rfd::FileDialog::new().pick_folder()
+            {
+                let path = folder.to_string_lossy().into_owned();
+                let name = folder
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| path.clone());
+                self.store.create_project(name, path);
+                if let Some(tid) = self.store.active_thread_id.clone() {
+                    self.thr_appear.insert(tid, Instant::now());
+                    animating = true;
                 }
+                let _ = self.store.save();
+            }
             cur_y += 30.0;
 
             // Collect project snapshot to avoid borrow conflicts with `anim_hover`
@@ -2031,7 +2450,13 @@ impl UiApp for BlackwallApp {
                         .iter()
                         .map(|t| {
                             let active = self.store.active_thread_id.as_deref() == Some(&t.id);
-                            (t.id.clone(), t.title.clone(), active, t.pinned, t.unread_finished)
+                            (
+                                t.id.clone(),
+                                t.title.clone(),
+                                active,
+                                t.pinned,
+                                t.unread_finished,
+                            )
                         })
                         .collect();
                     (
@@ -2050,53 +2475,52 @@ impl UiApp for BlackwallApp {
                 if cur_y + 30.0 > bottom_limit {
                     break;
                 }
-                // Global smooth vertical reorder position for projects
-                let draw_py = {
-                    let entry = self.proj_y_anim.entry(pid.clone()).or_insert(cur_y);
-                    let diff = cur_y - *entry;
-                    if diff.abs() > 0.3 {
-                        *entry += diff * (1.0 - (-dt * 18.0).exp());
-                        animating = true;
-                    } else {
-                        *entry = cur_y;
-                    }
-                    *entry
-                };
+                // Layout is sequential: a project row and its animated thread
+                // list reserve exactly the space the next project sees. The
+                // list height itself is eased below, so projects beneath move
+                // with the reveal instead of lagging through it and colliding
+                // with the fading rows.
+                let draw_py = cur_y;
                 let row_rect = Rect::new(slide_x + pad_x, draw_py, inner_w, 30.0);
-                let row_add_rect = Rect::new(row_rect.x + inner_w - 22.0, draw_py + 4.0, 20.0, 22.0);
+                let row_add_rect =
+                    Rect::new(row_rect.x + inner_w - 22.0, draw_py + 4.0, 20.0, 22.0);
                 let row_hit = hit_rect(ui, row_rect);
                 let row_add_hit = hit_rect(ui, row_add_rect);
-                let row_hov = self.anim_hover(&format!("proj_{pid}"), row_hit.hovered, dt, &mut animating);
+                let row_hov =
+                    self.anim_hover(&format!("proj_{pid}"), row_hit.hovered, dt, &mut animating);
                 let row_main_rect = Rect::new(row_rect.x, row_rect.y, inner_w - 26.0, row_rect.h);
                 let row_main_hit = hit_rect(ui, row_main_rect);
-                if (row_main_hit.hovered || (row_add_hit.hovered && !has_empty_new)) && sb_w > 40.0 {
+                if (row_main_hit.hovered || (row_add_hit.hovered && !has_empty_new)) && sb_w > 40.0
+                {
                     pointer_cursor = true;
                 }
-                let plus_hov = self.anim_hover(&format!("proj_plus_{pid}"), row_add_hit.hovered && !has_empty_new, dt, &mut animating);
+                let plus_hov = self.anim_hover(
+                    &format!("proj_plus_{pid}"),
+                    row_add_hit.hovered && !has_empty_new,
+                    dt,
+                    &mut animating,
+                );
                 if let Some(rm) = right_clicked_pos
                     && rm.0 >= row_rect.x
-                        && rm.0 <= row_rect.x + row_rect.w
-                        && rm.1 >= row_rect.y
-                        && rm.1 <= row_rect.y + row_rect.h
-                    {
-                        open_ctx = Some(ContextMenu {
-                            pos: rm,
-                            target: ContextTarget::Project {
-                                id: pid.clone(),
-                                name: pname.clone(),
-                                pinned: p_pinned,
-                            },
-                        });
-                    }
+                    && rm.0 <= row_rect.x + row_rect.w
+                    && rm.1 >= row_rect.y
+                    && rm.1 <= row_rect.y + row_rect.h
+                {
+                    open_ctx = Some(ContextMenu {
+                        pos: rm,
+                        target: ContextTarget::Project {
+                            id: pid.clone(),
+                            name: pname.clone(),
+                            pinned: p_pinned,
+                        },
+                    });
+                }
 
                 let (exp_p, exp_opening) = {
-                    let entry = self
-                        .proj_expand_t
-                        .entry(pid.clone())
-                        .or_insert_with(|| {
-                            let v = if expanded { 1.0 } else { 0.0 };
-                            (expanded, now, v, v)
-                        });
+                    let entry = self.proj_expand_t.entry(pid.clone()).or_insert_with(|| {
+                        let v = if expanded { 1.0 } else { 0.0 };
+                        (expanded, now, v, v)
+                    });
                     let cur_val = {
                         let dur = if entry.0 { 0.18 } else { 0.16 };
                         let p = (now.duration_since(entry.1).as_secs_f32() / dur).clamp(0.0, 1.0);
@@ -2121,7 +2545,11 @@ impl UiApp for BlackwallApp {
                 {
                     let dl = ui.draw_list_mut();
                     if row_hov > 0.005 {
-                        dl.round_rect(row_rect, 7.0, with_alpha(Color::rgba(28, 28, 28, 255), row_hov));
+                        dl.round_rect(
+                            row_rect,
+                            7.0,
+                            with_alpha(Color::rgba(28, 28, 28, 255), row_hov),
+                        );
                     }
                     icons::draw_chevron(
                         dl,
@@ -2130,16 +2558,15 @@ impl UiApp for BlackwallApp {
                         lerp_color(FG_MUTED, FG_DIM, row_hov),
                         exp_p,
                     );
-                    if p_pinned
-                        && let Some(b) = self.brands.as_ref() {
-                            b.draw_ui(
-                                dl,
-                                &b.pin_filled,
-                                Rect::new(row_add_rect.x - 18.0, draw_py, 16.0, 30.0),
-                                13.0,
-                                Color::rgba(74, 222, 128, 255),
-                            );
-                        }
+                    if p_pinned && let Some(b) = self.brands.as_ref() {
+                        b.draw_ui(
+                            dl,
+                            &b.pin_filled,
+                            Rect::new(row_add_rect.x - 18.0, draw_py, 16.0, 30.0),
+                            13.0,
+                            Color::rgba(74, 222, 128, 255),
+                        );
+                    }
                 }
                 ui.icon_fit(
                     Rect::new(row_rect.x + 20.0, draw_py, 18.0, 30.0),
@@ -2160,12 +2587,17 @@ impl UiApp for BlackwallApp {
                     IconFit::Grid,
                 );
                 let pname_w = (inner_w - 68.0 - if p_pinned { 18.0 } else { 0.0 }).max(20.0);
-                ui.draw_list_mut().push_clip(Rect::new(row_rect.x + 42.0, draw_py, pname_w, 30.0));
+                ui.draw_list_mut()
+                    .push_clip(Rect::new(row_rect.x + 42.0, draw_py, pname_w, 30.0));
                 ui.layout_root(
                     Rect::new(row_rect.x + 42.0, draw_py, pname_w, 30.0),
                     Style::row().fill().align(Align::Center),
                     |ui| {
-                        ui.add(Text::new(&pname).role(TypeRole::Body).color(lerp_color(FG_DIM, FG_TEXT, row_hov)));
+                        ui.add(
+                            Text::new(&pname)
+                                .role(TypeRole::Body)
+                                .color(lerp_color(FG_DIM, FG_TEXT, row_hov)),
+                        );
                     },
                 );
                 ui.draw_list_mut().pop_clip();
@@ -2180,10 +2612,15 @@ impl UiApp for BlackwallApp {
                     let full_list_h = threads.len() as f32 * 30.0;
                     let avail_h = (bottom_limit - cur_y).max(0.0);
                     let anim_h = (full_list_h * exp_p).min(avail_h);
+                    let list_bottom = cur_y + anim_h;
                     // On close, fade rows out early so text disappears cleanly before the gap finishes collapsing.
                     // On open, fade rows in gently with no hard clip slicing through glyphs.
+                    // Fade in across the same eased progress that opens the
+                    // gap. Nothing reaches full opacity until the space below
+                    // has opened for it. Closing fades rows out before the gap
+                    // finishes collapsing, so text never gets sliced.
                     let base_alpha = if exp_opening {
-                        ((exp_p - 0.12) / 0.88).clamp(0.0, 1.0)
+                        exp_p.powf(1.25).clamp(0.0, 1.0)
                     } else {
                         ((exp_p - 0.45) / 0.55).clamp(0.0, 1.0)
                     };
@@ -2193,7 +2630,11 @@ impl UiApp for BlackwallApp {
                         for (ti, (tid, ttitle, is_active, t_pinned, t_unread)) in
                             threads.into_iter().enumerate()
                         {
-                            if ty + 24.0 > bottom_limit {
+                            // Never paint a row past the currently eased list
+                            // height. Projects beneath start at `list_bottom`,
+                            // so a row can only appear once the gap below has
+                            // actually opened for its full glyph height.
+                            if ty + 28.0 > list_bottom + 0.5 || ty + 24.0 > bottom_limit {
                                 break;
                             }
                             let row_a = if exp_opening {
@@ -2204,7 +2645,8 @@ impl UiApp for BlackwallApp {
                             };
                             // Smooth appear animation for newly created threads
                             let appear_e = if let Some(&t0) = self.thr_appear.get(&tid) {
-                                let raw = (now.duration_since(t0).as_secs_f32() / 0.20).clamp(0.0, 1.0);
+                                let raw =
+                                    (now.duration_since(t0).as_secs_f32() / 0.20).clamp(0.0, 1.0);
                                 if raw < 1.0 {
                                     animating = true;
                                 }
@@ -2213,8 +2655,14 @@ impl UiApp for BlackwallApp {
                                 1.0
                             };
                             let row_a = row_a * appear_e;
-                            // Global smooth vertical reorder position for threads (pin, finish, delete, etc.)
-                            let draw_ty = {
+                            // While a folder is opening or closing, rows follow
+                            // the exact eased list geometry so they cannot drift
+                            // into the project below. Once stable, the smooth
+                            // reorder position handles pin/delete/resort motion.
+                            let draw_ty = if exp_p < 0.999 || !expanded {
+                                self.thr_y_anim.insert(tid.clone(), ty);
+                                ty
+                            } else {
                                 let entry = self.thr_y_anim.entry(tid.clone()).or_insert(ty);
                                 let diff = ty - *entry;
                                 if diff.abs() > 0.3 {
@@ -2226,9 +2674,8 @@ impl UiApp for BlackwallApp {
                                 *entry
                             };
                             if row_a > 0.01 {
-                                let row_y = draw_ty + (1.0 - appear_e) * 4.0 - (1.0 - base_alpha) * 4.0;
-                                let t_rect =
-                                    Rect::new(slide_x + pad_x, row_y, inner_w, 28.0);
+                                let row_y = draw_ty + (1.0 - appear_e) * 4.0;
+                                let t_rect = Rect::new(slide_x + pad_x, row_y, inner_w, 28.0);
                                 let t_hit = if can_interact {
                                     hit_rect(ui, t_rect)
                                 } else {
@@ -2248,21 +2695,21 @@ impl UiApp for BlackwallApp {
                                 }
                                 if can_interact
                                     && let Some(rm) = right_clicked_pos
-                                        && rm.0 >= t_rect.x
-                                            && rm.0 <= t_rect.x + t_rect.w
-                                            && rm.1 >= t_rect.y
-                                            && rm.1 <= t_rect.y + t_rect.h
-                                        {
-                                            open_ctx = Some(ContextMenu {
-                                                pos: rm,
-                                                target: ContextTarget::Thread {
-                                                    pid: pid.clone(),
-                                                    tid: tid.clone(),
-                                                    title: ttitle.clone(),
-                                                    pinned: t_pinned,
-                                                },
-                                            });
-                                        }
+                                    && rm.0 >= t_rect.x
+                                    && rm.0 <= t_rect.x + t_rect.w
+                                    && rm.1 >= t_rect.y
+                                    && rm.1 <= t_rect.y + t_rect.h
+                                {
+                                    open_ctx = Some(ContextMenu {
+                                        pos: rm,
+                                        target: ContextTarget::Thread {
+                                            pid: pid.clone(),
+                                            tid: tid.clone(),
+                                            title: ttitle.clone(),
+                                            pinned: t_pinned,
+                                        },
+                                    });
+                                }
                                 let is_streaming_here = self.is_thread_streaming(&pid, &tid);
                                 {
                                     let dl = ui.draw_list_mut();
@@ -2282,22 +2729,24 @@ impl UiApp for BlackwallApp {
                                             12,
                                         );
                                     }
-                                    if t_pinned
-                                        && let Some(b) = self.brands.as_ref() {
-                                            b.draw_ui(
-                                                dl,
-                                                &b.pin_filled,
-                                                Rect::new(t_rect.x + 8.0, row_y, 14.0, 28.0),
-                                                12.5,
-                                                with_alpha(Color::rgba(74, 222, 128, 255), row_a),
-                                            );
-                                        }
+                                    if t_pinned && let Some(b) = self.brands.as_ref() {
+                                        b.draw_ui(
+                                            dl,
+                                            &b.pin_filled,
+                                            Rect::new(t_rect.x + 8.0, row_y, 14.0, 28.0),
+                                            12.5,
+                                            with_alpha(Color::rgba(74, 222, 128, 255), row_a),
+                                        );
+                                    }
                                 }
                                 let text_left = if t_pinned { 26.0 } else { 14.0 };
-                                let label_w =
-                                    (t_rect.w - text_left - 8.0 - if t_unread { 14.0 } else { 0.0 })
-                                        .max(20.0);
-                                let label_r = Rect::new(t_rect.x + text_left, t_rect.y, label_w, t_rect.h);
+                                let label_w = (t_rect.w
+                                    - text_left
+                                    - 8.0
+                                    - if t_unread { 14.0 } else { 0.0 })
+                                .max(20.0);
+                                let label_r =
+                                    Rect::new(t_rect.x + text_left, t_rect.y, label_w, t_rect.h);
                                 let base_label_color = if t_unread {
                                     Color::rgba(255, 255, 255, 255)
                                 } else if is_active {
@@ -2316,13 +2765,14 @@ impl UiApp for BlackwallApp {
                                     // Smooth sweeping shimmer highlight across the working thread title
                                     let sweep_p = (self.pulse_phase * 0.28).rem_euclid(1.4) - 0.2;
                                     let band_w = 46.0;
-                                    let band_x = label_r.x + sweep_p * (label_r.w + band_w) - band_w * 0.5;
+                                    let band_x =
+                                        label_r.x + sweep_p * (label_r.w + band_w) - band_w * 0.5;
                                     let shimmer_clip = Rect::new(
                                         band_x.max(label_r.x),
                                         label_r.y,
                                         ((band_x + band_w).min(label_r.x + label_r.w)
                                             - band_x.max(label_r.x))
-                                            .max(0.0),
+                                        .max(0.0),
                                         label_r.h,
                                     );
                                     if shimmer_clip.w > 1.0 {
@@ -2361,13 +2811,17 @@ impl UiApp for BlackwallApp {
                         if ex.pid != pid {
                             continue;
                         }
-                        let raw = (now.duration_since(ex.started).as_secs_f32() / 0.18).clamp(0.0, 1.0);
+                        let raw =
+                            (now.duration_since(ex.started).as_secs_f32() / 0.18).clamp(0.0, 1.0);
                         if raw >= 1.0 {
                             continue;
                         }
                         animating = true;
                         let ex_a = (1.0 - icons::ease_in_out_cubic(raw)) * base_alpha;
-                        if ex_a <= 0.01 || ex.y + 24.0 > bottom_limit {
+                        if ex_a <= 0.01
+                            || ex.y + 24.0 > bottom_limit
+                            || ex.y + 24.0 > list_bottom + 0.5
+                        {
                             continue;
                         }
                         let row_y = ex.y - raw * 4.0;
@@ -2392,17 +2846,13 @@ impl UiApp for BlackwallApp {
                             t_rect.h,
                         );
                         ui.draw_list_mut().push_clip(label_r);
-                        ui.layout_root(
-                            label_r,
-                            Style::row().fill().align(Align::Center),
-                            |ui| {
-                                ui.add(
-                                    Text::new(&ex.title)
-                                        .role(TypeRole::Body)
-                                        .color(with_alpha(FG_DIM, ex_a)),
-                                );
-                            },
-                        );
+                        ui.layout_root(label_r, Style::row().fill().align(Align::Center), |ui| {
+                            ui.add(
+                                Text::new(&ex.title)
+                                    .role(TypeRole::Body)
+                                    .color(with_alpha(FG_DIM, ex_a)),
+                            );
+                        });
                         ui.draw_list_mut().pop_clip();
                     }
                     cur_y += anim_h;
@@ -2422,20 +2872,18 @@ impl UiApp for BlackwallApp {
             let set_hov = self.anim_hover("sb_settings", set_hit.hovered, dt, &mut animating);
             {
                 let dl = ui.draw_list_mut();
-                let bg = if self.show_settings {
-                    lerp_color(BG_ACTIVE_ROW, BG_HOVER, set_hov)
-                } else {
-                    with_alpha(Color::rgba(28, 28, 28, 255), set_hov)
-                };
-                if self.show_settings || set_hov > 0.005 {
+                let idle_bg = with_alpha(Color::rgba(28, 28, 28, 255), set_hov);
+                let active_bg = lerp_color(BG_ACTIVE_ROW, BG_HOVER, set_hov);
+                let bg = lerp_color(idle_bg, active_bg, self.settings_t);
+                if self.settings_t > 0.005 || set_hov > 0.005 {
                     dl.round_rect(set_rect, 8.0, bg);
                 }
             }
-            let set_icon_fg = if self.show_settings {
-                FG_TEXT
-            } else {
-                lerp_color(FG_DIM, FG_TEXT, set_hov)
-            };
+            let set_icon_fg = lerp_color(
+                lerp_color(FG_DIM, FG_TEXT, set_hov),
+                FG_TEXT,
+                self.settings_t,
+            );
             ui.icon_fit(
                 Rect::new(set_rect.x + 6.0, set_rect.y, 24.0, set_rect.h),
                 Icon::Settings,
@@ -2443,11 +2891,11 @@ impl UiApp for BlackwallApp {
                 set_icon_fg,
                 IconFit::Grid,
             );
-            let set_fg = if self.show_settings {
-                FG_TEXT
-            } else {
-                lerp_color(FG_DIM, FG_TEXT, set_hov)
-            };
+            let set_fg = lerp_color(
+                lerp_color(FG_DIM, FG_TEXT, set_hov),
+                FG_TEXT,
+                self.settings_t,
+            );
             ui.layout_root(
                 Rect::new(set_rect.x + 34.0, set_rect.y, set_rect.w - 42.0, set_rect.h),
                 Style::row().fill().align(Align::Center),
@@ -2464,9 +2912,10 @@ impl UiApp for BlackwallApp {
             ui.draw_list_mut().pop_clip();
 
             if let Some(pid) = toggle_proj
-                && let Some(p) = self.store.projects.iter_mut().find(|p| p.id == pid) {
-                    p.expanded = !p.expanded;
-                }
+                && let Some(p) = self.store.projects.iter_mut().find(|p| p.id == pid)
+            {
+                p.expanded = !p.expanded;
+            }
             if let Some(pid) = add_thread_proj {
                 let before: HashSet<String> = self
                     .store
@@ -2476,10 +2925,11 @@ impl UiApp for BlackwallApp {
                     .map(|p| p.threads.iter().map(|t| t.id.clone()).collect())
                     .unwrap_or_default();
                 if let Some(new_tid) = self.store.create_thread(&pid, "New thread".into())
-                    && !before.contains(&new_tid) {
-                        self.thr_appear.insert(new_tid, Instant::now());
-                        animating = true;
-                    }
+                    && !before.contains(&new_tid)
+                {
+                    self.thr_appear.insert(new_tid, Instant::now());
+                    animating = true;
+                }
                 self.show_settings = false;
                 let _ = self.store.save();
             }
@@ -2566,16 +3016,12 @@ impl UiApp for BlackwallApp {
         let composer_rect = Rect::new(col_x, composer_y, col_w, composer_h);
 
         {
-            let msg_rect = Rect::new(
-                col_x,
-                main_rect.y,
-                col_w,
-                main_rect.h.max(80.0),
-            );
-            let modal_blocking = self.show_settings
-                || self.show_add_provider
-                || self.confirm_delete.is_some()
-                || self.preview_media.is_some()
+            let msg_rect = Rect::new(col_x, main_rect.y, col_w, main_rect.h.max(80.0));
+            let modal_blocking = modal_layer_active(self.show_settings, self.settings_t)
+                || modal_layer_active(self.show_add_provider, self.add_prov_t)
+                || modal_layer_active(self.confirm_delete.is_some(), self.confirm_delete_t)
+                || modal_layer_active(self.preview_media.is_some(), self.preview_media_t)
+                || modal_layer_active(self.context_menu.is_some(), self.context_menu_t)
                 || self.model_menu_open
                 || self.reasoning_menu_open;
             let active_tid_opt = self.store.active_thread_id.clone();
@@ -2595,12 +3041,8 @@ impl UiApp for BlackwallApp {
             }
 
             // Mouse wheel scrolling anywhere inside the main chat pane above the composer
-            let chat_scroll_area = Rect::new(
-                main_rect.x,
-                main_rect.y,
-                main_rect.w,
-                main_rect.h.max(80.0),
-            );
+            let chat_scroll_area =
+                Rect::new(main_rect.x, main_rect.y, main_rect.w, main_rect.h.max(80.0));
             let mmb_dy = self.chat_autoscroll.update(
                 ui.input(),
                 chat_scroll_area,
@@ -2690,8 +3132,8 @@ impl UiApp for BlackwallApp {
                     self.chat_sb_dragging = false;
                 }
                 if self.chat_sb_dragging {
-                    let ny = (inp.mouse.1 - self.chat_sb_drag_offset - msg_rect.y)
-                        .clamp(0.0, sb_travel);
+                    let ny =
+                        (inp.mouse.1 - self.chat_sb_drag_offset - msg_rect.y).clamp(0.0, sb_travel);
                     let frac = ny / sb_travel;
                     self.chat_scroll_target = frac * max_chat_scroll;
                     self.chat_scroll = self.chat_scroll_target;
@@ -2730,19 +3172,31 @@ impl UiApp for BlackwallApp {
             let pulse_a = 0.58 + 0.42 * self.pulse_phase.sin();
             let mut measured_total_h = 0.0f32;
             let mut selectable_lines: Vec<markdown::SelectableLine> = Vec::new();
-            if let Some(t) = self.store.active_thread() {
-                let tid_key = t.id.clone();
-                if self.text_selection.as_ref().is_some_and(|s| s.thread_id != tid_key) {
+            if let Some(tid_key) = self.store.active_thread().map(|t| t.id.clone()) {
+                if self
+                    .text_selection
+                    .as_ref()
+                    .is_some_and(|s| s.thread_id != tid_key)
+                {
                     self.text_selection = None;
                 }
+                let thread_title = self
+                    .store
+                    .active_thread()
+                    .map(|t| t.title.clone())
+                    .unwrap_or_default();
                 let p_name = self
                     .store
                     .active_project_id
                     .as_deref()
                     .and_then(|pid| self.store.projects.iter().find(|p| p.id == pid))
                     .map(|p| p.name.clone())
-                    .unwrap_or_else(|| t.title.clone());
-                let total = t.messages.len();
+                    .unwrap_or(thread_title);
+                let total = self
+                    .store
+                    .active_thread()
+                    .map(|t| t.messages.len())
+                    .unwrap_or(0);
                 if total == 0 {
                     let h_st = ui.type_style(TypeRole::Title).size(22.0);
                     let tw = ui.measure(&p_name, h_st.font, h_st.size).0.ceil();
@@ -2767,24 +3221,30 @@ impl UiApp for BlackwallApp {
                         h_st.color(empty_c).vcenter(true),
                     );
                 }
-                let msgs: Vec<(usize, StoredMessage)> = t
-                    .messages
-                    .iter()
-                    .enumerate()
-                    .collect::<Vec<_>>()
-                    .into_iter()
-                    .map(|(i, m)| (i, m.clone()))
-                    .collect();
+                // Move the active thread's messages out for the duration of
+                // the frame instead of deep-cloning every string on every
+                // frame. They are restored unconditionally before leaving
+                // this block, so streaming updates and persistence still see
+                // the exact same Vec.
+                let msgs = self
+                    .store
+                    .active_thread_mut()
+                    .map(|t| std::mem::take(&mut t.messages))
+                    .unwrap_or_default();
                 let last_thinking_mi = msgs
                     .iter()
+                    .enumerate()
                     .rev()
                     .find(|(_, m)| m.role != "user" && m.role != "error" && !m.reasoning.is_empty())
-                    .map(|(mi, _)| *mi);
+                    .map(|(mi, _)| mi);
                 let last_working_mi = msgs
                     .iter()
+                    .enumerate()
                     .rev()
-                    .find(|(_, m)| m.role != "user" && m.role != "error" && !m.tool_events.is_empty())
-                    .map(|(mi, _)| *mi);
+                    .find(|(_, m)| {
+                        m.role != "user" && m.role != "error" && !m.tool_events.is_empty()
+                    })
+                    .map(|(mi, _)| mi);
                 let step_expand = |map: &mut HashMap<usize, (bool, Instant, f32, f32)>,
                                    key: usize,
                                    expanded: bool,
@@ -2817,7 +3277,7 @@ impl UiApp for BlackwallApp {
                 let start_y = msg_rect.y + 16.0 - self.chat_scroll;
                 let mut my = start_y;
                 ui.draw_list_mut().push_clip(msg_rect);
-                for (mi, m) in msgs {
+                for (mi, m) in msgs.iter().enumerate() {
                     let is_last = mi + 1 == total;
                     if m.role == "user" {
                         let appear_key = format!("{tid_key}:{mi}");
@@ -2862,7 +3322,9 @@ impl UiApp for BlackwallApp {
                             br.x + pad_x,
                             br.y + (bh - mh) * 0.5,
                         ));
-                        if br.y + br.h >= msg_rect.y - 24.0 && br.y <= msg_rect.y + msg_rect.h + 24.0 {
+                        if br.y + br.h >= msg_rect.y - 24.0
+                            && br.y <= msg_rect.y + msg_rect.h + 24.0
+                        {
                             {
                                 let dl = ui.draw_list_mut();
                                 dl.round_rect(br, 12.0, with_alpha(BG_USER_MSG, a_e));
@@ -2877,7 +3339,11 @@ impl UiApp for BlackwallApp {
                     } else if m.role == "error" {
                         let err_r = Rect::new(col_x, my, col_w, 24.0);
                         ui.layout_root(err_r, Style::row().fill().align(Align::Center), |ui| {
-                            ui.add(Text::new(&m.content).role(TypeRole::Caption).color(COLOR_ERR_TEXT));
+                            ui.add(
+                                Text::new(&m.content)
+                                    .role(TypeRole::Caption)
+                                    .color(COLOR_ERR_TEXT),
+                            );
                         });
                         my += 30.0;
                     } else {
@@ -2888,13 +3354,23 @@ impl UiApp for BlackwallApp {
                         if show_thinking {
                             let expanded = self.expanded_thinking.contains(&mi);
                             let is_thinking = is_last && streaming && m.content.is_empty();
-                            let label = if is_thinking { "Thinking…" } else { "Thought" };
+                            let label = if is_thinking {
+                                "Thinking…"
+                            } else {
+                                "Thought"
+                            };
                             let body_px = ui.theme().tokens.type_style(TypeRole::Body).size;
                             let lbl_w = ui.measure(label, FontId(0), body_px).0.ceil();
                             let hdr_w = 26.0 + lbl_w + 26.0;
                             let natural_hdr_y = my;
                             let cleaned = Self::strip_thinking_header(&m.reasoning).trim();
-                            let th_t = step_expand(&mut self.think_expand_t, mi, expanded, now, &mut animating);
+                            let th_t = step_expand(
+                                &mut self.think_expand_t,
+                                mi,
+                                expanded,
+                                now,
+                                &mut animating,
+                            );
                             let mut body_bottom_y = natural_hdr_y + 26.0;
                             if th_t > 0.004 {
                                 let body_y = natural_hdr_y + 26.0 + 6.0 * th_t;
@@ -2946,7 +3422,8 @@ impl UiApp for BlackwallApp {
                                 let prev_y = natural_hdr_y + 26.0;
                                 let tail_words = activity_tail_preview(cleaned);
                                 let cap_st = ui.type_style(TypeRole::Caption);
-                                let prev_r = Rect::new(col_x + 26.0, prev_y, (col_w - 26.0).max(80.0), 18.0);
+                                let prev_r =
+                                    Rect::new(col_x + 26.0, prev_y, (col_w - 26.0).max(80.0), 18.0);
                                 let prev_hit = hit_rect(ui, prev_r);
                                 if prev_hit.hovered {
                                     pointer_cursor = true;
@@ -2975,13 +3452,20 @@ impl UiApp for BlackwallApp {
                             } else {
                                 natural_hdr_y
                             };
-                            if is_sticky || (hdr_y + 26.0 >= msg_rect.y && hdr_y <= msg_rect.y + msg_rect.h) {
+                            if is_sticky
+                                || (hdr_y + 26.0 >= msg_rect.y && hdr_y <= msg_rect.y + msg_rect.h)
+                            {
                                 let hdr_r = Rect::new(col_x, hdr_y, hdr_w, 26.0);
                                 let hit = hit_rect(ui, hdr_r);
                                 if hit.hovered {
                                     pointer_cursor = true;
                                 }
-                                let hov = self.anim_hover(&format!("th_{mi}"), hit.hovered, dt, &mut animating);
+                                let hov = self.anim_hover(
+                                    &format!("th_{mi}"),
+                                    hit.hovered,
+                                    dt,
+                                    &mut animating,
+                                );
                                 let fg = if is_thinking {
                                     with_alpha(FG_DIM, pulse_a)
                                 } else {
@@ -2994,7 +3478,12 @@ impl UiApp for BlackwallApp {
                                     let dl = ui.draw_list_mut();
                                     if is_sticky {
                                         dl.rect(
-                                            Rect::new(col_x - 2.0, msg_rect.y, col_w + 4.0, (hdr_y - msg_rect.y + 30.0).max(0.0)),
+                                            Rect::new(
+                                                col_x - 2.0,
+                                                msg_rect.y,
+                                                col_w + 4.0,
+                                                (hdr_y - msg_rect.y + 30.0).max(0.0),
+                                            ),
                                             BG_MAIN,
                                         );
                                     }
@@ -3002,7 +3491,13 @@ impl UiApp for BlackwallApp {
                                         dl.round_rect(hdr_r, 6.0, with_alpha(BG_HOVER, hov));
                                     }
                                     if let Some(b) = self.brands.as_ref() {
-                                        b.draw_ui(dl, &b.brain, Rect::new(hdr_r.x + 4.0, hdr_r.y, 18.0, hdr_r.h), 14.0, fg);
+                                        b.draw_ui(
+                                            dl,
+                                            &b.brain,
+                                            Rect::new(hdr_r.x + 4.0, hdr_r.y, 18.0, hdr_r.h),
+                                            14.0,
+                                            fg,
+                                        );
                                     }
                                     icons::draw_chevron(
                                         dl,
@@ -3039,7 +3534,13 @@ impl UiApp for BlackwallApp {
                             let natural_hdr_y = my;
                             let cleaned = m.tool_events.join("\n");
                             let cleaned = cleaned.trim();
-                            let wk_t = step_expand(&mut self.work_expand_t, mi, expanded, now, &mut animating);
+                            let wk_t = step_expand(
+                                &mut self.work_expand_t,
+                                mi,
+                                expanded,
+                                now,
+                                &mut animating,
+                            );
                             let mut body_bottom_y = natural_hdr_y + 26.0;
                             if wk_t > 0.004 {
                                 let body_y = natural_hdr_y + 26.0 + 6.0 * wk_t;
@@ -3092,7 +3593,8 @@ impl UiApp for BlackwallApp {
                                 let prev_y = natural_hdr_y + 26.0;
                                 let tail_words = activity_tail_preview(cleaned);
                                 let cap_st = ui.type_style(TypeRole::Caption);
-                                let prev_r = Rect::new(col_x + 26.0, prev_y, (col_w - 26.0).max(80.0), 18.0);
+                                let prev_r =
+                                    Rect::new(col_x + 26.0, prev_y, (col_w - 26.0).max(80.0), 18.0);
                                 let prev_hit = hit_rect(ui, prev_r);
                                 if prev_hit.hovered {
                                     pointer_cursor = true;
@@ -3122,13 +3624,20 @@ impl UiApp for BlackwallApp {
                             } else {
                                 natural_hdr_y
                             };
-                            if is_sticky || (hdr_y + 26.0 >= msg_rect.y && hdr_y <= msg_rect.y + msg_rect.h) {
+                            if is_sticky
+                                || (hdr_y + 26.0 >= msg_rect.y && hdr_y <= msg_rect.y + msg_rect.h)
+                            {
                                 let hdr_r = Rect::new(col_x, hdr_y, hdr_w, 26.0);
                                 let hit = hit_rect(ui, hdr_r);
                                 if hit.hovered {
                                     pointer_cursor = true;
                                 }
-                                let hov = self.anim_hover(&format!("wk_{mi}"), hit.hovered, dt, &mut animating);
+                                let hov = self.anim_hover(
+                                    &format!("wk_{mi}"),
+                                    hit.hovered,
+                                    dt,
+                                    &mut animating,
+                                );
                                 let fg = if is_working {
                                     with_alpha(FG_DIM, pulse_a)
                                 } else {
@@ -3141,7 +3650,12 @@ impl UiApp for BlackwallApp {
                                     let dl = ui.draw_list_mut();
                                     if is_sticky {
                                         dl.rect(
-                                            Rect::new(col_x - 2.0, msg_rect.y, col_w + 4.0, (hdr_y - msg_rect.y + 30.0).max(0.0)),
+                                            Rect::new(
+                                                col_x - 2.0,
+                                                msg_rect.y,
+                                                col_w + 4.0,
+                                                (hdr_y - msg_rect.y + 30.0).max(0.0),
+                                            ),
                                             BG_MAIN,
                                         );
                                     }
@@ -3156,7 +3670,13 @@ impl UiApp for BlackwallApp {
                                         wk_t,
                                     );
                                 }
-                                ui.icon_fit(Rect::new(hdr_r.x + 4.0, hdr_r.y, 18.0, hdr_r.h), Icon::Wrench, 13, fg, IconFit::Grid);
+                                ui.icon_fit(
+                                    Rect::new(hdr_r.x + 4.0, hdr_r.y, 18.0, hdr_r.h),
+                                    Icon::Wrench,
+                                    13,
+                                    fg,
+                                    IconFit::Grid,
+                                );
                                 ui.layout_root(
                                     Rect::new(hdr_r.x + 26.0, hdr_r.y, lbl_w + 4.0, hdr_r.h),
                                     Style::row().fill().align(Align::Center),
@@ -3184,7 +3704,13 @@ impl UiApp for BlackwallApp {
                                 let dl = ui.draw_list_mut();
                                 if st_lbl.to_ascii_lowercase().contains("think") {
                                     if let Some(b) = self.brands.as_ref() {
-                                        b.draw_ui(dl, &b.brain, Rect::new(sr.x, sr.y, 18.0, sr.h), 14.0, with_alpha(FG_DIM, pulse_a));
+                                        b.draw_ui(
+                                            dl,
+                                            &b.brain,
+                                            Rect::new(sr.x, sr.y, 18.0, sr.h),
+                                            14.0,
+                                            with_alpha(FG_DIM, pulse_a),
+                                        );
                                     }
                                 } else {
                                     icons::draw_spinner(
@@ -3200,7 +3726,11 @@ impl UiApp for BlackwallApp {
                                 Rect::new(sr.x + 24.0, sr.y, sr.w - 24.0, sr.h),
                                 Style::row().fill().align(Align::Center),
                                 |ui| {
-                                    ui.add(Text::new(st_lbl).role(TypeRole::Body).color(with_alpha(FG_DIM, pulse_a)));
+                                    ui.add(
+                                        Text::new(st_lbl)
+                                            .role(TypeRole::Body)
+                                            .color(with_alpha(FG_DIM, pulse_a)),
+                                    );
                                 },
                             );
                             my += 30.0;
@@ -3298,15 +3828,24 @@ impl UiApp for BlackwallApp {
                         my += 12.0;
                     }
                 }
-                let selection_blocked = self.show_settings
-                    || self.show_add_provider
-                    || self.confirm_delete.is_some()
-                    || self.preview_media.is_some()
+                let selection_blocked = modal_layer_active(self.show_settings, self.settings_t)
+                    || modal_layer_active(self.show_add_provider, self.add_prov_t)
+                    || modal_layer_active(self.confirm_delete.is_some(), self.confirm_delete_t)
+                    || modal_layer_active(self.preview_media.is_some(), self.preview_media_t)
+                    || modal_layer_active(self.context_menu.is_some(), self.context_menu_t)
                     || self.model_menu_open
-                    || self.reasoning_menu_open
-                    || self.context_menu.is_some();
-                self.update_text_selection(ui, &selectable_lines, &tid_key, msg_rect, selection_blocked);
+                    || self.reasoning_menu_open;
+                self.update_text_selection(
+                    ui,
+                    &selectable_lines,
+                    &tid_key,
+                    msg_rect,
+                    selection_blocked,
+                );
                 self.paint_text_selection(ui, &selectable_lines);
+                if let Some(t) = self.store.active_thread_mut() {
+                    t.messages = msgs;
+                }
                 measured_total_h = (my - start_y).max(0.0) + 16.0 + composer_h + 28.0;
                 ui.draw_list_mut().pop_clip();
             }
@@ -3323,8 +3862,7 @@ impl UiApp for BlackwallApp {
             }
 
             // Sleek, single-color, animated scrollbar
-            let sb_recently_scrolled =
-                self.chat_sb_last_scroll.elapsed().as_secs_f32() < 0.9;
+            let sb_recently_scrolled = self.chat_sb_last_scroll.elapsed().as_secs_f32() < 0.9;
             let sb_target_a = if new_max <= 1.0 {
                 0.0
             } else if self.chat_sb_dragging || sb_hovered {
@@ -3362,13 +3900,15 @@ impl UiApp for BlackwallApp {
                 self.chat_autoscroll.draw_indicator(ui.draw_list_mut());
             }
             if let Some(mi) = toggle_think
-                && !self.expanded_thinking.remove(&mi) {
-                    self.expanded_thinking.insert(mi);
-                }
+                && !self.expanded_thinking.remove(&mi)
+            {
+                self.expanded_thinking.insert(mi);
+            }
             if let Some(mi) = toggle_work
-                && !self.expanded_working.remove(&mi) {
-                    self.expanded_working.insert(mi);
-                }
+                && !self.expanded_working.remove(&mi)
+            {
+                self.expanded_working.insert(mi);
+            }
 
             // ---------- 4. Seamless floating composer card (ZERO nested boxes!) ----------
             {
@@ -3418,10 +3958,19 @@ impl UiApp for BlackwallApp {
                         if x_hit.hovered || tr_hit.hovered {
                             pointer_cursor = true;
                         }
-                        let xh = self.anim_hover(&format!("att_x_{ai}"), x_hit.hovered, dt, &mut animating);
+                        let xh = self.anim_hover(
+                            &format!("att_x_{ai}"),
+                            x_hit.hovered,
+                            dt,
+                            &mut animating,
+                        );
                         {
                             let dl = ui.draw_list_mut();
-                            dl.image(tr, &tex, with_alpha(Color::rgba(255, 255, 255, 255), att_alpha));
+                            dl.image(
+                                tr,
+                                &tex,
+                                with_alpha(Color::rgba(255, 255, 255, 255), att_alpha),
+                            );
                             dl.round_rect(
                                 x_r,
                                 5.0,
@@ -3435,7 +3984,13 @@ impl UiApp for BlackwallApp {
                                 ),
                             );
                         }
-                        ui.icon_fit(x_r, Icon::Close, 10, with_alpha(FG_TEXT, att_alpha), IconFit::Grid);
+                        ui.icon_fit(
+                            x_r,
+                            Icon::Close,
+                            10,
+                            with_alpha(FG_TEXT, att_alpha),
+                            IconFit::Grid,
+                        );
                         if x_hit.clicked {
                             remove_att_idx = Some(ai);
                         } else if tr_hit.clicked {
@@ -3472,7 +4027,11 @@ impl UiApp for BlackwallApp {
                         } else {
                             fname.clone()
                         };
-                        let fw = ui.measure(&display_name, cap_st.font, cap_st.size).0.ceil().min(max_fw);
+                        let fw = ui
+                            .measure(&display_name, cap_st.font, cap_st.size)
+                            .0
+                            .ceil()
+                            .min(max_fw);
                         let text_r = Rect::new(ax, strip_y + 10.0, fw, 34.0);
                         let x_r = Rect::new(ax + fw + 6.0, strip_y + 19.0, 16.0, 16.0);
                         let x_hit = hit_rect(ui, x_r);
@@ -3480,7 +4039,12 @@ impl UiApp for BlackwallApp {
                         if x_hit.hovered || (is_video && pr_hit.hovered) {
                             pointer_cursor = true;
                         }
-                        let xh = self.anim_hover(&format!("att_fx_{ai}"), x_hit.hovered, dt, &mut animating);
+                        let xh = self.anim_hover(
+                            &format!("att_fx_{ai}"),
+                            x_hit.hovered,
+                            dt,
+                            &mut animating,
+                        );
                         ui.draw_list_mut().push_clip(text_r);
                         ui.label(
                             text_r,
@@ -3506,11 +4070,12 @@ impl UiApp for BlackwallApp {
                 }
                 ui.draw_list_mut().pop_clip();
                 if let Some(ri) = remove_att_idx
-                    && ri < self.attachments.len() {
-                        let removed = self.attachments.remove(ri);
-                        self.att_thumbs.remove(&removed);
-                        media::remove_managed_file(std::path::Path::new(&removed));
-                    }
+                    && ri < self.attachments.len()
+                {
+                    let removed = self.attachments.remove(ri);
+                    self.att_thumbs.remove(&removed);
+                    media::remove_managed_file(std::path::Path::new(&removed));
+                }
             }
 
             let input_rect = Rect::new(
@@ -3519,33 +4084,85 @@ impl UiApp for BlackwallApp {
                 text_w,
                 input_h,
             );
-            let modal_open = self.show_settings
-                || self.show_add_provider
-                || self.confirm_delete.is_some()
-                || self.preview_media.is_some();
+            let modal_open = modal_layer_active(self.show_settings, self.settings_t)
+                || modal_layer_active(self.show_add_provider, self.add_prov_t)
+                || modal_layer_active(self.confirm_delete.is_some(), self.confirm_delete_t)
+                || modal_layer_active(self.preview_media.is_some(), self.preview_media_t)
+                || modal_layer_active(self.context_menu.is_some(), self.context_menu_t);
             let input_hit = hit_rect(ui, input_rect);
             let composer_box_hit = hit_rect(ui, composer_rect);
             if !modal_open {
                 let inp = ui.input().clone();
+                let input_focus_zone = input_hit.hovered
+                    || (composer_box_hit.hovered
+                        && inp.mouse.1 < composer_rect.y + composer_rect.h - 42.0);
                 if inp.mouse_pressed {
-                    if input_hit.hovered || (composer_box_hit.hovered && inp.mouse.1 < composer_rect.y + composer_rect.h - 42.0) {
+                    if input_hit.hovered {
+                        self.composer_focused = true;
+                        self.main_pane_focused = false;
+                        let old_cursor =
+                            Self::clamp_char_boundary(&self.composer_text, self.composer_cursor);
+                        let byte = if self.composer_text.is_empty() {
+                            0
+                        } else {
+                            ui.wrapped_byte_at(
+                                &self.composer_text,
+                                body_st_composer.font,
+                                body_st_composer.size,
+                                text_w,
+                                body_st_composer.line_height,
+                                inp.mouse.0 - input_rect.x,
+                                inp.mouse.1 - input_rect.y + self.composer_scroll,
+                            )
+                        };
+                        if inp.nav.shift {
+                            self.composer_anchor = old_cursor;
+                        } else {
+                            self.composer_anchor = byte;
+                        }
+                        self.composer_cursor = byte;
+                        self.composer_selecting = true;
+                        self.composer_desired_x = None;
+                    } else if input_focus_zone {
                         self.composer_focused = true;
                         self.main_pane_focused = false;
                         self.composer_cursor = self.composer_text.len();
+                        self.composer_anchor = self.composer_cursor;
+                        self.composer_selecting = false;
+                        self.composer_desired_x = None;
                     } else if !composer_box_hit.hovered {
                         self.composer_focused = false;
-                        self.main_pane_focused = rect_contains(
-                            Rect::new(main_x, body_y, main_w, body_h),
-                            inp.mouse,
+                        self.composer_selecting = false;
+                        self.main_pane_focused =
+                            rect_contains(Rect::new(main_x, body_y, main_w, body_h), inp.mouse);
+                    }
+                }
+                // Keep extending a prompt-field selection while the pointer is
+                // held, even after it leaves the field's rectangle.
+                if self.composer_focused && self.composer_selecting {
+                    if inp.mouse_down {
+                        let byte = ui.wrapped_byte_at(
+                            &self.composer_text,
+                            body_st_composer.font,
+                            body_st_composer.size,
+                            text_w,
+                            body_st_composer.line_height,
+                            inp.mouse.0 - input_rect.x,
+                            inp.mouse.1 - input_rect.y + self.composer_scroll,
                         );
+                        self.composer_cursor = byte;
+                        self.composer_desired_x = None;
+                    }
+                    if inp.mouse_released || !inp.mouse_down {
+                        self.composer_selecting = false;
                     }
                 }
                 // Type-anywhere in the conversation pane: when the main pane
                 // has focus (and no modal owns the keyboard), the first typed
                 // character or paste jumps into the prompt bar without losing
                 // that input.
-                let typing = !inp.text.is_empty()
-                    || inp.paste.as_deref().is_some_and(|p| !p.is_empty());
+                let typing =
+                    !inp.text.is_empty() || inp.paste.as_deref().is_some_and(|p| !p.is_empty());
                 if pane_typing_should_focus_composer(
                     self.composer_focused,
                     self.main_pane_focused,
@@ -3555,12 +4172,16 @@ impl UiApp for BlackwallApp {
                 ) {
                     self.composer_focused = true;
                     self.composer_cursor = self.composer_text.len();
+                    self.composer_anchor = self.composer_cursor;
+                    self.composer_desired_x = None;
                 }
                 if self.composer_focused {
                     let mut submit_now = false;
                     let mut cursor_changed = false;
                     self.composer_cursor =
                         Self::clamp_char_boundary(&self.composer_text, self.composer_cursor);
+                    self.composer_anchor =
+                        Self::clamp_char_boundary(&self.composer_text, self.composer_anchor);
 
                     // Wheel scroll inside capped multiline input
                     let wheel = if inp.wheel_precise.abs() > 0.01 {
@@ -3568,53 +4189,99 @@ impl UiApp for BlackwallApp {
                     } else {
                         inp.wheel
                     };
-                    if wheel.abs() > 0.01 && input_hit.hovered && measured_composer_h > max_input_h {
+                    if wheel.abs() > 0.01 && input_hit.hovered && measured_composer_h > max_input_h
+                    {
                         let max_scroll = (measured_composer_h - max_input_h).max(0.0);
-                        self.composer_scroll = (self.composer_scroll - wheel).clamp(0.0, max_scroll);
+                        self.composer_scroll =
+                            (self.composer_scroll - wheel).clamp(0.0, max_scroll);
                     }
 
-                    // Select all / navigation / editing
-                    if inp.nav.left {
-                        self.composer_cursor = if inp.nav.word {
-                            Self::prev_word_boundary(&self.composer_text, self.composer_cursor)
-                        } else {
-                            Self::prev_char_boundary(&self.composer_text, self.composer_cursor)
-                        };
-                        cursor_changed = true;
-                    }
-                    if inp.nav.right {
-                        self.composer_cursor = if inp.nav.word {
-                            Self::next_word_boundary(&self.composer_text, self.composer_cursor)
-                        } else {
-                            Self::next_char_boundary(&self.composer_text, self.composer_cursor)
-                        };
-                        cursor_changed = true;
-                    }
-                    if inp.nav.home {
-                        self.composer_cursor = 0;
-                        cursor_changed = true;
-                    }
-                    if inp.nav.end {
+                    // Selection, clipboard, navigation and editing. The prompt
+                    // field uses the same grapheme-aware byte model as the rest
+                    // of the app, with wrapped visual-line movement for up/down.
+                    if inp.nav.select_all {
+                        self.composer_anchor = 0;
                         self.composer_cursor = self.composer_text.len();
+                        self.composer_desired_x = None;
                         cursor_changed = true;
                     }
-                    if inp.backspace > 0 {
-                        for _ in 0..inp.backspace {
-                            if self.composer_cursor > 0 {
-                                let target = if inp.nav.word {
-                                    Self::prev_word_boundary(&self.composer_text, self.composer_cursor)
-                                } else {
-                                    Self::prev_char_boundary(&self.composer_text, self.composer_cursor)
-                                };
-                                self.composer_text.drain(target..self.composer_cursor);
-                                self.composer_cursor = target;
+                    if inp.nav.copy || inp.nav.cut {
+                        if let Some(text) = self.composer_selection_text() {
+                            dream::ui::clipboard::set_text(&text);
+                            if inp.nav.cut {
+                                self.composer_delete_selection();
                                 cursor_changed = true;
                             }
                         }
                     }
-                    if inp.nav.delete && self.composer_cursor < self.composer_text.len() {
-                        let next = Self::next_char_boundary(&self.composer_text, self.composer_cursor);
-                        self.composer_text.drain(self.composer_cursor..next);
+                    if inp.nav.left {
+                        self.composer_move_horizontal(true, inp.nav.word, inp.nav.shift);
+                        cursor_changed = true;
+                    }
+                    if inp.nav.right {
+                        self.composer_move_horizontal(false, inp.nav.word, inp.nav.shift);
+                        cursor_changed = true;
+                    }
+                    if inp.nav.up {
+                        self.composer_move_vertical(
+                            ui,
+                            true,
+                            inp.nav.shift,
+                            body_st_composer.font,
+                            body_st_composer.size,
+                            text_w,
+                            body_st_composer.line_height,
+                        );
+                        cursor_changed = true;
+                    }
+                    if inp.nav.down {
+                        self.composer_move_vertical(
+                            ui,
+                            false,
+                            inp.nav.shift,
+                            body_st_composer.font,
+                            body_st_composer.size,
+                            text_w,
+                            body_st_composer.line_height,
+                        );
+                        cursor_changed = true;
+                    }
+                    if inp.nav.home {
+                        self.composer_move_line_edge(
+                            ui,
+                            false,
+                            inp.nav.word,
+                            inp.nav.shift,
+                            body_st_composer.font,
+                            body_st_composer.size,
+                            text_w,
+                            body_st_composer.line_height,
+                        );
+                        cursor_changed = true;
+                    }
+                    if inp.nav.end {
+                        self.composer_move_line_edge(
+                            ui,
+                            true,
+                            inp.nav.word,
+                            inp.nav.shift,
+                            body_st_composer.font,
+                            body_st_composer.size,
+                            text_w,
+                            body_st_composer.line_height,
+                        );
+                        cursor_changed = true;
+                    }
+                    if inp.backspace > 0 {
+                        for _ in 0..inp.backspace {
+                            if self.composer_backspace(inp.nav.word) {
+                                cursor_changed = true;
+                            } else {
+                                break;
+                            }
+                        }
+                    }
+                    if inp.nav.delete && self.composer_delete_forward() {
                         cursor_changed = true;
                     }
                     if let Some(paste) = inp.paste.as_deref() {
@@ -3634,8 +4301,7 @@ impl UiApp for BlackwallApp {
                             }
                         }
                         if !clean.is_empty() {
-                            self.composer_text.insert_str(self.composer_cursor, &clean);
-                            self.composer_cursor += clean.len();
+                            self.composer_insert(&clean);
                             cursor_changed = true;
                         }
                     }
@@ -3652,15 +4318,13 @@ impl UiApp for BlackwallApp {
                             }
                         }
                         if !clean.is_empty() {
-                            self.composer_text.insert_str(self.composer_cursor, &clean);
-                            self.composer_cursor += clean.len();
+                            self.composer_insert(&clean);
                             cursor_changed = true;
                         }
                     }
                     if inp.nav.confirm {
                         if inp.nav.shift {
-                            self.composer_text.insert(self.composer_cursor, '\n');
-                            self.composer_cursor += 1;
+                            self.composer_insert("\n");
                             cursor_changed = true;
                         } else if !self.model_menu_open && !self.reasoning_menu_open {
                             submit_now = true;
@@ -3719,6 +4383,17 @@ impl UiApp for BlackwallApp {
                 input_rect.w + 4.0,
                 input_rect.h,
             ));
+            if self.composer_focused && !modal_open {
+                self.paint_composer_selection(
+                    ui,
+                    input_rect,
+                    self.composer_scroll,
+                    body_st_composer.font,
+                    body_st_composer.size,
+                    text_w,
+                    body_st_composer.line_height,
+                );
+            }
             if self.composer_text.is_empty() {
                 ui.label(
                     input_rect,
@@ -3752,22 +4427,15 @@ impl UiApp for BlackwallApp {
                 let caret_x = (input_rect.x + cx_off).round();
                 let caret_y = input_rect.y + cy_off - self.composer_scroll + 1.0;
                 let caret_h = (composer_line_h - 3.0).max(12.0);
-                ui.draw_list_mut().rect(
-                    Rect::new(caret_x, caret_y, 1.5, caret_h),
-                    FG_TEXT,
-                );
+                ui.draw_list_mut()
+                    .rect(Rect::new(caret_x, caret_y, 1.5, caret_h), FG_TEXT);
             }
             ui.draw_list_mut().pop_clip();
 
             // Composer bottom action bar: exact aligned rects inside `composer_rect`
             let bar_y = composer_rect.y + composer_rect.h - 42.0;
             let clip_rect = Rect::new(composer_rect.x + 12.0, bar_y, 30.0, 30.0);
-            let send_rect = Rect::new(
-                composer_rect.x + composer_rect.w - 42.0,
-                bar_y,
-                30.0,
-                30.0,
-            );
+            let send_rect = Rect::new(composer_rect.x + composer_rect.w - 42.0, bar_y, 30.0, 30.0);
 
             let has_any_models = self
                 .config
@@ -3969,15 +4637,13 @@ impl UiApp for BlackwallApp {
                 model_label_rect,
                 Style::row().fill().align(Align::Center),
                 |ui| {
-                    ui.add(
-                        Text::new(&model_label).role(TypeRole::Body).color(
-                            if selector_active {
-                                lerp_color(Color::rgba(222, 222, 222, 255), FG_TEXT, model_hov)
-                            } else {
-                                Color::rgba(108, 108, 108, 255)
-                            },
-                        ),
-                    );
+                    ui.add(Text::new(&model_label).role(TypeRole::Body).color(
+                        if selector_active {
+                            lerp_color(Color::rgba(222, 222, 222, 255), FG_TEXT, model_hov)
+                        } else {
+                            Color::rgba(108, 108, 108, 255)
+                        },
+                    ));
                 },
             );
             if let Some(reas_lbl) = reasoning_opt {
@@ -4029,9 +4695,7 @@ impl UiApp for BlackwallApp {
                         // active thread's dir, or draft staging adopted at
                         // send time) so the original file becomes irrelevant.
                         let stored = match active_tid.as_deref() {
-                            Some(tid) if !tid.is_empty() => {
-                                media::store_attachment(tid, p).ok()
-                            }
+                            Some(tid) if !tid.is_empty() => media::store_attachment(tid, p).ok(),
                             _ => media::store_draft(p).ok(),
                         };
                         match stored {
@@ -4074,8 +4738,7 @@ impl UiApp for BlackwallApp {
             if self.model_menu_t > 0.01 {
                 let mm_e = self.model_menu_t;
                 let mut group_labels: Vec<(String, Option<ModelBrand>)> = Vec::new();
-                let mut group_items: Vec<Vec<ModelMenuItem>> =
-                    Vec::new();
+                let mut group_items: Vec<Vec<ModelMenuItem>> = Vec::new();
 
                 for (pi, p) in self.config.providers.iter().enumerate() {
                     let pbrand = ModelBrand::detect_provider(&p.display_name, &p.base_url);
@@ -4138,11 +4801,11 @@ impl UiApp for BlackwallApp {
                 // hovered (provider rail left, model list right).
                 let pane_top = popup_y + 8.0;
                 let pane_h = popup_h - 16.0;
-                let max_provider_scroll =
-                    (group_labels.len() as f32 * 36.0 - pane_h).max(0.0);
+                let max_provider_scroll = (group_labels.len() as f32 * 36.0 - pane_h).max(0.0);
                 let max_model_scroll = (items.len() as f32 * 34.0 - pane_h).max(0.0);
-                self.model_menu_provider_scroll =
-                    self.model_menu_provider_scroll.clamp(0.0, max_provider_scroll);
+                self.model_menu_provider_scroll = self
+                    .model_menu_provider_scroll
+                    .clamp(0.0, max_provider_scroll);
                 self.model_menu_model_scroll =
                     self.model_menu_model_scroll.clamp(0.0, max_model_scroll);
                 if self.model_menu_open {
@@ -4150,13 +4813,12 @@ impl UiApp for BlackwallApp {
                     let delta = inp_s.wheel * 2.6 + inp_s.wheel_precise;
                     if delta.abs() > 0.01 && rect_contains(popup_rect, inp_s.mouse) {
                         if inp_s.mouse.0 < right_x {
-                            self.model_menu_provider_scroll =
-                                (self.model_menu_provider_scroll - delta)
-                                    .clamp(0.0, max_provider_scroll);
+                            self.model_menu_provider_scroll = (self.model_menu_provider_scroll
+                                - delta)
+                                .clamp(0.0, max_provider_scroll);
                         } else {
                             self.model_menu_model_scroll =
-                                (self.model_menu_model_scroll - delta)
-                                    .clamp(0.0, max_model_scroll);
+                                (self.model_menu_model_scroll - delta).clamp(0.0, max_model_scroll);
                         }
                         animating = true;
                     }
@@ -4398,9 +5060,7 @@ impl UiApp for BlackwallApp {
                     .max(main_rect.x + 8.0)
                     .min(screen.x + screen.w - popup_w - 8.0)
                     .round();
-                let popup_y = (reas_rect.y - popup_h - 6.0)
-                    .max(main_rect.y + 8.0)
-                    .round();
+                let popup_y = (reas_rect.y - popup_h - 6.0).max(main_rect.y + 8.0).round();
                 let popup_rect = Rect::new(popup_x, popup_y, popup_w, popup_h);
 
                 // Click outside dismisses popup (still draws the frame so fade-out never blinks)
@@ -4546,8 +5206,11 @@ impl UiApp for BlackwallApp {
         }
 
         // ---------- 6. Settings modal popup (dimmed backdrop, tabs, headers inside containers) ----------
-        if self.settings_t > 0.01 {
-            if self.show_settings && !self.show_add_provider && !top_blocking {
+        if self.settings_t > 0.001 {
+            if self.show_settings
+                && !modal_layer_active(self.show_add_provider, self.add_prov_t)
+                && !top_blocking
+            {
                 ui.set_input_rect(Some(modal_rect));
             }
             let st_e = self.settings_t;
@@ -4584,7 +5247,7 @@ impl UiApp for BlackwallApp {
             // Click outside Settings modal closes it (only when Add provider popup is closed)
             let inp = ui.input();
             if self.show_settings
-                && !self.show_add_provider
+                && !modal_layer_active(self.show_add_provider, self.add_prov_t)
                 && inp.mouse_pressed
                 && !rect_contains(modal_rect, inp.mouse)
             {
@@ -4595,10 +5258,8 @@ impl UiApp for BlackwallApp {
             if self.settings_tab > 1 {
                 self.settings_tab = 0;
             }
-            let tabs: [(usize, &str, Icon); 2] = [
-                (0, "General", Icon::Sliders),
-                (1, "Providers", Icon::Grid),
-            ];
+            let tabs: [(usize, &str, Icon); 2] =
+                [(0, "General", Icon::Sliders), (1, "Providers", Icon::Grid)];
             let mut ty = modal_y + 14.0;
             for (ti, tname, ticon) in tabs {
                 let tr = Rect::new(modal_x + 10.0, ty, nav_w - 20.0, 32.0);
@@ -4616,11 +5277,7 @@ impl UiApp for BlackwallApp {
                 {
                     let dl = ui.draw_list_mut();
                     if active {
-                        dl.round_rect(
-                            tr,
-                            7.0,
-                            with_alpha(Color::rgba(36, 36, 36, 255), st_e),
-                        );
+                        dl.round_rect(tr, 7.0, with_alpha(Color::rgba(36, 36, 36, 255), st_e));
                     } else if hov > 0.005 {
                         dl.round_rect(tr, 7.0, with_alpha(BG_HOVER, hov * st_e));
                     }
@@ -4654,7 +5311,22 @@ impl UiApp for BlackwallApp {
             }
 
             // Tab body (no header bar or X button; click outside closes)
-            if st_e > 0.35 {
+            if st_e > 0.004 {
+                // One opacity channel for every painted piece of the tab body
+                // so headings, cards, controls, text and selection highlights
+                // fade as a single layer instead of popping at a threshold.
+                let rgba_a = |r: u8, g: u8, b: u8, a: u8| {
+                    Color::rgba(r, g, b, (a as f32 * st_e).round() as u8)
+                };
+                let fade_a = |c: Color, a: f32| with_alpha(c, a * st_e);
+                let fg_text = with_alpha(crate::ui::FG_TEXT, st_e);
+                let fg_dim = with_alpha(crate::ui::FG_DIM, st_e);
+                let fg_muted = with_alpha(crate::ui::FG_MUTED, st_e);
+                let bg_hover = with_alpha(crate::ui::BG_HOVER, st_e);
+                let accent_white = with_alpha(crate::ui::ACCENT_WHITE, st_e);
+                let accent_ink = with_alpha(crate::ui::ACCENT_INK, st_e);
+
+                let color_err_text = with_alpha(crate::ui::COLOR_ERR_TEXT, st_e);
                 let pad = 20.0;
                 let content_rect = Rect::new(
                     body_x + pad,
@@ -4666,20 +5338,25 @@ impl UiApp for BlackwallApp {
                 match self.settings_tab {
                     0 => {
                         // General tab (clean minimal card with header inside)
-                        let card_rect = Rect::new(content_rect.x, content_rect.y, content_rect.w, 86.0);
+                        let card_rect =
+                            Rect::new(content_rect.x, content_rect.y, content_rect.w, 86.0);
                         {
                             let dl = ui.draw_list_mut();
-                            dl.round_rect(card_rect, 10.0, Color::rgba(26, 26, 26, 255));
-                            dl.round_ring(card_rect, 10.0, 1.0, Color::rgba(40, 40, 40, 255));
+                            dl.round_rect(card_rect, 10.0, rgba_a(26, 26, 26, 255));
+                            dl.round_ring(card_rect, 10.0, 1.0, rgba_a(40, 40, 40, 255));
                         }
-                        ui.layout_root(card_rect, Style::column().fill().pad(16.0).gap(6.0), |ui| {
-                            ui.add(Text::new("General").role(TypeRole::Heading).color(FG_TEXT));
-                            ui.add(
-                                Text::new("Providers are managed under the Providers tab.")
-                                    .role(TypeRole::Body)
-                                    .color(FG_MUTED),
-                            );
-                        });
+                        ui.layout_root(
+                            card_rect,
+                            Style::column().fill().pad(16.0).gap(6.0),
+                            |ui| {
+                                ui.add(Text::new("General").role(TypeRole::Heading).color(fg_text));
+                                ui.add(
+                                    Text::new("Providers are managed under the Providers tab.")
+                                        .role(TypeRole::Body)
+                                        .color(fg_muted),
+                                );
+                            },
+                        );
                     }
                     1 => {
                         // Providers tab: two-pane master/detail inside one clean card
@@ -4688,20 +5365,34 @@ impl UiApp for BlackwallApp {
                         let detail_w = content_rect.w - list_w;
                         {
                             let dl = ui.draw_list_mut();
-                            dl.round_rect(content_rect, 10.0, Color::rgba(26, 26, 26, 255));
-                            dl.round_ring(content_rect, 10.0, 1.0, Color::rgba(40, 40, 40, 255));
+                            dl.round_rect(content_rect, 10.0, rgba_a(26, 26, 26, 255));
+                            dl.round_ring(content_rect, 10.0, 1.0, rgba_a(40, 40, 40, 255));
                             dl.rect(
-                                Rect::new(detail_x, content_rect.y + 1.0, 1.0, content_rect.h - 2.0),
-                                Color::rgba(38, 38, 38, 255),
+                                Rect::new(
+                                    detail_x,
+                                    content_rect.y + 1.0,
+                                    1.0,
+                                    content_rect.h - 2.0,
+                                ),
+                                rgba_a(38, 38, 38, 255),
                             );
                         }
 
                         // Left list inside card ("Providers" header inside)
                         ui.layout_root(
-                            Rect::new(content_rect.x + 14.0, content_rect.y + 14.0, list_w - 28.0, 24.0),
+                            Rect::new(
+                                content_rect.x + 14.0,
+                                content_rect.y + 14.0,
+                                list_w - 28.0,
+                                24.0,
+                            ),
                             Style::row().fill().align(Align::Center),
                             |ui| {
-                                ui.add(Text::new("Providers").role(TypeRole::Heading).color(FG_TEXT));
+                                ui.add(
+                                    Text::new("Providers")
+                                        .role(TypeRole::Heading)
+                                        .color(fg_text),
+                                );
                             },
                         );
 
@@ -4714,22 +5405,27 @@ impl UiApp for BlackwallApp {
                                 pointer_cursor = true;
                             }
                             let active = self.settings_prov_sel == Some(usize::MAX);
-                            let hov = self.anim_hover("sprov_builtin", hit.hovered, dt, &mut animating);
+                            let hov =
+                                self.anim_hover("sprov_builtin", hit.hovered, dt, &mut animating);
                             {
                                 let dl = ui.draw_list_mut();
                                 if active {
-                                    dl.round_rect(pr, 7.0, Color::rgba(38, 38, 38, 255));
+                                    dl.round_rect(pr, 7.0, rgba_a(38, 38, 38, 255));
                                 } else if hov > 0.005 {
-                                    dl.round_rect(pr, 7.0, with_alpha(BG_HOVER, hov));
+                                    dl.round_rect(pr, 7.0, fade_a(bg_hover, hov));
                                 }
                                 if let Some(b) = self.brands.as_ref() {
-                                    let alpha = if active { 255 } else { (205.0 + 50.0 * hov).round() as u8 };
+                                    let alpha = if active {
+                                        255
+                                    } else {
+                                        (205.0 + 50.0 * hov).round() as u8
+                                    };
                                     b.draw_ui(
                                         dl,
                                         &b.blackwall,
                                         Rect::new(pr.x + 6.0, pr.y, 22.0, pr.h),
                                         22.0,
-                                        Color::rgba(255, 255, 255, alpha),
+                                        rgba_a(255, 255, 255, alpha),
                                     );
                                 }
                             }
@@ -4738,7 +5434,11 @@ impl UiApp for BlackwallApp {
                                 Style::row().fill().align(Align::Center),
                                 |ui| {
                                     ui.add(Text::new("Blackwall").role(TypeRole::Body).color(
-                                        if active { FG_TEXT } else { lerp_color(FG_DIM, FG_TEXT, hov) },
+                                        if active {
+                                            fg_text
+                                        } else {
+                                            lerp_color(fg_dim, fg_text, hov)
+                                        },
                                     ));
                                 },
                             );
@@ -4771,13 +5471,18 @@ impl UiApp for BlackwallApp {
                                 pointer_cursor = true;
                             }
                             let active = self.settings_prov_sel == Some(i);
-                            let hov = self.anim_hover(&format!("sprov_{i}"), hit.hovered, dt, &mut animating);
+                            let hov = self.anim_hover(
+                                &format!("sprov_{i}"),
+                                hit.hovered,
+                                dt,
+                                &mut animating,
+                            );
                             {
                                 let dl = ui.draw_list_mut();
                                 if active {
-                                    dl.round_rect(pr, 7.0, Color::rgba(38, 38, 38, 255));
+                                    dl.round_rect(pr, 7.0, rgba_a(38, 38, 38, 255));
                                 } else if hov > 0.005 {
-                                    dl.round_rect(pr, 7.0, with_alpha(BG_HOVER, hov));
+                                    dl.round_rect(pr, 7.0, fade_a(bg_hover, hov));
                                 }
                                 let ic_r = Rect::new(pr.x + 8.0, pr.y, 18.0, pr.h);
                                 if let (Some(brands), Some(b)) = (self.brands.as_ref(), pbrand) {
@@ -4785,7 +5490,11 @@ impl UiApp for BlackwallApp {
                                         dl,
                                         b,
                                         ic_r,
-                                        if active { FG_TEXT } else { lerp_color(FG_DIM, FG_TEXT, hov) },
+                                        if active {
+                                            fg_text
+                                        } else {
+                                            lerp_color(fg_dim, fg_text, hov)
+                                        },
                                     );
                                 }
                             }
@@ -4794,7 +5503,7 @@ impl UiApp for BlackwallApp {
                                     Rect::new(pr.x + 8.0, pr.y, 18.0, pr.h),
                                     Icon::Box,
                                     14,
-                                    if active { FG_TEXT } else { FG_DIM },
+                                    if active { fg_text } else { fg_dim },
                                     IconFit::Grid,
                                 );
                             }
@@ -4803,7 +5512,11 @@ impl UiApp for BlackwallApp {
                                 Style::row().fill().align(Align::Center),
                                 |ui| {
                                     ui.add(Text::new(&pname).role(TypeRole::Body).color(
-                                        if active { FG_TEXT } else { lerp_color(FG_DIM, FG_TEXT, hov) },
+                                        if active {
+                                            fg_text
+                                        } else {
+                                            lerp_color(fg_dim, fg_text, hov)
+                                        },
                                     ));
                                 },
                             );
@@ -4826,20 +5539,25 @@ impl UiApp for BlackwallApp {
                             pointer_cursor = true;
                         }
                         let add_active = self.show_add_provider;
-                        let add_hov = self.anim_hover("sprov_add", add_hit.hovered, dt, &mut animating);
+                        let add_hov =
+                            self.anim_hover("sprov_add", add_hit.hovered, dt, &mut animating);
                         {
                             let dl = ui.draw_list_mut();
                             if add_active {
-                                dl.round_rect(add_r, 7.0, Color::rgba(38, 38, 38, 255));
+                                dl.round_rect(add_r, 7.0, rgba_a(38, 38, 38, 255));
                             } else if add_hov > 0.005 {
-                                dl.round_rect(add_r, 7.0, with_alpha(BG_HOVER, add_hov));
+                                dl.round_rect(add_r, 7.0, fade_a(bg_hover, add_hov));
                             }
                         }
                         ui.icon_fit(
                             Rect::new(add_r.x + 8.0, add_r.y, 18.0, add_r.h),
                             Icon::Plus,
                             14,
-                            if add_active { FG_TEXT } else { lerp_color(FG_DIM, FG_TEXT, add_hov) },
+                            if add_active {
+                                fg_text
+                            } else {
+                                lerp_color(fg_dim, fg_text, add_hov)
+                            },
                             IconFit::Grid,
                         );
                         ui.layout_root(
@@ -4847,7 +5565,11 @@ impl UiApp for BlackwallApp {
                             Style::row().fill().align(Align::Center),
                             |ui| {
                                 ui.add(Text::new("Add provider").role(TypeRole::Body).color(
-                                    if add_active { FG_TEXT } else { lerp_color(FG_DIM, FG_TEXT, add_hov) },
+                                    if add_active {
+                                        fg_text
+                                    } else {
+                                        lerp_color(fg_dim, fg_text, add_hov)
+                                    },
                                 ));
                             },
                         );
@@ -4874,7 +5596,7 @@ impl UiApp for BlackwallApp {
                                         &b.blackwall,
                                         Rect::new(det_rect.x - 2.0, hdr_y, 28.0, 28.0),
                                         28.0,
-                                        Color::WHITE,
+                                        fade_a(Color::WHITE, 1.0),
                                     );
                                 }
                             }
@@ -4882,7 +5604,11 @@ impl UiApp for BlackwallApp {
                                 Rect::new(det_rect.x + 28.0, hdr_y, det_rect.w - 28.0, 28.0),
                                 Style::row().fill().align(Align::Center),
                                 |ui| {
-                                    ui.add(Text::new("Blackwall").role(TypeRole::Heading).color(FG_TEXT));
+                                    ui.add(
+                                        Text::new("Blackwall")
+                                            .role(TypeRole::Heading)
+                                            .color(fg_text),
+                                    );
                                 },
                             );
 
@@ -4890,14 +5616,22 @@ impl UiApp for BlackwallApp {
                             {
                                 let dl = ui.draw_list_mut();
                                 if let Some(b) = self.brands.as_ref() {
-                                    b.draw_ui(dl, &b.cpu, Rect::new(det_rect.x, my, 14.0, 20.0), 13.0, FG_MUTED);
+                                    b.draw_ui(
+                                        dl,
+                                        &b.cpu,
+                                        Rect::new(det_rect.x, my, 14.0, 20.0),
+                                        13.0,
+                                        fg_muted,
+                                    );
                                 }
                             }
                             ui.layout_root(
                                 Rect::new(det_rect.x + 20.0, my, det_rect.w - 20.0, 20.0),
                                 Style::row().fill().align(Align::Center),
                                 |ui| {
-                                    ui.add(Text::new("Models").role(TypeRole::Caption).color(FG_MUTED));
+                                    ui.add(
+                                        Text::new("Models").role(TypeRole::Caption).color(fg_muted),
+                                    );
                                 },
                             );
                             my += 26.0;
@@ -4906,13 +5640,13 @@ impl UiApp for BlackwallApp {
                             let bi_rect = Rect::new(det_rect.x, my, det_rect.w, bi_h);
                             {
                                 let dl = ui.draw_list_mut();
-                                dl.round_rect(bi_rect, 10.0, Color::rgba(32, 32, 32, 255));
+                                dl.round_rect(bi_rect, 10.0, rgba_a(32, 32, 32, 255));
                                 if let Some(b) = self.brands.as_ref() {
                                     b.draw(
                                         dl,
                                         crate::ui::icons::ModelBrand::Nvidia,
                                         Rect::new(bi_rect.x + 14.0, bi_rect.y, 18.0, bi_h),
-                                        FG_TEXT,
+                                        fg_text,
                                     );
                                 }
                             }
@@ -4923,7 +5657,7 @@ impl UiApp for BlackwallApp {
                                     ui.add(
                                         Text::new("Nemotron 3.5 Bolt E2B")
                                             .role(TypeRole::Body)
-                                            .color(FG_TEXT),
+                                            .color(fg_text),
                                     );
                                 },
                             );
@@ -4939,20 +5673,32 @@ impl UiApp for BlackwallApp {
                                     if bh.hovered {
                                         pointer_cursor = true;
                                     }
-                                    let hv = self.anim_hover("bi_dl", bh.hovered, dt, &mut animating);
+                                    let hv =
+                                        self.anim_hover("bi_dl", bh.hovered, dt, &mut animating);
                                     {
                                         let dl = ui.draw_list_mut();
                                         dl.round_rect(
                                             btn_r,
                                             7.0,
-                                            lerp_color(ACCENT_WHITE, Color::rgba(218, 218, 218, 255), hv),
+                                            lerp_color(
+                                                accent_white,
+                                                rgba_a(218, 218, 218, 255),
+                                                hv,
+                                            ),
                                         );
                                     }
                                     ui.layout_root(
                                         btn_r,
-                                        Style::row().fill().align(Align::Center).justify(Justify::Center),
+                                        Style::row()
+                                            .fill()
+                                            .align(Align::Center)
+                                            .justify(Justify::Center),
                                         |ui| {
-                                            ui.add(Text::new("Download").role(TypeRole::Body).color(ACCENT_INK));
+                                            ui.add(
+                                                Text::new("Download")
+                                                    .role(TypeRole::Body)
+                                                    .color(accent_ink),
+                                            );
                                         },
                                     );
                                     if bh.clicked {
@@ -4973,37 +5719,48 @@ impl UiApp for BlackwallApp {
                                     } else {
                                         String::new()
                                     };
-                                    let bar_r = Rect::new(bi_rect.x + 14.0, bi_rect.y + bi_h - 6.0, bi_rect.w - 28.0, 3.0);
+                                    let bar_r = Rect::new(
+                                        bi_rect.x + 14.0,
+                                        bi_rect.y + bi_h - 6.0,
+                                        bi_rect.w - 28.0,
+                                        3.0,
+                                    );
                                     {
                                         let dl = ui.draw_list_mut();
-                                        dl.round_rect(bar_r, 1.5, Color::rgba(50, 50, 50, 255));
+                                        dl.round_rect(bar_r, 1.5, rgba_a(50, 50, 50, 255));
                                         dl.push_clip(bar_r);
                                         if *total_bytes > 0 {
-                                            let target = (*done_bytes as f32 / *total_bytes as f32).clamp(0.0, 1.0);
+                                            let target = (*done_bytes as f32 / *total_bytes as f32)
+                                                .clamp(0.0, 1.0);
                                             if target < self.builtin_dl_frac - 0.15 {
                                                 // New download stage started — reset cleanly from 0
                                                 self.builtin_dl_frac = 0.0;
                                             }
                                             let alpha = 1.0 - (-8.5 * dt.max(0.001)).exp();
-                                            self.builtin_dl_frac += (target - self.builtin_dl_frac) * alpha;
-                                            let fill_w = (bar_r.w * self.builtin_dl_frac.clamp(0.0, 1.0)).max(if target > 0.0 { 4.0 } else { 0.0 });
+                                            self.builtin_dl_frac +=
+                                                (target - self.builtin_dl_frac) * alpha;
+                                            let fill_w = (bar_r.w
+                                                * self.builtin_dl_frac.clamp(0.0, 1.0))
+                                            .max(if target > 0.0 { 4.0 } else { 0.0 });
                                             if fill_w > 0.5 {
                                                 dl.round_rect(
                                                     Rect::new(bar_r.x, bar_r.y, fill_w, bar_r.h),
                                                     1.5,
-                                                    ACCENT_WHITE,
+                                                    accent_white,
                                                 );
                                             }
                                         } else {
                                             // Indeterminate clean gliding bar (e.g. resolving / extracting)
                                             let seg_w = (bar_r.w * 0.24).max(32.0);
-                                            let cycle = (self.pulse_phase / (std::f32::consts::TAU * 0.7)).rem_euclid(1.0);
+                                            let cycle = (self.pulse_phase
+                                                / (std::f32::consts::TAU * 0.7))
+                                                .rem_euclid(1.0);
                                             let eased = icons::ease_in_out_cubic(cycle);
                                             let sx = bar_r.x - seg_w + (bar_r.w + seg_w) * eased;
                                             dl.round_rect(
                                                 Rect::new(sx, bar_r.y, seg_w, bar_r.h),
                                                 1.5,
-                                                ACCENT_WHITE,
+                                                accent_white,
                                             );
                                         }
                                         dl.pop_clip();
@@ -5019,19 +5776,36 @@ impl UiApp for BlackwallApp {
                                     if ch.hovered {
                                         pointer_cursor = true;
                                     }
-                                    let cv = self.anim_hover("bi_cancel", ch.hovered, dt, &mut animating);
+                                    let cv = self.anim_hover(
+                                        "bi_cancel",
+                                        ch.hovered,
+                                        dt,
+                                        &mut animating,
+                                    );
                                     ui.layout_root(
-                                        Rect::new(bi_rect.x + 14.0, bi_rect.y + 10.0, bi_rect.w - 56.0, 28.0),
-                                        Style::row().fill().align(Align::Center).justify(Justify::End),
+                                        Rect::new(
+                                            bi_rect.x + 14.0,
+                                            bi_rect.y + 10.0,
+                                            bi_rect.w - 56.0,
+                                            28.0,
+                                        ),
+                                        Style::row()
+                                            .fill()
+                                            .align(Align::Center)
+                                            .justify(Justify::End),
                                         |ui| {
-                                            ui.add(Text::new(&pct_txt).role(TypeRole::Caption).color(FG_DIM));
+                                            ui.add(
+                                                Text::new(&pct_txt)
+                                                    .role(TypeRole::Caption)
+                                                    .color(fg_dim),
+                                            );
                                         },
                                     );
                                     ui.icon_fit(
                                         cancel_r,
                                         Icon::Close,
                                         13,
-                                        lerp_color(FG_MUTED, FG_TEXT, cv),
+                                        lerp_color(fg_muted, fg_text, cv),
                                         IconFit::Grid,
                                     );
                                     if ch.clicked {
@@ -5041,16 +5815,31 @@ impl UiApp for BlackwallApp {
                                 }
                                 crate::builtin::BuiltinStatus::Starting => {
                                     ui.layout_root(
-                                        Rect::new(bi_rect.x + bi_rect.w - 96.0, bi_rect.y + 11.0, 82.0, 30.0),
-                                        Style::row().fill().align(Align::Center).justify(Justify::End),
+                                        Rect::new(
+                                            bi_rect.x + bi_rect.w - 96.0,
+                                            bi_rect.y + 11.0,
+                                            82.0,
+                                            30.0,
+                                        ),
+                                        Style::row()
+                                            .fill()
+                                            .align(Align::Center)
+                                            .justify(Justify::End),
                                         |ui| {
-                                            ui.add(Text::new("Loading…").role(TypeRole::Caption).color(FG_DIM));
+                                            ui.add(
+                                                Text::new("Loading…")
+                                                    .role(TypeRole::Caption)
+                                                    .color(fg_dim),
+                                            );
                                         },
                                     );
                                 }
                                 crate::builtin::BuiltinStatus::Ready
                                 | crate::builtin::BuiltinStatus::Running => {
-                                    let is_run = matches!(builtin_st, crate::builtin::BuiltinStatus::Running);
+                                    let is_run = matches!(
+                                        builtin_st,
+                                        crate::builtin::BuiltinStatus::Running
+                                    );
                                     let btn_r = Rect::new(
                                         bi_rect.x + bi_rect.w - 112.0,
                                         bi_rect.y + 11.0,
@@ -5068,14 +5857,20 @@ impl UiApp for BlackwallApp {
                                     if bh.hovered || dh.hovered {
                                         pointer_cursor = true;
                                     }
-                                    let hv = self.anim_hover("bi_run", bh.hovered, dt, &mut animating);
-                                    let dv = self.anim_hover("bi_del", dh.hovered, dt, &mut animating);
+                                    let hv =
+                                        self.anim_hover("bi_run", bh.hovered, dt, &mut animating);
+                                    let dv =
+                                        self.anim_hover("bi_del", dh.hovered, dt, &mut animating);
                                     {
                                         let dl = ui.draw_list_mut();
                                         dl.round_rect(
                                             btn_r,
                                             7.0,
-                                            lerp_color(Color::rgba(46, 46, 46, 255), Color::rgba(62, 62, 62, 255), hv),
+                                            lerp_color(
+                                                rgba_a(46, 46, 46, 255),
+                                                rgba_a(62, 62, 62, 255),
+                                                hv,
+                                            ),
                                         );
                                         if let Some(b) = self.brands.as_ref() {
                                             b.draw_ui(
@@ -5083,18 +5878,21 @@ impl UiApp for BlackwallApp {
                                                 &b.trash,
                                                 del_r,
                                                 14.0,
-                                                lerp_color(FG_MUTED, COLOR_ERR_TEXT, dv),
+                                                lerp_color(fg_muted, color_err_text, dv),
                                             );
                                         }
                                     }
                                     ui.layout_root(
                                         btn_r,
-                                        Style::row().fill().align(Align::Center).justify(Justify::Center),
+                                        Style::row()
+                                            .fill()
+                                            .align(Align::Center)
+                                            .justify(Justify::Center),
                                         |ui| {
                                             ui.add(
                                                 Text::new(if is_run { "Unload" } else { "Load" })
                                                     .role(TypeRole::Body)
-                                                    .color(FG_TEXT),
+                                                    .color(fg_text),
                                             );
                                         },
                                     );
@@ -5110,9 +5908,11 @@ impl UiApp for BlackwallApp {
                                     } else if dh.clicked {
                                         if crate::builtin::remove_files().is_ok() {
                                             self.config.providers.retain(|p| {
-                                                p.display_name != crate::builtin::BUILTIN_PROVIDER_NAME
+                                                p.display_name
+                                                    != crate::builtin::BUILTIN_PROVIDER_NAME
                                             });
-                                            if self.selected_provider >= self.config.providers.len() {
+                                            if self.selected_provider >= self.config.providers.len()
+                                            {
                                                 self.selected_provider = 0;
                                                 self.selected_model = 0;
                                             }
@@ -5124,7 +5924,8 @@ impl UiApp for BlackwallApp {
                                 crate::builtin::BuiltinStatus::Error(err) => {
                                     let has_files = crate::builtin::is_model_downloaded();
                                     let btn_r = Rect::new(
-                                        bi_rect.x + bi_rect.w - if has_files { 112.0 } else { 84.0 },
+                                        bi_rect.x + bi_rect.w
+                                            - if has_files { 112.0 } else { 84.0 },
                                         bi_rect.y + 11.0,
                                         if has_files { 68.0 } else { 70.0 },
                                         30.0,
@@ -5140,7 +5941,8 @@ impl UiApp for BlackwallApp {
                                     if bh.hovered || dh.as_ref().is_some_and(|d| d.hovered) {
                                         pointer_cursor = true;
                                     }
-                                    let hv = self.anim_hover("bi_retry", bh.hovered, dt, &mut animating);
+                                    let hv =
+                                        self.anim_hover("bi_retry", bh.hovered, dt, &mut animating);
                                     let dv = self.anim_hover(
                                         "bi_err_del",
                                         dh.as_ref().is_some_and(|d| d.hovered),
@@ -5152,31 +5954,50 @@ impl UiApp for BlackwallApp {
                                         dl.round_rect(
                                             btn_r,
                                             7.0,
-                                            lerp_color(Color::rgba(46, 46, 46, 255), Color::rgba(62, 62, 62, 255), hv),
+                                            lerp_color(
+                                                rgba_a(46, 46, 46, 255),
+                                                rgba_a(62, 62, 62, 255),
+                                                hv,
+                                            ),
                                         );
-                                        if has_files
-                                            && let Some(b) = self.brands.as_ref() {
-                                                b.draw_ui(
-                                                    dl,
-                                                    &b.trash,
-                                                    del_r,
-                                                    14.0,
-                                                    lerp_color(FG_MUTED, COLOR_ERR_TEXT, dv),
-                                                );
-                                            }
+                                        if has_files && let Some(b) = self.brands.as_ref() {
+                                            b.draw_ui(
+                                                dl,
+                                                &b.trash,
+                                                del_r,
+                                                14.0,
+                                                lerp_color(fg_muted, color_err_text, dv),
+                                            );
+                                        }
                                     }
                                     ui.layout_root(
                                         btn_r,
-                                        Style::row().fill().align(Align::Center).justify(Justify::Center),
+                                        Style::row()
+                                            .fill()
+                                            .align(Align::Center)
+                                            .justify(Justify::Center),
                                         |ui| {
-                                            ui.add(Text::new("Retry").role(TypeRole::Body).color(FG_TEXT));
+                                            ui.add(
+                                                Text::new("Retry")
+                                                    .role(TypeRole::Body)
+                                                    .color(fg_text),
+                                            );
                                         },
                                     );
                                     ui.layout_root(
-                                        Rect::new(bi_rect.x + 14.0, bi_rect.y + bi_h + 6.0, bi_rect.w - 28.0, 20.0),
+                                        Rect::new(
+                                            bi_rect.x + 14.0,
+                                            bi_rect.y + bi_h + 6.0,
+                                            bi_rect.w - 28.0,
+                                            20.0,
+                                        ),
                                         Style::row().fill().align(Align::Center),
                                         |ui| {
-                                            ui.add(Text::new(err).role(TypeRole::Caption).color(COLOR_ERR_TEXT));
+                                            ui.add(
+                                                Text::new(err)
+                                                    .role(TypeRole::Caption)
+                                                    .color(color_err_text),
+                                            );
                                         },
                                     );
                                     if bh.clicked {
@@ -5185,9 +6006,11 @@ impl UiApp for BlackwallApp {
                                     } else if dh.is_some_and(|d| d.clicked) {
                                         if crate::builtin::remove_files().is_ok() {
                                             self.config.providers.retain(|p| {
-                                                p.display_name != crate::builtin::BUILTIN_PROVIDER_NAME
+                                                p.display_name
+                                                    != crate::builtin::BUILTIN_PROVIDER_NAME
                                             });
-                                            if self.selected_provider >= self.config.providers.len() {
+                                            if self.selected_provider >= self.config.providers.len()
+                                            {
                                                 self.selected_provider = 0;
                                                 self.selected_model = 0;
                                             }
@@ -5212,7 +6035,8 @@ impl UiApp for BlackwallApp {
                                 .iter()
                                 .enumerate()
                                 .map(|(mi, m)| {
-                                    let lbl = m.display_name.clone().unwrap_or_else(|| m.id.clone());
+                                    let lbl =
+                                        m.display_name.clone().unwrap_or_else(|| m.id.clone());
                                     // Origin lab only, not the provider's brand.
                                     let mb = ModelBrand::detect(&m.id, m.display_name.as_deref());
                                     (mi, lbl, mb, m.enabled)
@@ -5225,16 +6049,18 @@ impl UiApp for BlackwallApp {
                             // Header row with provider brand icon + name + trash icon button
                             let hdr_y = det_rect.y;
                             let hdr_ic = Rect::new(det_rect.x, hdr_y + 2.0, 20.0, 24.0);
-                            let rem_rect = Rect::new(det_rect.x + det_rect.w - 28.0, hdr_y, 28.0, 28.0);
+                            let rem_rect =
+                                Rect::new(det_rect.x + det_rect.w - 28.0, hdr_y, 28.0, 28.0);
                             let rem_hit = hit_rect(ui, rem_rect);
                             if rem_hit.hovered {
                                 pointer_cursor = true;
                             }
-                            let rem_hov = self.anim_hover("prov_rem_ic", rem_hit.hovered, dt, &mut animating);
+                            let rem_hov =
+                                self.anim_hover("prov_rem_ic", rem_hit.hovered, dt, &mut animating);
                             {
                                 let dl = ui.draw_list_mut();
                                 if let (Some(brands), Some(b)) = (self.brands.as_ref(), p_brand) {
-                                    brands.draw(dl, b, hdr_ic, FG_TEXT);
+                                    brands.draw(dl, b, hdr_ic, fg_text);
                                 }
                                 if let Some(b) = self.brands.as_ref() {
                                     b.draw_ui(
@@ -5242,12 +6068,12 @@ impl UiApp for BlackwallApp {
                                         &b.trash,
                                         rem_rect,
                                         15.0,
-                                        lerp_color(FG_MUTED, COLOR_ERR_TEXT, rem_hov),
+                                        lerp_color(fg_muted, color_err_text, rem_hov),
                                     );
                                 }
                             }
                             if p_brand.is_none() {
-                                ui.icon_fit(hdr_ic, Icon::Box, 16, FG_TEXT, IconFit::Grid);
+                                ui.icon_fit(hdr_ic, Icon::Box, 16, fg_text, IconFit::Grid);
                             }
                             if rem_hit.clicked {
                                 do_remove = true;
@@ -5256,7 +6082,9 @@ impl UiApp for BlackwallApp {
                                 Rect::new(det_rect.x + 28.0, hdr_y, det_rect.w - 64.0, 28.0),
                                 Style::row().fill().align(Align::Center),
                                 |ui| {
-                                    ui.add(Text::new(&p_name).role(TypeRole::Heading).color(FG_TEXT));
+                                    ui.add(
+                                        Text::new(&p_name).role(TypeRole::Heading).color(fg_text),
+                                    );
                                 },
                             );
 
@@ -5264,20 +6092,33 @@ impl UiApp for BlackwallApp {
                             {
                                 let dl = ui.draw_list_mut();
                                 if let Some(b) = self.brands.as_ref() {
-                                    b.draw_ui(dl, &b.globe, Rect::new(det_rect.x, hdr_y + 42.0, 14.0, 16.0), 13.0, FG_MUTED);
+                                    b.draw_ui(
+                                        dl,
+                                        &b.globe,
+                                        Rect::new(det_rect.x, hdr_y + 42.0, 14.0, 16.0),
+                                        13.0,
+                                        fg_muted,
+                                    );
                                 }
                             }
                             ui.layout_root(
                                 Rect::new(det_rect.x + 20.0, hdr_y + 42.0, det_rect.w - 20.0, 16.0),
                                 Style::row().fill().align(Align::Center),
                                 |ui| {
-                                    ui.add(Text::new("Base URL").role(TypeRole::Caption).color(FG_MUTED));
+                                    ui.add(
+                                        Text::new("Base URL")
+                                            .role(TypeRole::Caption)
+                                            .color(fg_muted),
+                                    );
                                 },
                             );
                             let mut bare_url_style = Self::seamless_field_style(ui);
                             bare_url_style.text_inset = 0.0;
                             bare_url_style.caret_inset = 0.0;
-                            bare_url_style.text = FG_DIM;
+                            bare_url_style.text = fg_dim;
+                            bare_url_style =
+                                Self::with_opacity_text_field_style(bare_url_style, st_e);
+                            bare_url_style.disabled |= !self.show_settings;
                             let url_rect = Rect::new(det_rect.x, hdr_y + 62.0, det_rect.w, 22.0);
                             ui.text_field(
                                 "##prov_baseurl",
@@ -5300,8 +6141,7 @@ impl UiApp for BlackwallApp {
                                 let tb_y = hdr_y + 94.0;
                                 let btn_w = 82.0;
                                 let gap = 8.0;
-                                let search_w =
-                                    (det_rect.w - btn_w * 2.0 - gap * 2.0).max(110.0);
+                                let search_w = (det_rect.w - btn_w * 2.0 - gap * 2.0).max(110.0);
                                 let search_rect = Rect::new(det_rect.x, tb_y, search_w, 24.0);
                                 {
                                     let dl = ui.draw_list_mut();
@@ -5311,19 +6151,24 @@ impl UiApp for BlackwallApp {
                                             &b.search,
                                             Rect::new(search_rect.x + 2.0, tb_y + 5.0, 14.0, 14.0),
                                             14.0,
-                                            FG_MUTED,
+                                            fg_muted,
                                         );
                                     }
                                 }
                                 if self.model_search.is_empty() {
                                     ui.layout_root(
-                                        Rect::new(search_rect.x + 20.0, tb_y, search_w - 22.0, 24.0),
+                                        Rect::new(
+                                            search_rect.x + 20.0,
+                                            tb_y,
+                                            search_w - 22.0,
+                                            24.0,
+                                        ),
                                         Style::row().fill().align(Align::Center),
                                         |ui| {
                                             ui.add(
                                                 Text::new("Search models")
                                                     .role(TypeRole::Caption)
-                                                    .color(FG_MUTED),
+                                                    .color(fg_muted),
                                             );
                                         },
                                     );
@@ -5332,24 +6177,19 @@ impl UiApp for BlackwallApp {
                                 // Leave room for the magnifier at the left.
                                 search_style.text_inset = 19.0;
                                 search_style.caret_inset = 19.0;
+                                search_style =
+                                    Self::with_opacity_text_field_style(search_style, st_e);
+                                search_style.disabled |= !self.show_settings;
                                 ui.text_field(
                                     "##model_search",
                                     search_rect,
                                     &mut self.model_search,
                                     search_style,
                                 );
-                                let enable_rect = Rect::new(
-                                    det_rect.x + search_w + gap,
-                                    tb_y,
-                                    btn_w,
-                                    24.0,
-                                );
-                                let disable_rect = Rect::new(
-                                    enable_rect.x + btn_w + gap,
-                                    tb_y,
-                                    btn_w,
-                                    24.0,
-                                );
+                                let enable_rect =
+                                    Rect::new(det_rect.x + search_w + gap, tb_y, btn_w, 24.0);
+                                let disable_rect =
+                                    Rect::new(enable_rect.x + btn_w + gap, tb_y, btn_w, 24.0);
                                 let en_hit = hit_rect(ui, enable_rect);
                                 let dis_hit = hit_rect(ui, disable_rect);
                                 if en_hit.hovered || dis_hit.hovered {
@@ -5373,8 +6213,8 @@ impl UiApp for BlackwallApp {
                                         enable_rect,
                                         7.0,
                                         lerp_color(
-                                            Color::rgba(38, 38, 38, 255),
-                                            Color::rgba(56, 56, 56, 255),
+                                            rgba_a(38, 38, 38, 255),
+                                            rgba_a(56, 56, 56, 255),
                                             en_hov,
                                         ),
                                     );
@@ -5382,8 +6222,8 @@ impl UiApp for BlackwallApp {
                                         disable_rect,
                                         7.0,
                                         lerp_color(
-                                            Color::rgba(38, 38, 38, 255),
-                                            Color::rgba(56, 56, 56, 255),
+                                            rgba_a(38, 38, 38, 255),
+                                            rgba_a(56, 56, 56, 255),
                                             dis_hov,
                                         ),
                                     );
@@ -5401,7 +6241,7 @@ impl UiApp for BlackwallApp {
                                             ui.add(
                                                 Text::new(label)
                                                     .role(TypeRole::Caption)
-                                                    .color(FG_TEXT),
+                                                    .color(fg_text),
                                             );
                                         },
                                     );
@@ -5414,8 +6254,7 @@ impl UiApp for BlackwallApp {
                                     animating = true;
                                 }
                             }
-                            let search_query =
-                                self.model_search.trim().to_ascii_lowercase();
+                            let search_query = self.model_search.trim().to_ascii_lowercase();
 
                             // Models section: Enabled up top, Disabled below, each with a toggle switch
                             let mut my = hdr_y + 126.0;
@@ -5434,28 +6273,32 @@ impl UiApp for BlackwallApp {
                                 .collect();
                             let visible_indices: Vec<usize> =
                                 visible_models.iter().map(|m| m.0).collect();
-                            let enabled_models: Vec<_> = visible_models
-                                .iter()
-                                .copied()
-                                .filter(|m| m.3)
-                                .collect();
-                            let disabled_models: Vec<_> = visible_models
-                                .iter()
-                                .copied()
-                                .filter(|m| !m.3)
-                                .collect();
+                            let enabled_models: Vec<_> =
+                                visible_models.iter().copied().filter(|m| m.3).collect();
+                            let disabled_models: Vec<_> =
+                                visible_models.iter().copied().filter(|m| !m.3).collect();
                             if p_models.is_empty() {
                                 {
                                     let dl = ui.draw_list_mut();
                                     if let Some(b) = self.brands.as_ref() {
-                                        b.draw_ui(dl, &b.cpu, Rect::new(det_rect.x, my, 14.0, 20.0), 13.0, FG_MUTED);
+                                        b.draw_ui(
+                                            dl,
+                                            &b.cpu,
+                                            Rect::new(det_rect.x, my, 14.0, 20.0),
+                                            13.0,
+                                            fg_muted,
+                                        );
                                     }
                                 }
                                 ui.layout_root(
                                     Rect::new(det_rect.x + 20.0, my, det_rect.w - 20.0, 20.0),
                                     Style::row().fill().align(Align::Center),
                                     |ui| {
-                                        ui.add(Text::new("Models").role(TypeRole::Caption).color(FG_MUTED));
+                                        ui.add(
+                                            Text::new("Models")
+                                                .role(TypeRole::Caption)
+                                                .color(fg_muted),
+                                        );
                                     },
                                 );
                                 my += 26.0;
@@ -5463,7 +6306,11 @@ impl UiApp for BlackwallApp {
                                     Rect::new(det_rect.x, my, det_rect.w, 26.0),
                                     Style::row().fill().align(Align::Center),
                                     |ui| {
-                                        ui.add(Text::new("No models configured").role(TypeRole::Body).color(FG_MUTED));
+                                        ui.add(
+                                            Text::new("No models configured")
+                                                .role(TypeRole::Body)
+                                                .color(fg_muted),
+                                        );
                                     },
                                 );
                             } else if visible_models.is_empty() {
@@ -5477,16 +6324,14 @@ impl UiApp for BlackwallApp {
                                                 self.model_search.trim()
                                             ))
                                             .role(TypeRole::Body)
-                                            .color(FG_MUTED),
+                                            .color(fg_muted),
                                         );
                                     },
                                 );
                             } else {
                                 let max_my = det_rect.y + det_rect.h - 32.0;
-                                let groups: [(&str, &Vec<&ModelRow>); 2] = [
-                                    ("Enabled", &enabled_models),
-                                    ("Disabled", &disabled_models),
-                                ];
+                                let groups: [(&str, &Vec<&ModelRow>); 2] =
+                                    [("Enabled", &enabled_models), ("Disabled", &disabled_models)];
                                 for (g_label, list) in groups {
                                     if list.is_empty() || my > max_my {
                                         continue;
@@ -5494,14 +6339,24 @@ impl UiApp for BlackwallApp {
                                     {
                                         let dl = ui.draw_list_mut();
                                         if let Some(b) = self.brands.as_ref() {
-                                            b.draw_ui(dl, &b.cpu, Rect::new(det_rect.x, my, 14.0, 20.0), 13.0, FG_MUTED);
+                                            b.draw_ui(
+                                                dl,
+                                                &b.cpu,
+                                                Rect::new(det_rect.x, my, 14.0, 20.0),
+                                                13.0,
+                                                fg_muted,
+                                            );
                                         }
                                     }
                                     ui.layout_root(
                                         Rect::new(det_rect.x + 20.0, my, det_rect.w - 20.0, 20.0),
                                         Style::row().fill().align(Align::Center),
                                         |ui| {
-                                            ui.add(Text::new(g_label).role(TypeRole::Caption).color(FG_MUTED));
+                                            ui.add(
+                                                Text::new(g_label)
+                                                    .role(TypeRole::Caption)
+                                                    .color(fg_muted),
+                                            );
                                         },
                                     );
                                     my += 24.0;
@@ -5511,7 +6366,12 @@ impl UiApp for BlackwallApp {
                                         }
                                         let row_r = Rect::new(det_rect.x, my, det_rect.w, 30.0);
                                         let ic_r = Rect::new(row_r.x, row_r.y, 20.0, row_r.h);
-                                        let sw_r = Rect::new(row_r.x + row_r.w - 32.0, row_r.y + 6.0, 32.0, 18.0);
+                                        let sw_r = Rect::new(
+                                            row_r.x + row_r.w - 32.0,
+                                            row_r.y + 6.0,
+                                            32.0,
+                                            18.0,
+                                        );
                                         let sw_hit = hit_rect(ui, sw_r);
                                         if sw_hit.hovered {
                                             pointer_cursor = true;
@@ -5523,29 +6383,36 @@ impl UiApp for BlackwallApp {
                                             &mut animating,
                                         );
                                         let track_c = lerp_color(
-                                            Color::rgba(52, 52, 52, 255),
-                                            Color::rgba(232, 232, 232, 255),
+                                            rgba_a(52, 52, 52, 255),
+                                            rgba_a(232, 232, 232, 255),
                                             sw_t,
                                         );
                                         let knob_c = lerp_color(
-                                            Color::rgba(160, 160, 160, 255),
-                                            Color::rgba(18, 18, 18, 255),
+                                            rgba_a(160, 160, 160, 255),
+                                            rgba_a(18, 18, 18, 255),
                                             sw_t,
                                         );
                                         let knob_cx = sw_r.x + 9.0 + sw_t * 14.0;
                                         {
                                             let dl = ui.draw_list_mut();
                                             dl.round_rect(
-                                                Rect::new(row_r.x - 6.0, row_r.y, row_r.w + 12.0, row_r.h),
+                                                Rect::new(
+                                                    row_r.x - 6.0,
+                                                    row_r.y,
+                                                    row_r.w + 12.0,
+                                                    row_r.h,
+                                                ),
                                                 7.0,
-                                                Color::rgba(32, 32, 32, 255),
+                                                rgba_a(32, 32, 32, 255),
                                             );
-                                            if let (Some(brands), Some(b)) = (self.brands.as_ref(), mb) {
+                                            if let (Some(brands), Some(b)) =
+                                                (self.brands.as_ref(), mb)
+                                            {
                                                 brands.draw(
                                                     dl,
                                                     b,
                                                     ic_r,
-                                                    if is_en { FG_TEXT } else { FG_MUTED },
+                                                    if is_en { fg_text } else { fg_muted },
                                                 );
                                             }
                                             dl.round_rect(sw_r, 9.0, track_c);
@@ -5556,17 +6423,22 @@ impl UiApp for BlackwallApp {
                                                 ic_r,
                                                 Icon::Box,
                                                 14,
-                                                if is_en { FG_DIM } else { FG_MUTED },
+                                                if is_en { fg_dim } else { fg_muted },
                                                 IconFit::Grid,
                                             );
                                         }
                                         ui.layout_root(
-                                            Rect::new(row_r.x + 26.0, row_r.y, row_r.w - 66.0, row_r.h),
+                                            Rect::new(
+                                                row_r.x + 26.0,
+                                                row_r.y,
+                                                row_r.w - 66.0,
+                                                row_r.h,
+                                            ),
                                             Style::row().fill().align(Align::Center),
                                             |ui| {
                                                 ui.add(
                                                     Text::new(mn).role(TypeRole::Body).color(
-                                                        if is_en { FG_TEXT } else { FG_MUTED },
+                                                        if is_en { fg_text } else { fg_muted },
                                                     ),
                                                 );
                                             },
@@ -5580,17 +6452,16 @@ impl UiApp for BlackwallApp {
                                 }
                             }
                             if let Some(mi) = toggle_model
-                                && let Some(m) = self.config.providers[sel].models.get_mut(mi) {
-                                    m.enabled = !m.enabled;
-                                    self.save_config();
-                                }
+                                && let Some(m) = self.config.providers[sel].models.get_mut(mi)
+                            {
+                                m.enabled = !m.enabled;
+                                self.save_config();
+                            }
                             if let Some(en) = set_all_enabled {
                                 // With a search active this applies to the
                                 // visible (matching) models; otherwise all.
                                 for &mi in &visible_indices {
-                                    if let Some(m) =
-                                        self.config.providers[sel].models.get_mut(mi)
-                                    {
+                                    if let Some(m) = self.config.providers[sel].models.get_mut(mi) {
                                         m.enabled = en;
                                     }
                                 }
@@ -5606,24 +6477,34 @@ impl UiApp for BlackwallApp {
                                     .providers
                                     .iter()
                                     .enumerate()
-                                    .find(|(_, p)| p.display_name != crate::builtin::BUILTIN_PROVIDER_NAME)
+                                    .find(|(_, p)| {
+                                        p.display_name != crate::builtin::BUILTIN_PROVIDER_NAME
+                                    })
                                     .map(|(i, _)| i);
                                 self.save_config();
                             }
                         } else {
-                            ui.layout_root(det_rect, Style::column().fill().align(Align::Center).justify(Justify::Center), |ui| {
-                                ui.add(
-                                    Text::new("Select or add a provider")
-                                        .role(TypeRole::Body)
-                                        .color(FG_MUTED),
-                                );
-                            });
+                            ui.layout_root(
+                                det_rect,
+                                Style::column()
+                                    .fill()
+                                    .align(Align::Center)
+                                    .justify(Justify::Center),
+                                |ui| {
+                                    ui.add(
+                                        Text::new("Select or add a provider")
+                                            .role(TypeRole::Body)
+                                            .color(fg_muted),
+                                    );
+                                },
+                            );
                         }
                     }
                     _ => {
                         // Skills & MCP tab: two clean cards with headers inside
                         let skills_h = 112.0;
-                        let card1 = Rect::new(content_rect.x, content_rect.y, content_rect.w, skills_h);
+                        let card1 =
+                            Rect::new(content_rect.x, content_rect.y, content_rect.w, skills_h);
                         let card2 = Rect::new(
                             content_rect.x,
                             content_rect.y + skills_h + 14.0,
@@ -5633,33 +6514,46 @@ impl UiApp for BlackwallApp {
                         {
                             let dl = ui.draw_list_mut();
                             for c in [card1, card2] {
-                                dl.round_rect(c, 10.0, Color::rgba(26, 26, 26, 255));
-                                dl.round_ring(c, 10.0, 1.0, Color::rgba(40, 40, 40, 255));
+                                dl.round_rect(c, 10.0, rgba_a(26, 26, 26, 255));
+                                dl.round_ring(c, 10.0, 1.0, rgba_a(40, 40, 40, 255));
                             }
                         }
                         ui.icon_fit(
                             Rect::new(card1.x + 14.0, card1.y + 15.0, 18.0, 22.0),
                             Icon::Folder,
                             15,
-                            FG_DIM,
+                            fg_dim,
                             IconFit::Grid,
                         );
                         ui.layout_root(
                             Rect::new(card1.x + 38.0, card1.y + 14.0, card1.w - 54.0, 24.0),
                             Style::row().fill().align(Align::Center),
                             |ui| {
-                                ui.add(Text::new("Skills directories").role(TypeRole::Heading).color(FG_TEXT));
+                                ui.add(
+                                    Text::new("Skills directories")
+                                        .role(TypeRole::Heading)
+                                        .color(fg_text),
+                                );
                             },
                         );
                         ui.layout_root(
-                            Rect::new(card1.x + 16.0, card1.y + 46.0, card1.w - 32.0, card1.h - 58.0),
+                            Rect::new(
+                                card1.x + 16.0,
+                                card1.y + 46.0,
+                                card1.w - 32.0,
+                                card1.h - 58.0,
+                            ),
                             Style::column().fill().gap(6.0),
                             |ui| {
                                 if self.config.skills_dirs.is_empty() {
-                                    ui.add(Text::new("None configured").role(TypeRole::Body).color(FG_MUTED));
+                                    ui.add(
+                                        Text::new("None configured")
+                                            .role(TypeRole::Body)
+                                            .color(fg_muted),
+                                    );
                                 } else {
                                     for sd in &self.config.skills_dirs {
-                                        ui.add(Text::new(sd).role(TypeRole::Body).color(FG_DIM));
+                                        ui.add(Text::new(sd).role(TypeRole::Body).color(fg_dim));
                                     }
                                 }
                             },
@@ -5668,31 +6562,42 @@ impl UiApp for BlackwallApp {
                             Rect::new(card2.x + 14.0, card2.y + 15.0, 18.0, 22.0),
                             Icon::Wrench,
                             15,
-                            FG_DIM,
+                            fg_dim,
                             IconFit::Grid,
                         );
                         ui.layout_root(
                             Rect::new(card2.x + 38.0, card2.y + 14.0, card2.w - 54.0, 24.0),
                             Style::row().fill().align(Align::Center),
                             |ui| {
-                                ui.add(Text::new("MCP servers").role(TypeRole::Heading).color(FG_TEXT));
+                                ui.add(
+                                    Text::new("MCP servers")
+                                        .role(TypeRole::Heading)
+                                        .color(fg_text),
+                                );
                             },
                         );
                         ui.layout_root(
-                            Rect::new(card2.x + 16.0, card2.y + 46.0, card2.w - 32.0, card2.h - 58.0),
+                            Rect::new(
+                                card2.x + 16.0,
+                                card2.y + 46.0,
+                                card2.w - 32.0,
+                                card2.h - 58.0,
+                            ),
                             Style::column().fill().gap(6.0),
                             |ui| {
                                 if self.config.mcp_servers.is_empty() {
-                                    ui.add(Text::new("None configured").role(TypeRole::Body).color(FG_MUTED));
+                                    ui.add(
+                                        Text::new("None configured")
+                                            .role(TypeRole::Body)
+                                            .color(fg_muted),
+                                    );
                                 } else {
                                     for srv in &self.config.mcp_servers {
                                         let line = format!("{}  ·  {}", srv.name, srv.command);
                                         ui.add(
-                                            Text::new(&line).role(TypeRole::Body).color(if srv.enabled {
-                                                FG_TEXT
-                                            } else {
-                                                FG_MUTED
-                                            }),
+                                            Text::new(&line).role(TypeRole::Body).color(
+                                                if srv.enabled { fg_text } else { fg_muted },
+                                            ),
                                         );
                                     }
                                 }
@@ -5704,7 +6609,7 @@ impl UiApp for BlackwallApp {
         }
 
         // ---------- 7. Nested Add provider popup (custom providers with live auto-detected icon) ----------
-        if self.add_prov_t > 0.01 {
+        if self.add_prov_t > 0.001 {
             if self.show_add_provider && !top_blocking {
                 ui.set_input_rect(Some(ap_rect));
             }
@@ -5741,21 +6646,38 @@ impl UiApp for BlackwallApp {
                 self.show_add_provider = false;
             }
 
-            if ap_e > 0.35 {
+            if ap_e > 0.004 {
+                let fg_text = with_alpha(crate::ui::FG_TEXT, ap_e);
+                let fg_dim = with_alpha(crate::ui::FG_DIM, ap_e);
+                let color_err_text = with_alpha(crate::ui::COLOR_ERR_TEXT, ap_e);
                 let title_x = if live_brand.is_some() {
                     ap_rect.x + 52.0
                 } else {
                     ap_rect.x + 24.0
                 };
                 ui.layout_root(
-                    Rect::new(title_x, ap_rect.y + 18.0, ap_rect.w - (title_x - ap_rect.x) - 24.0, 32.0),
+                    Rect::new(
+                        title_x,
+                        ap_rect.y + 18.0,
+                        ap_rect.w - (title_x - ap_rect.x) - 24.0,
+                        32.0,
+                    ),
                     Style::column().fill().justify(Justify::Center),
                     |ui| {
-                        ui.add(Text::new("Add provider").role(TypeRole::Heading).color(FG_TEXT));
+                        ui.add(
+                            Text::new("Add provider")
+                                .role(TypeRole::Heading)
+                                .color(fg_text),
+                        );
                     },
                 );
 
-                let form_rect = Rect::new(ap_rect.x + 24.0, ap_rect.y + 62.0, ap_rect.w - 48.0, ap_rect.h - 80.0);
+                let form_rect = Rect::new(
+                    ap_rect.x + 24.0,
+                    ap_rect.y + 62.0,
+                    ap_rect.w - 48.0,
+                    ap_rect.h - 80.0,
+                );
                 let mut cancel_ap = false;
                 let mut save_ap = false;
                 let lbl_w = 104.0;
@@ -5774,7 +6696,7 @@ impl UiApp for BlackwallApp {
                         Rect::new(form_rect.x, ry, lbl_w - 8.0, row_h),
                         Style::row().fill().align(Align::Center),
                         |ui| {
-                            ui.add(Text::new(lbl).role(TypeRole::Body).color(FG_DIM));
+                            ui.add(Text::new(lbl).role(TypeRole::Body).color(fg_dim));
                         },
                     );
                     let f_rect = Rect::new(field_x, ry, field_w, row_h);
@@ -5788,48 +6710,68 @@ impl UiApp for BlackwallApp {
                     } else {
                         ui.theme().text_field(FontId(0))
                     };
-                    ui.text_field_with_placeholder(
-                        fid,
-                        f_rect,
-                        buf,
-                        ph,
-                        tf_style,
-                    );
+                    let mut tf_style = Self::with_opacity_text_field_style(tf_style, ap_e);
+                    tf_style.disabled |= !self.show_add_provider;
+                    ui.text_field_with_placeholder(fid, f_rect, buf, ph, tf_style);
                     ry += row_step;
                 }
-                let btn_row = Rect::new(form_rect.x, form_rect.y + form_rect.h - 32.0, form_rect.w, 32.0);
-                ui.layout_root(
-                    btn_row,
-                    Style::row()
-                        .fill()
-                        .justify(Justify::End)
-                        .align(Align::Center)
-                        .gap(8.0),
-                    |ui| {
-                        if !self.settings_note.is_empty() {
-                            ui.add(
-                                Text::new(&self.settings_note)
-                                    .role(TypeRole::Caption)
-                                    .color(COLOR_ERR_TEXT),
-                            );
-                        }
-                        if ui.add(Button::new("Cancel").variant(ButtonVariant::Ghost)).clicked {
-                            cancel_ap = true;
-                        }
-                        if ui
-                            .add(Button::new("Add provider").variant(ButtonVariant::Primary))
-                            .clicked
-                        {
-                            save_ap = true;
-                        }
-                    },
+                let btn_row = Rect::new(
+                    form_rect.x,
+                    form_rect.y + form_rect.h - 32.0,
+                    form_rect.w,
+                    32.0,
                 );
+                let body_st = ui.type_style(TypeRole::Body);
+                let cancel_w = (ui.measure("Cancel", body_st.font, body_st.size).0 + 24.0)
+                    .ceil()
+                    .max(64.0);
+                let add_w = (ui.measure("Add provider", body_st.font, body_st.size).0 + 24.0)
+                    .ceil()
+                    .max(96.0);
+                let gap = 8.0;
+                let add_rect =
+                    Rect::new(btn_row.x + btn_row.w - add_w, btn_row.y, add_w, btn_row.h);
+                let cancel_rect =
+                    Rect::new(add_rect.x - gap - cancel_w, btn_row.y, cancel_w, btn_row.h);
+                if !self.settings_note.is_empty() {
+                    let note_w = (cancel_rect.x - btn_row.x - 12.0).max(0.0);
+                    if note_w > 1.0 {
+                        ui.draw_list_mut()
+                            .push_clip(Rect::new(btn_row.x, btn_row.y, note_w, btn_row.h));
+                        ui.label(
+                            Rect::new(btn_row.x, btn_row.y, note_w, btn_row.h),
+                            &self.settings_note,
+                            ui.type_style(TypeRole::Caption)
+                                .color(color_err_text)
+                                .vcenter(true),
+                        );
+                        ui.draw_list_mut().pop_clip();
+                    }
+                }
+                let mut cancel_style = Self::with_opacity_button_style(
+                    ui.theme().button_variant(FontId(0), ButtonVariant::Ghost),
+                    ap_e,
+                );
+                cancel_style.disabled |= !self.show_add_provider;
+                if ui.button("Cancel", cancel_rect, cancel_style).clicked {
+                    cancel_ap = true;
+                }
+                let mut add_style = Self::with_opacity_button_style(
+                    ui.theme().button_variant(FontId(0), ButtonVariant::Primary),
+                    ap_e,
+                );
+                add_style.disabled |= !self.show_add_provider;
+                if ui.button("Add provider", add_rect, add_style).clicked {
+                    save_ap = true;
+                }
 
                 if cancel_ap {
                     self.show_add_provider = false;
                     self.settings_note.clear();
                 } else if save_ap {
-                    if self.draft_prov_name.trim().is_empty() || self.draft_prov_url.trim().is_empty() {
+                    if self.draft_prov_name.trim().is_empty()
+                        || self.draft_prov_url.trim().is_empty()
+                    {
                         self.settings_note = "Name and base URL required".into();
                     } else {
                         let key = if self.draft_prov_key.trim().is_empty() {
@@ -5843,6 +6785,7 @@ impl UiApp for BlackwallApp {
                             api_key: key,
                             models: Vec::new(),
                             lifecycle: None,
+                            inline_tools: false,
                         };
                         let url_key = new_prov.base_url.clone();
                         let pm_arc = Arc::clone(&self.pending_models);
@@ -5850,12 +6793,13 @@ impl UiApp for BlackwallApp {
                         let fetch_prov = new_prov.clone();
                         std::thread::spawn(move || {
                             if let Ok(detected) = harness::fetch_models(&fetch_prov)
-                                && !detected.is_empty() {
-                                    if let Ok(mut pm) = pm_arc.lock() {
-                                        pm.push((url_key, detected));
-                                    }
-                                    waker.wake();
+                                && !detected.is_empty()
+                            {
+                                if let Ok(mut pm) = pm_arc.lock() {
+                                    pm.push((url_key, detected));
                                 }
+                                waker.wake();
+                            }
                         });
                         self.config.providers.push(new_prov);
                         self.settings_prov_sel = Some(self.config.providers.len() - 1);
@@ -5872,7 +6816,7 @@ impl UiApp for BlackwallApp {
         }
 
         // ---------- 7. Delete confirmation popup ----------
-        if self.confirm_delete_t > 0.01 {
+        if self.confirm_delete_t > 0.001 {
             let cd_e = self.confirm_delete_t;
             let cd_w = 380.0;
             let cd_h = 152.0;
@@ -5892,11 +6836,22 @@ impl UiApp for BlackwallApp {
             {
                 let dl = ui.draw_list_mut();
                 dl.rect(screen, with_alpha(Color::rgba(0, 0, 0, 255), 0.68 * cd_e));
-                dl.round_rect(cd_rect, 12.0, with_alpha(Color::rgba(24, 24, 24, 255), cd_e));
-                dl.round_ring(cd_rect, 12.0, 1.0, with_alpha(Color::rgba(46, 46, 46, 255), cd_e));
+                dl.round_rect(
+                    cd_rect,
+                    12.0,
+                    with_alpha(Color::rgba(24, 24, 24, 255), cd_e),
+                );
+                dl.round_ring(
+                    cd_rect,
+                    12.0,
+                    1.0,
+                    with_alpha(Color::rgba(46, 46, 46, 255), cd_e),
+                );
             }
-            ui.set_input_rect(Some(cd_rect));
-            let (title_txt, sub_txt) = match self.confirm_delete.as_ref() {
+            if self.confirm_delete.is_some() {
+                ui.set_input_rect(Some(cd_rect));
+            }
+            let (title_txt, sub_txt) = match self.confirm_delete_ghost.as_ref() {
                 Some(ConfirmDelete::Project { name, .. }) => (
                     "Delete project?".to_string(),
                     format!("“{name}” and its threads will be removed."),
@@ -5911,18 +6866,37 @@ impl UiApp for BlackwallApp {
                 Rect::new(cd_rect.x + 22.0, cd_rect.y + 20.0, cd_rect.w - 44.0, 24.0),
                 Style::row().fill().align(Align::Center),
                 |ui| {
-                    ui.add(Text::new(&title_txt).role(TypeRole::Heading).color(with_alpha(FG_TEXT, cd_e)));
+                    ui.add(
+                        Text::new(&title_txt)
+                            .role(TypeRole::Heading)
+                            .color(with_alpha(FG_TEXT, cd_e)),
+                    );
                 },
             );
             ui.layout_root(
                 Rect::new(cd_rect.x + 22.0, cd_rect.y + 48.0, cd_rect.w - 44.0, 36.0),
                 Style::column().fill(),
                 |ui| {
-                    ui.add(Text::new(&sub_txt).role(TypeRole::Body).color(with_alpha(FG_DIM, cd_e)).wrap(true));
+                    ui.add(
+                        Text::new(&sub_txt)
+                            .role(TypeRole::Body)
+                            .color(with_alpha(FG_DIM, cd_e))
+                            .wrap(true),
+                    );
                 },
             );
-            let cancel_r = Rect::new(cd_rect.x + cd_rect.w - 178.0, cd_rect.y + cd_rect.h - 48.0, 74.0, 30.0);
-            let delete_r = Rect::new(cd_rect.x + cd_rect.w - 96.0, cd_rect.y + cd_rect.h - 48.0, 74.0, 30.0);
+            let cancel_r = Rect::new(
+                cd_rect.x + cd_rect.w - 178.0,
+                cd_rect.y + cd_rect.h - 48.0,
+                74.0,
+                30.0,
+            );
+            let delete_r = Rect::new(
+                cd_rect.x + cd_rect.w - 96.0,
+                cd_rect.y + cd_rect.h - 48.0,
+                74.0,
+                30.0,
+            );
             let cancel_hit = hit_rect(ui, cancel_r);
             let delete_hit = hit_rect(ui, delete_r);
             if cancel_hit.hovered || delete_hit.hovered {
@@ -5935,20 +6909,52 @@ impl UiApp for BlackwallApp {
                 dl.round_rect(
                     cancel_r,
                     7.0,
-                    with_alpha(lerp_color(Color::rgba(36, 36, 36, 255), Color::rgba(48, 48, 48, 255), ch), cd_e),
+                    with_alpha(
+                        lerp_color(
+                            Color::rgba(36, 36, 36, 255),
+                            Color::rgba(48, 48, 48, 255),
+                            ch,
+                        ),
+                        cd_e,
+                    ),
                 );
                 dl.round_rect(
                     delete_r,
                     7.0,
-                    with_alpha(lerp_color(COLOR_ERR, Color::rgba(220, 62, 46, 255), dh), cd_e),
+                    with_alpha(
+                        lerp_color(COLOR_ERR, Color::rgba(220, 62, 46, 255), dh),
+                        cd_e,
+                    ),
                 );
             }
-            ui.layout_root(cancel_r, Style::row().fill().align(Align::Center).justify(Justify::Center), |ui| {
-                ui.add(Text::new("Cancel").role(TypeRole::Body).color(with_alpha(FG_TEXT, cd_e)));
-            });
-            ui.layout_root(delete_r, Style::row().fill().align(Align::Center).justify(Justify::Center), |ui| {
-                ui.add(Text::new("Delete").role(TypeRole::Body).color(with_alpha(FG_TEXT, cd_e)));
-            });
+            ui.layout_root(
+                cancel_r,
+                Style::row()
+                    .fill()
+                    .align(Align::Center)
+                    .justify(Justify::Center),
+                |ui| {
+                    ui.add(
+                        Text::new("Cancel")
+                            .role(TypeRole::Body)
+                            .color(with_alpha(FG_TEXT, cd_e)),
+                    );
+                },
+            );
+            ui.layout_root(
+                delete_r,
+                Style::row()
+                    .fill()
+                    .align(Align::Center)
+                    .justify(Justify::Center),
+                |ui| {
+                    ui.add(
+                        Text::new("Delete")
+                            .role(TypeRole::Body)
+                            .color(with_alpha(FG_TEXT, cd_e)),
+                    );
+                },
+            );
             if delete_hit.clicked {
                 if let Some(cd) = self.confirm_delete.take() {
                     match cd {
@@ -5985,6 +6991,17 @@ impl UiApp for BlackwallApp {
                             }
                             self.thr_appear.remove(&tid);
                             self.store.delete_thread(&pid, &tid);
+                            if let Some(new_tid) = self
+                                .store
+                                .projects
+                                .iter()
+                                .find(|p| p.id == pid)
+                                .and_then(|p| p.threads.first())
+                                .map(|t| t.id.clone())
+                                .filter(|new_tid| new_tid != &tid)
+                            {
+                                self.thr_appear.insert(new_tid, Instant::now());
+                            }
                             animating = true;
                         }
                     }
@@ -5997,108 +7014,130 @@ impl UiApp for BlackwallApp {
         }
 
         // ---------- 8. Right-click context menu (clean text UI) ----------
-        if self.context_menu_t > 0.01
-            && let Some(cm) = self.context_menu.clone() {
-                let cm_e = self.context_menu_t;
-                let mw = 148.0;
-                let mh = 72.0;
-                let mx = cm.pos.0.clamp(8.0, (screen.w - mw - 8.0).max(8.0));
-                let my = cm.pos.1.clamp(8.0, (screen.h - mh - 8.0).max(8.0));
-                let mr = Rect::new(mx.round(), my.round(), mw, mh);
-                let mouse = ui.input().mouse;
-                let inside_cm = mouse.0 >= mr.x
-                    && mouse.0 <= mr.x + mr.w
-                    && mouse.1 >= mr.y
-                    && mouse.1 <= mr.y + mr.h;
-                let dismiss_cm = ui.input().nav.cancel
-                    || (ui.input().mouse_pressed && !inside_cm);
+        if self.context_menu_t > 0.001
+            && let Some(cm) = self.context_menu_ghost.clone()
+        {
+            let cm_e = self.context_menu_t;
+            let mw = 148.0;
+            let mh = 72.0;
+            let mx = cm.pos.0.clamp(8.0, (screen.w - mw - 8.0).max(8.0));
+            let my = cm.pos.1.clamp(8.0, (screen.h - mh - 8.0).max(8.0));
+            let mr = Rect::new(mx.round(), my.round(), mw, mh);
+            let mouse = ui.input().mouse;
+            let inside_cm = mouse.0 >= mr.x
+                && mouse.0 <= mr.x + mr.w
+                && mouse.1 >= mr.y
+                && mouse.1 <= mr.y + mr.h;
+            let dismiss_cm = ui.input().nav.cancel || (ui.input().mouse_pressed && !inside_cm);
 
-                {
-                    let dl = ui.draw_list_mut();
-                    dl.round_rect(mr, 9.0, with_alpha(Color::rgba(26, 26, 26, 255), cm_e));
-                    dl.round_ring(mr, 9.0, 1.0, with_alpha(Color::rgba(46, 46, 46, 255), cm_e));
-                }
+            {
+                let dl = ui.draw_list_mut();
+                dl.round_rect(mr, 9.0, with_alpha(Color::rgba(26, 26, 26, 255), cm_e));
+                dl.round_ring(mr, 9.0, 1.0, with_alpha(Color::rgba(46, 46, 46, 255), cm_e));
+            }
+            if self.context_menu.is_some() {
                 ui.set_input_rect(Some(mr));
-
-                let pinned_now = match &cm.target {
-                    ContextTarget::Project { pinned, .. } => *pinned,
-                    ContextTarget::Thread { pinned, .. } => *pinned,
-                };
-                let pin_lbl = if pinned_now { "Unpin" } else { "Pin" };
-                let pin_r = Rect::new(mr.x + 6.0, mr.y + 6.0, mr.w - 12.0, 28.0);
-                let del_r = Rect::new(mr.x + 6.0, mr.y + 38.0, mr.w - 12.0, 28.0);
-                let pin_hit = hit_rect(ui, pin_r);
-                let del_hit = hit_rect(ui, del_r);
-                if pin_hit.hovered || del_hit.hovered {
-                    pointer_cursor = true;
-                }
-                let ph = self.anim_hover("cm_pin", pin_hit.hovered, dt, &mut animating);
-                let dh = self.anim_hover("cm_del", del_hit.hovered, dt, &mut animating);
-                let pin_color = lerp_color(FG_DIM, Color::rgba(74, 222, 128, 255), ph);
-                let del_color = lerp_color(FG_DIM, COLOR_ERR_TEXT, dh);
-                {
-                    let dl = ui.draw_list_mut();
-                    if ph > 0.005 {
-                        dl.round_rect(pin_r, 6.0, with_alpha(Color::rgba(28, 44, 34, 255), ph * cm_e));
-                    }
-                    if dh > 0.005 {
-                        dl.round_rect(del_r, 6.0, with_alpha(Color::rgba(52, 24, 24, 255), dh * cm_e));
-                    }
-                    if let Some(b) = self.brands.as_ref() {
-                        b.draw_ui(
-                            dl,
-                            if pinned_now { &b.pin_filled } else { &b.pin },
-                            Rect::new(pin_r.x + 8.0, pin_r.y, 16.0, pin_r.h),
-                            13.0,
-                            with_alpha(pin_color, cm_e),
-                        );
-                        b.draw_ui(
-                            dl,
-                            &b.trash,
-                            Rect::new(del_r.x + 8.0, del_r.y, 16.0, del_r.h),
-                            13.0,
-                            with_alpha(del_color, cm_e),
-                        );
-                    }
-                }
-                ui.layout_root(
-                    Rect::new(pin_r.x + 30.0, pin_r.y, pin_r.w - 36.0, pin_r.h),
-                    Style::row().fill().align(Align::Center),
-                    |ui| {
-                        ui.add(Text::new(pin_lbl).role(TypeRole::Body).color(with_alpha(pin_color, cm_e)));
-                    },
-                );
-                ui.layout_root(
-                    Rect::new(del_r.x + 30.0, del_r.y, del_r.w - 36.0, del_r.h),
-                    Style::row().fill().align(Align::Center),
-                    |ui| {
-                        ui.add(Text::new("Delete").role(TypeRole::Body).color(with_alpha(del_color, cm_e)));
-                    },
-                );
-                if pin_hit.clicked {
-                    match cm.target {
-                        ContextTarget::Project { id, .. } => self.store.toggle_pin_project(&id),
-                        ContextTarget::Thread { pid, tid, .. } => self.store.toggle_pin_thread(&pid, &tid),
-                    }
-                    let _ = self.store.save();
-                    self.context_menu = None;
-                    animating = true;
-                } else if del_hit.clicked {
-                    self.confirm_delete = Some(match cm.target {
-                        ContextTarget::Project { id, name, .. } => ConfirmDelete::Project { id, name },
-                        ContextTarget::Thread { pid, tid, title, .. } => ConfirmDelete::Thread { pid, tid, title },
-                    });
-                    self.context_menu = None;
-                    animating = true;
-                } else if dismiss_cm {
-                    self.context_menu = None;
-                }
-                ui.set_input_rect(None);
             }
 
+            let pinned_now = match &cm.target {
+                ContextTarget::Project { pinned, .. } => *pinned,
+                ContextTarget::Thread { pinned, .. } => *pinned,
+            };
+            let pin_lbl = if pinned_now { "Unpin" } else { "Pin" };
+            let pin_r = Rect::new(mr.x + 6.0, mr.y + 6.0, mr.w - 12.0, 28.0);
+            let del_r = Rect::new(mr.x + 6.0, mr.y + 38.0, mr.w - 12.0, 28.0);
+            let pin_hit = hit_rect(ui, pin_r);
+            let del_hit = hit_rect(ui, del_r);
+            if pin_hit.hovered || del_hit.hovered {
+                pointer_cursor = true;
+            }
+            let ph = self.anim_hover("cm_pin", pin_hit.hovered, dt, &mut animating);
+            let dh = self.anim_hover("cm_del", del_hit.hovered, dt, &mut animating);
+            let pin_color = lerp_color(FG_DIM, Color::rgba(74, 222, 128, 255), ph);
+            let del_color = lerp_color(FG_DIM, COLOR_ERR_TEXT, dh);
+            {
+                let dl = ui.draw_list_mut();
+                if ph > 0.005 {
+                    dl.round_rect(
+                        pin_r,
+                        6.0,
+                        with_alpha(Color::rgba(28, 44, 34, 255), ph * cm_e),
+                    );
+                }
+                if dh > 0.005 {
+                    dl.round_rect(
+                        del_r,
+                        6.0,
+                        with_alpha(Color::rgba(52, 24, 24, 255), dh * cm_e),
+                    );
+                }
+                if let Some(b) = self.brands.as_ref() {
+                    b.draw_ui(
+                        dl,
+                        if pinned_now { &b.pin_filled } else { &b.pin },
+                        Rect::new(pin_r.x + 8.0, pin_r.y, 16.0, pin_r.h),
+                        13.0,
+                        with_alpha(pin_color, cm_e),
+                    );
+                    b.draw_ui(
+                        dl,
+                        &b.trash,
+                        Rect::new(del_r.x + 8.0, del_r.y, 16.0, del_r.h),
+                        13.0,
+                        with_alpha(del_color, cm_e),
+                    );
+                }
+            }
+            ui.layout_root(
+                Rect::new(pin_r.x + 30.0, pin_r.y, pin_r.w - 36.0, pin_r.h),
+                Style::row().fill().align(Align::Center),
+                |ui| {
+                    ui.add(
+                        Text::new(pin_lbl)
+                            .role(TypeRole::Body)
+                            .color(with_alpha(pin_color, cm_e)),
+                    );
+                },
+            );
+            ui.layout_root(
+                Rect::new(del_r.x + 30.0, del_r.y, del_r.w - 36.0, del_r.h),
+                Style::row().fill().align(Align::Center),
+                |ui| {
+                    ui.add(
+                        Text::new("Delete")
+                            .role(TypeRole::Body)
+                            .color(with_alpha(del_color, cm_e)),
+                    );
+                },
+            );
+            if pin_hit.clicked {
+                match cm.target {
+                    ContextTarget::Project { id, .. } => self.store.toggle_pin_project(&id),
+                    ContextTarget::Thread { pid, tid, .. } => {
+                        self.store.toggle_pin_thread(&pid, &tid)
+                    }
+                }
+                let _ = self.store.save();
+                self.context_menu = None;
+                animating = true;
+            } else if del_hit.clicked {
+                self.confirm_delete = Some(match cm.target {
+                    ContextTarget::Project { id, name, .. } => ConfirmDelete::Project { id, name },
+                    ContextTarget::Thread {
+                        pid, tid, title, ..
+                    } => ConfirmDelete::Thread { pid, tid, title },
+                });
+                self.context_menu = None;
+                animating = true;
+            } else if dismiss_cm {
+                self.context_menu = None;
+            }
+            ui.set_input_rect(None);
+        }
+
         // ---------- 9. Attachment media preview popup (images, animated GIFs, silent looping videos) ----------
-        if self.preview_media_t > 0.01 {
-            if let Some(mpath) = self.preview_media.clone() {
+        if self.preview_media_t > 0.001 {
+            if let Some(mpath) = self.preview_media_ghost.clone() {
                 let pm_e = self.preview_media_t;
                 let animated_media = icons::is_animated_media(&mpath);
                 let gpu_ctx = cx.renderer().context();
@@ -6213,10 +7252,16 @@ impl UiApp for BlackwallApp {
                     let dl = ui.draw_list_mut();
                     dl.rect(screen, with_alpha(Color::rgba(0, 0, 0, 255), 0.78 * pm_e));
                 }
-                ui.set_input_rect(Some(box_rect));
+                if self.preview_media.is_some() {
+                    ui.set_input_rect(Some(box_rect));
+                }
                 if let Some(tex) = tex_opt {
                     let dl = ui.draw_list_mut();
-                    dl.image(box_rect, &tex, with_alpha(Color::rgba(255, 255, 255, 255), pm_e));
+                    dl.image(
+                        box_rect,
+                        &tex,
+                        with_alpha(Color::rgba(255, 255, 255, 255), pm_e),
+                    );
                 } else {
                     let fname = std::path::Path::new(&mpath)
                         .file_name()
@@ -6224,14 +7269,32 @@ impl UiApp for BlackwallApp {
                         .unwrap_or_else(|| mpath.clone());
                     {
                         let dl = ui.draw_list_mut();
-                        dl.round_rect(box_rect, 12.0, with_alpha(Color::rgba(24, 24, 24, 255), pm_e));
-                        dl.round_ring(box_rect, 12.0, 1.0, with_alpha(Color::rgba(48, 48, 48, 255), pm_e));
+                        dl.round_rect(
+                            box_rect,
+                            12.0,
+                            with_alpha(Color::rgba(24, 24, 24, 255), pm_e),
+                        );
+                        dl.round_ring(
+                            box_rect,
+                            12.0,
+                            1.0,
+                            with_alpha(Color::rgba(48, 48, 48, 255), pm_e),
+                        );
                     }
                     ui.layout_root(
-                        Rect::new(box_rect.x + 24.0, box_rect.y + 24.0, box_rect.w - 48.0, 26.0),
+                        Rect::new(
+                            box_rect.x + 24.0,
+                            box_rect.y + 24.0,
+                            box_rect.w - 48.0,
+                            26.0,
+                        ),
                         Style::row().fill().align(Align::Center),
                         |ui| {
-                            ui.add(Text::new(&fname).role(TypeRole::Heading).color(with_alpha(FG_TEXT, pm_e)));
+                            ui.add(
+                                Text::new(&fname)
+                                    .role(TypeRole::Heading)
+                                    .color(with_alpha(FG_TEXT, pm_e)),
+                            );
                         },
                     );
                     let open_r = Rect::new(
@@ -6251,25 +7314,38 @@ impl UiApp for BlackwallApp {
                             open_r,
                             7.0,
                             with_alpha(
-                                lerp_color(Color::rgba(42, 42, 42, 255), Color::rgba(58, 58, 58, 255), oh),
+                                lerp_color(
+                                    Color::rgba(42, 42, 42, 255),
+                                    Color::rgba(58, 58, 58, 255),
+                                    oh,
+                                ),
                                 pm_e,
                             ),
                         );
                     }
-                    ui.layout_root(open_r, Style::row().fill().align(Align::Center).justify(Justify::Center), |ui| {
-                        ui.add(Text::new("Open video").role(TypeRole::Body).color(with_alpha(FG_TEXT, pm_e)));
-                    });
-                    if open_hit.clicked {
+                    ui.layout_root(
+                        open_r,
+                        Style::row()
+                            .fill()
+                            .align(Align::Center)
+                            .justify(Justify::Center),
+                        |ui| {
+                            ui.add(
+                                Text::new("Open video")
+                                    .role(TypeRole::Body)
+                                    .color(with_alpha(FG_TEXT, pm_e)),
+                            );
+                        },
+                    );
+                    if open_hit.clicked && self.preview_media.is_some() {
                         let _ = std::process::Command::new("cmd")
                             .args(["/C", "start", "", &mpath])
                             .spawn();
                         self.preview_media = None;
-                        self.preview_player = None;
                     }
                 }
-                if dismiss {
+                if dismiss && self.preview_media.is_some() {
                     self.preview_media = None;
-                    self.preview_player = None;
                 }
             }
         } else if self.preview_player.is_some() {
@@ -6281,6 +7357,17 @@ impl UiApp for BlackwallApp {
         }
         ui.set_input_rect(None);
 
+        if self.confirm_delete.is_none() && self.confirm_delete_t <= 0.001 {
+            self.confirm_delete_ghost = None;
+        }
+        if self.context_menu.is_none() && self.context_menu_t <= 0.001 {
+            self.context_menu_ghost = None;
+        }
+        if self.preview_media.is_none() && self.preview_media_t <= 0.001 {
+            self.preview_media_ghost = None;
+            self.preview_player = None;
+        }
+
         if animating {
             cx.request_animation_frame();
         }
@@ -6290,8 +7377,8 @@ impl UiApp for BlackwallApp {
 #[cfg(test)]
 mod tests {
     use super::{
-        TextPoint, activity_tail_preview, pane_typing_should_focus_composer,
-        selection_text_between, split_retracted_reply,
+        TextPoint, activity_tail_preview, advance_fade, modal_layer_active,
+        pane_typing_should_focus_composer, selection_text_between, split_retracted_reply,
     };
 
     #[test]
@@ -6321,22 +7408,66 @@ mod tests {
     }
 
     #[test]
+    fn modal_fades_reverse_continuously_and_reach_exact_ends() {
+        let mut t = 0.0;
+        let mut animating = false;
+        advance_fade(&mut t, true, 0.03, 0.12, 0.09, &mut animating);
+        assert!(t > 0.0 && t < 1.0);
+        let before = t;
+        advance_fade(&mut t, false, 0.03, 0.12, 0.09, &mut animating);
+        assert!(
+            t < before,
+            "reversing mid-fade keeps moving from current opacity"
+        );
+        for _ in 0..30 {
+            advance_fade(&mut t, false, 0.03, 0.12, 0.09, &mut animating);
+        }
+        assert_eq!(t, 0.0);
+        for _ in 0..30 {
+            advance_fade(&mut t, true, 0.03, 0.12, 0.09, &mut animating);
+        }
+        assert_eq!(t, 1.0);
+    }
+
+    #[test]
+    fn modal_input_layers_stay_blocked_until_fade_out_finishes() {
+        assert!(modal_layer_active(false, 0.2));
+        assert!(!modal_layer_active(false, 0.0));
+        assert!(modal_layer_active(true, 0.0));
+    }
+
+    #[test]
     fn typing_focuses_composer_only_from_an_eligible_main_pane_context() {
         // Unfocused main pane in a thread, typing -> focus.
-        assert!(pane_typing_should_focus_composer(false, true, false, true, true));
+        assert!(pane_typing_should_focus_composer(
+            false, true, false, true, true
+        ));
         // Already focused / no typing / no thread / focus elsewhere / modal open -> no change.
-        assert!(!pane_typing_should_focus_composer(true, true, false, true, true));
-        assert!(!pane_typing_should_focus_composer(false, true, false, false, true));
-        assert!(!pane_typing_should_focus_composer(false, true, false, true, false));
-        assert!(!pane_typing_should_focus_composer(false, false, false, true, true));
-        assert!(!pane_typing_should_focus_composer(false, true, true, true, true));
+        assert!(!pane_typing_should_focus_composer(
+            true, true, false, true, true
+        ));
+        assert!(!pane_typing_should_focus_composer(
+            false, true, false, false, true
+        ));
+        assert!(!pane_typing_should_focus_composer(
+            false, true, false, true, false
+        ));
+        assert!(!pane_typing_should_focus_composer(
+            false, false, false, true, true
+        ));
+        assert!(!pane_typing_should_focus_composer(
+            false, true, true, true, true
+        ));
     }
 
     #[test]
     fn active_activity_preview_uses_only_the_latest_words() {
         assert_eq!(activity_tail_preview("Read a file"), "Read a file");
         let long = "one two three four five six seven eight nine ten\nRead report.txt";
-        assert_eq!(activity_tail_preview(long), "…five six seven eight nine ten Read report.txt");
+        assert_eq!(
+            activity_tail_preview(long),
+            "…five six seven eight nine ten Read report.txt"
+        );
         assert_eq!(activity_tail_preview(" \n \t "), "");
     }
 

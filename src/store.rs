@@ -90,19 +90,72 @@ pub fn make_id(prefix: &str) -> String {
 }
 
 impl Store {
+    fn empty_thread(title: impl Into<String>) -> Thread {
+        Thread {
+            id: make_id("thr"),
+            title: title.into(),
+            created_at: now_unix(),
+            provider_name: None,
+            model_id: None,
+            reasoning_level: None,
+            pinned: false,
+            unread_finished: false,
+            finished_at: 0,
+            messages: Vec::new(),
+            context_summary: None,
+            context_summary_covers: 0,
+        }
+    }
+
+    /// Every project always has at least one thread, so opening or creating a
+    /// project never lands on an empty project that needs a manual "+" click.
+    fn ensure_project_has_thread(&mut self, project_id: &str) {
+        let Some(p) = self.projects.iter_mut().find(|p| p.id == project_id) else {
+            return;
+        };
+        if !p.threads.is_empty() {
+            return;
+        }
+        let thread = Self::empty_thread("New thread");
+        let tid = thread.id.clone();
+        p.threads.push(thread);
+        if self.active_project_id.as_deref() == Some(project_id) && self.active_thread_id.is_none()
+        {
+            self.active_thread_id = Some(tid);
+        }
+    }
+
     pub fn load() -> Self {
         let p = data_dir().join("store.json");
         if let Ok(text) = fs::read_to_string(&p)
-            && let Ok(s) = serde_json::from_str::<Store>(&text) {
-                return s;
+            && let Ok(mut s) = serde_json::from_str::<Store>(&text)
+        {
+            let empty_projects: Vec<String> = s
+                .projects
+                .iter()
+                .filter(|p| p.threads.is_empty())
+                .map(|p| p.id.clone())
+                .collect();
+            for pid in empty_projects {
+                s.ensure_project_has_thread(&pid);
             }
+            if s.active_project_id.is_some() && s.active_thread_id.is_none() {
+                s.active_thread_id = s
+                    .active_project_id
+                    .as_deref()
+                    .and_then(|pid| s.projects.iter().find(|p| p.id == pid))
+                    .and_then(|p| p.threads.first().map(|t| t.id.clone()));
+            }
+            return s;
+        }
         Store::default()
     }
 
     pub fn save(&self) -> Result<(), String> {
         let dir = data_dir();
         fs::create_dir_all(&dir).map_err(|e| format!("create store dir: {e}"))?;
-        let text = serde_json::to_string_pretty(self).map_err(|e| format!("serialize store: {e}"))?;
+        let text =
+            serde_json::to_string_pretty(self).map_err(|e| format!("serialize store: {e}"))?;
         fs::write(dir.join("store.json"), text).map_err(|e| format!("write store: {e}"))
     }
 
@@ -118,6 +171,7 @@ impl Store {
         });
         self.active_project_id = Some(id.clone());
         self.active_thread_id = None;
+        self.create_thread(&id, "New thread".into());
         id
     }
 
@@ -130,12 +184,12 @@ impl Store {
                 .threads
                 .iter()
                 .find(|t| t.messages.is_empty() && t.title == "New thread")
-            {
-                let eid = existing.id.clone();
-                self.active_project_id = Some(project_id.to_string());
-                self.active_thread_id = Some(eid.clone());
-                return Some(eid);
-            }
+        {
+            let eid = existing.id.clone();
+            self.active_project_id = Some(project_id.to_string());
+            self.active_thread_id = Some(eid.clone());
+            return Some(eid);
+        }
         let tid = make_id("thr");
         p.threads.insert(
             0,
@@ -196,19 +250,25 @@ impl Store {
         }
         self.projects.retain(|p| p.id != project_id);
         if self.active_project_id.as_deref() == Some(project_id) {
-            self.active_project_id = self.projects.first().map(|p| p.id.clone());
+            let next_pid = self.projects.first().map(|p| p.id.clone());
+            self.active_project_id = next_pid.clone();
+            if let Some(pid) = next_pid.as_deref() {
+                self.ensure_project_has_thread(pid);
+            }
             self.active_thread_id = self
-                .projects
-                .first()
+                .active_project_id
+                .as_deref()
+                .and_then(|pid| self.projects.iter().find(|p| p.id == pid))
                 .and_then(|p| p.threads.first().map(|t| t.id.clone()));
         }
     }
 
     pub fn toggle_pin_thread(&mut self, project_id: &str, thread_id: &str) {
         if let Some(p) = self.projects.iter_mut().find(|p| p.id == project_id)
-            && let Some(t) = p.threads.iter_mut().find(|t| t.id == thread_id) {
-                t.pinned = !t.pinned;
-            }
+            && let Some(t) = p.threads.iter_mut().find(|t| t.id == thread_id)
+        {
+            t.pinned = !t.pinned;
+        }
         self.sort_threads_in(project_id);
     }
 
@@ -216,30 +276,45 @@ impl Store {
         crate::media::delete_thread_storage(thread_id);
         if let Some(p) = self.projects.iter_mut().find(|p| p.id == project_id) {
             p.threads.retain(|t| t.id != thread_id);
-            if self.active_thread_id.as_deref() == Some(thread_id) {
-                self.active_thread_id = p.threads.first().map(|t| t.id.clone());
-            }
+        }
+        self.ensure_project_has_thread(project_id);
+        if self.active_project_id.as_deref() == Some(project_id)
+            && self.active_thread_id.as_deref().is_none_or(|tid| {
+                !self
+                    .projects
+                    .iter()
+                    .find(|p| p.id == project_id)
+                    .is_some_and(|p| p.threads.iter().any(|t| t.id == tid))
+            })
+        {
+            self.active_thread_id = self
+                .projects
+                .iter()
+                .find(|p| p.id == project_id)
+                .and_then(|p| p.threads.first().map(|t| t.id.clone()));
         }
     }
 
     pub fn mark_thread_finished(&mut self, project_id: &str, thread_id: &str, is_viewing: bool) {
         if let Some(p) = self.projects.iter_mut().find(|p| p.id == project_id)
-            && let Some(t) = p.threads.iter_mut().find(|t| t.id == thread_id) {
-                t.finished_at = now_unix();
-                if !is_viewing {
-                    t.unread_finished = true;
-                }
+            && let Some(t) = p.threads.iter_mut().find(|t| t.id == thread_id)
+        {
+            t.finished_at = now_unix();
+            if !is_viewing {
+                t.unread_finished = true;
             }
+        }
         self.sort_threads_in(project_id);
     }
 
     pub fn clear_unread(&mut self, project_id: &str, thread_id: &str) -> bool {
         if let Some(p) = self.projects.iter_mut().find(|p| p.id == project_id)
             && let Some(t) = p.threads.iter_mut().find(|t| t.id == thread_id)
-                && t.unread_finished {
-                    t.unread_finished = false;
-                    return true;
-                }
+            && t.unread_finished
+        {
+            t.unread_finished = false;
+            return true;
+        }
         false
     }
 
@@ -283,9 +358,10 @@ impl Store {
 
     pub fn active_project_path(&self) -> String {
         if let Some(pid) = self.active_project_id.as_deref()
-            && let Some(p) = self.projects.iter().find(|p| p.id == pid) {
-                return p.path.clone();
-            }
+            && let Some(p) = self.projects.iter().find(|p| p.id == pid)
+        {
+            return p.path.clone();
+        }
         ".".into()
     }
 }
@@ -309,6 +385,38 @@ mod tests {
             context_summary: None,
             context_summary_covers: 0,
         }
+    }
+
+    #[test]
+    fn new_project_automatically_gets_one_empty_new_thread() {
+        let mut store = Store::default();
+        let pid = store.create_project("P1".into(), ".".into());
+        let project = store.projects.iter().find(|p| p.id == pid).unwrap();
+        assert_eq!(project.threads.len(), 1);
+        assert_eq!(project.threads[0].title, "New thread");
+        assert!(project.threads[0].messages.is_empty());
+        assert_eq!(store.active_project_id.as_deref(), Some(pid.as_str()));
+        assert_eq!(
+            store.active_thread_id.as_deref(),
+            Some(project.threads[0].id.as_str())
+        );
+    }
+
+    #[test]
+    fn a_project_is_never_left_without_a_thread() {
+        let mut store = Store::default();
+        let pid = store.create_project("P1".into(), ".".into());
+        let old_tid = store.active_thread_id.clone().unwrap();
+        store.projects[0].threads.clear();
+        store.active_thread_id = None;
+        store.ensure_project_has_thread(&pid);
+        let project = &store.projects[0];
+        assert_eq!(project.threads.len(), 1);
+        assert_ne!(project.threads[0].id, old_tid);
+        assert_eq!(
+            store.active_thread_id.as_deref(),
+            Some(project.threads[0].id.as_str())
+        );
     }
 
     #[test]
@@ -347,8 +455,14 @@ mod tests {
                 tool_events: Vec::new(),
             });
         assert_eq!(store.projects[0].threads[0].messages.len(), 1);
-        assert!(store.projects[0].threads[1].messages.is_empty(), "active/other thread untouched");
-        assert!(store.projects[1].threads[0].messages.is_empty(), "other project untouched");
+        assert!(
+            store.projects[0].threads[1].messages.is_empty(),
+            "active/other thread untouched"
+        );
+        assert!(
+            store.projects[1].threads[0].messages.is_empty(),
+            "other project untouched"
+        );
         // A deleted/stale origin is a harmless no-op rather than a redirect to
         // whichever thread happens to be active now.
         assert!(store.thread_mut("p1", "deleted").is_none());

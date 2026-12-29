@@ -1,12 +1,12 @@
 use crate::builtin;
 use crate::compaction::{self, UsageAnchor};
 use crate::config::{
-    detect_context_window_from_api, detect_modalities_from_api, ModelModalities, ModelSpec,
-    ProviderConfig,
+    ModelModalities, ModelSpec, ProviderConfig, detect_context_window_from_api,
+    detect_modalities_from_api,
 };
-use crate::media;
 use crate::lifecycle;
 use crate::mcp::McpManager;
+use crate::media;
 use crate::skill_manager::SkillsManager;
 use crate::skills::{
     RUNTIME_CONTEXT_MARKER, RUNTIME_UPDATE_MARKER, build_system_prompt, runtime_context_for,
@@ -14,11 +14,12 @@ use crate::skills::{
 };
 use crate::store::StoredMessage;
 use crate::tools::{self, ExecOutcome, ToolSession};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
+use std::collections::HashSet;
 use std::fs;
 use std::io::{BufRead, BufReader};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone)]
@@ -85,6 +86,10 @@ pub struct TurnMetrics {
     pub transport_recoveries: u32,
     pub empty_retries: u32,
     pub http_retries: u32,
+    /// Runaway repetition loops aborted early and retried.
+    pub loop_recoveries: u32,
+    /// Times a local provider's model had to be reloaded mid-turn.
+    pub model_reloads: u32,
     pub compaction_prompt_tokens: u64,
     pub compaction_cached_tokens: u64,
     pub compaction_completion_tokens: u64,
@@ -178,6 +183,28 @@ struct ParsedSseChunk {
     tool_deltas: Vec<ToolDelta>,
 }
 
+/// Basalt-family local engines report their real stop reason and token counts
+/// in a `basalt_stats` diagnostic string on the final chunk:
+/// `DONE <completion_tokens> <prompt_tokens> <prefill_tps> <decode_ms> <reason> ...`.
+/// Their OpenAI-shaped `finish_reason` is always `stop`, even when the internal
+/// reason is `length` (the output budget was exhausted). Trust the diagnostic
+/// so truncation recovery works and usage/cache telemetry is measured.
+fn parse_basalt_stats(stats: &str) -> (Option<StepUsage>, Option<String>) {
+    let Some(rest) = stats.trim().strip_prefix("DONE ") else {
+        return (None, None);
+    };
+    let fields: Vec<&str> = rest.split_whitespace().collect();
+    let completion = fields.first().and_then(|v| v.parse::<u64>().ok());
+    let prompt = fields.get(1).and_then(|v| v.parse::<u64>().ok());
+    let usage = (prompt.is_some() || completion.is_some()).then_some(StepUsage {
+        prompt_tokens: prompt,
+        cached_tokens: None,
+        completion_tokens: completion,
+    });
+    let reason = fields.get(4).map(|s| s.to_string());
+    (usage, reason)
+}
+
 fn extract_reasoning_delta(delta: &Value) -> Option<String> {
     // DeepSeek-style and the common OpenRouter/Ollama aliases. Some providers
     // only emit reasoning_details summaries instead of a plain string.
@@ -197,7 +224,10 @@ fn extract_reasoning_delta(delta: &Value) -> Option<String> {
                 .or_else(|| detail.get("summary").and_then(Value::as_str))
                 .unwrap_or("");
             if !part.is_empty() {
-                if !text.is_empty() && !text.ends_with(char::is_whitespace) && !part.starts_with(char::is_whitespace) {
+                if !text.is_empty()
+                    && !text.ends_with(char::is_whitespace)
+                    && !part.starts_with(char::is_whitespace)
+                {
                     text.push(' ');
                 }
                 text.push_str(part);
@@ -232,7 +262,10 @@ fn extract_content_delta(delta: &Value) -> Option<String> {
 /// actually emit. `prompt_tokens` includes cached tokens on the OpenAI/DeepSeek
 /// chat-completions wire; Anthropic-style fields are normalized where a
 /// gateway reports `input_tokens` separately from `cache_read_input_tokens`.
-pub fn parse_usage_fields(usage_obj: Option<&Value>, timings_obj: Option<&Value>) -> Option<StepUsage> {
+pub fn parse_usage_fields(
+    usage_obj: Option<&Value>,
+    timings_obj: Option<&Value>,
+) -> Option<StepUsage> {
     let prompt_direct = usage_obj.and_then(|u| {
         u.get("prompt_tokens")
             .or_else(|| u.get("input_tokens"))
@@ -252,7 +285,11 @@ pub fn parse_usage_fields(usage_obj: Option<&Value>, timings_obj: Option<&Value>
                 .or_else(|| u.get("cached_tokens"))
                 .and_then(Value::as_u64)
         })
-        .or_else(|| timings_obj.and_then(|t| t.get("cache_n")).and_then(Value::as_u64));
+        .or_else(|| {
+            timings_obj
+                .and_then(|t| t.get("cache_n"))
+                .and_then(Value::as_u64)
+        });
     // Some Anthropic-compatible gateways report input_tokens as uncached input
     // only and cache reads separately. Normalize prompt total so the cache-hit
     // ratio and context anchor are comparable.
@@ -275,7 +312,11 @@ pub fn parse_usage_fields(usage_obj: Option<&Value>, timings_obj: Option<&Value>
                 .or_else(|| u.get("output_tokens"))
                 .and_then(Value::as_u64)
         })
-        .or_else(|| timings_obj.and_then(|t| t.get("predicted_n")).and_then(Value::as_u64));
+        .or_else(|| {
+            timings_obj
+                .and_then(|t| t.get("predicted_n"))
+                .and_then(Value::as_u64)
+        });
     if prompt_tokens.is_some() || cached_tokens.is_some() || completion_tokens.is_some() {
         Some(StepUsage {
             prompt_tokens,
@@ -295,7 +336,11 @@ fn parse_sse_chunk(data: &str) -> Option<ParsedSseChunk> {
         let msg = err
             .as_str()
             .map(str::to_string)
-            .or_else(|| err.get("message").and_then(Value::as_str).map(str::to_string))
+            .or_else(|| {
+                err.get("message")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+            })
             .unwrap_or_else(|| err.to_string());
         out.stream_error = Some(msg);
         return Some(out);
@@ -306,10 +351,17 @@ fn parse_sse_chunk(data: &str) -> Option<ParsedSseChunk> {
     // depending on any specific provider's field name.
     if let Some(fields) = v.as_object() {
         for (key, value) in fields {
-            if matches!(key.as_str(), "error" | "choices" | "usage" | "timings" | "model" | "id" | "object" | "created") {
+            if matches!(
+                key.as_str(),
+                "error" | "choices" | "usage" | "timings" | "model" | "id" | "object" | "created"
+            ) {
                 continue;
             }
-            if let Some(detail) = value.as_str().map(str::trim).and_then(|s| s.strip_prefix("ERR ")) {
+            if let Some(detail) = value
+                .as_str()
+                .map(str::trim)
+                .and_then(|s| s.strip_prefix("ERR "))
+            {
                 out.stream_error = Some(format!(
                     "model backend error: {}; restart the provider server and try again",
                     detail.trim()
@@ -324,18 +376,39 @@ fn parse_sse_chunk(data: &str) -> Option<ParsedSseChunk> {
     if usage_obj.is_some() || timings_obj.is_some() {
         out.usage = parse_usage_fields(usage_obj, timings_obj);
     }
+    let mut stats_finish_reason: Option<String> = None;
+    if let Some(stats) = v.get("basalt_stats").and_then(Value::as_str) {
+        let (stats_usage, stats_reason) = parse_basalt_stats(stats);
+        if out.usage.is_none() {
+            out.usage = stats_usage;
+        }
+        stats_finish_reason = stats_reason;
+    }
 
     if let Some(fr) = v
         .pointer("/choices/0/finish_reason")
         .and_then(Value::as_str)
-        && !fr.is_empty() {
-            out.finish_reason = Some(fr.to_string());
+        && !fr.is_empty()
+    {
+        out.finish_reason = Some(fr.to_string());
+    }
+    if let Some(reason) = stats_finish_reason {
+        // The engine's internal stop reason is authoritative: local servers
+        // commonly flatten `length` to `stop` on the public finish_reason.
+        if output_limit_reached(Some(&reason)) {
+            out.finish_reason = Some("length".to_string());
+        } else if out.finish_reason.is_none() {
+            out.finish_reason = Some(reason);
         }
+    }
 
     // Streaming gateways put incremental blocks under `delta`; a few local or
     // proxy servers ignore stream=true and return a complete `message` in one
     // HTTP-200 JSON body (or as one SSE event). Accept both shapes.
-    if let Some(delta) = v.pointer("/choices/0/delta").or_else(|| v.pointer("/choices/0/message")) {
+    if let Some(delta) = v
+        .pointer("/choices/0/delta")
+        .or_else(|| v.pointer("/choices/0/message"))
+    {
         out.reasoning_delta = extract_reasoning_delta(delta);
         out.content_delta = extract_content_delta(delta);
         if let Some(tcs) = delta.get("tool_calls").and_then(Value::as_array) {
@@ -373,7 +446,13 @@ fn parse_sse_chunk(data: &str) -> Option<ParsedSseChunk> {
     Some(out)
 }
 
-fn normalize_tool_call(step: usize, idx: usize, id: String, name: String, args: String) -> (String, String, String) {
+fn normalize_tool_call(
+    step: usize,
+    idx: usize,
+    id: String,
+    name: String,
+    args: String,
+) -> (String, String, String) {
     let norm_id = if id.trim().is_empty() {
         format!("call_{step}_{idx}")
     } else {
@@ -453,13 +532,15 @@ fn execute_calls(
             let handles: Vec<_> = to_run
                 .iter()
                 .map(|&(idx, name, args)| {
-                    s.spawn(move || (idx, tools::exec_builtin_raw(name, args, project_dir, cancel)))
+                    s.spawn(move || {
+                        (
+                            idx,
+                            tools::exec_builtin_raw(name, args, project_dir, cancel),
+                        )
+                    })
                 })
                 .collect();
-            handles
-                .into_iter()
-                .filter_map(|h| h.join().ok())
-                .collect()
+            handles.into_iter().filter_map(|h| h.join().ok()).collect()
         });
 
         for (idx, mut outcome) in results {
@@ -557,16 +638,21 @@ fn video_note(a: &str, name: &str, frames_hint: bool) -> String {
     let path = std::path::Path::new(a);
     let mut detail = String::new();
     if let Some(d) = media::probe_duration_secs(path)
-        && d > 0.0 {
-            detail.push_str(&format!("{d:.1}s"));
-        }
+        && d > 0.0
+    {
+        detail.push_str(&format!("{d:.1}s"));
+    }
     if let Some((w, h)) = media::probe_dimensions(path) {
         if !detail.is_empty() {
             detail.push_str(", ");
         }
         detail.push_str(&format!("{w}x{h}"));
     }
-    let detail = if detail.is_empty() { String::new() } else { format!(" ({detail})") };
+    let detail = if detail.is_empty() {
+        String::new()
+    } else {
+        format!(" ({detail})")
+    };
     if frames_hint {
         format!(
             "\n\n[Video attached: {name}{detail}. This model cannot take video directly — call view_media_frames with path \"{a}\" to view it by frames (start with count=8 over the whole video, then zoom into moments with start/end).]"
@@ -579,10 +665,16 @@ fn video_note(a: &str, name: &str, frames_hint: bool) -> String {
 /// Build the multimodal content part for one supported media attachment.
 /// Returns `None` when the file cannot be inlined (missing / too large);
 /// the caller adds a text note instead.
-fn native_media_part(a: &str, kind: media::MediaKind, modalities: &ModelModalities) -> Option<Value> {
+fn native_media_part(
+    a: &str,
+    kind: media::MediaKind,
+    modalities: &ModelModalities,
+) -> Option<Value> {
     let path = std::path::Path::new(a);
     let optimized = media::optimize_stored(path);
-    let size = fs::metadata(&optimized).map(|m| m.len()).unwrap_or(u64::MAX);
+    let size = fs::metadata(&optimized)
+        .map(|m| m.len())
+        .unwrap_or(u64::MAX);
     if size > media::MAX_INLINE_BYTES {
         return None;
     }
@@ -624,10 +716,7 @@ fn native_media_part(a: &str, kind: media::MediaKind, modalities: &ModelModaliti
 /// native content parts (optimized in place first), routing video/GIFs to
 /// the frames tool for image-only models, and embedding text files as
 /// snippets exactly as before.
-fn build_history_messages(
-    history: &[StoredMessage],
-    modalities: &ModelModalities,
-) -> Vec<Value> {
+fn build_history_messages(history: &[StoredMessage], modalities: &ModelModalities) -> Vec<Value> {
     let last_user_idx = history.iter().rposition(|m| m.role == "user");
     let mut messages = Vec::new();
     for (idx, m) in history.iter().enumerate() {
@@ -679,20 +768,30 @@ fn build_history_messages(
                     } else if kind == media::MediaKind::Video || kind == media::MediaKind::Gif {
                         content.push_str(&video_note(a, &name, false));
                     } else {
-                        content.push_str(&format!("\n\n[Attached {} `{name}` could not be sent (missing or too large).]", kind.label()));
+                        content.push_str(&format!(
+                            "\n\n[Attached {} `{name}` could not be sent (missing or too large).]",
+                            kind.label()
+                        ));
                     }
                     continue;
                 }
                 // Image-capable but no native video/GIF path: view by frames.
-                if matches!(kind, media::MediaKind::Video | media::MediaKind::Gif) && modalities.image {
+                if matches!(kind, media::MediaKind::Video | media::MediaKind::Gif)
+                    && modalities.image
+                {
                     content.push_str(&video_note(a, &name, true));
                     continue;
                 }
-                if matches!(kind, media::MediaKind::Video | media::MediaKind::Gif) && modalities.video {
+                if matches!(kind, media::MediaKind::Video | media::MediaKind::Gif)
+                    && modalities.video
+                {
                     content.push_str(&video_note(a, &name, false));
                     continue;
                 }
-                content.push_str(&format!("\n\n[Attached {} `{name}` was not sent.]", kind.label()));
+                content.push_str(&format!(
+                    "\n\n[Attached {} `{name}` was not sent.]",
+                    kind.label()
+                ));
                 continue;
             }
             // Text/other files keep the long-standing snippet behavior.
@@ -728,6 +827,11 @@ struct RequestTuning {
     prompt_cache_key: bool,
     cache_prompt: bool,
     local_chat_template: bool,
+    /// Some local OpenAI-compatible servers (Basalt/Pleiades among them) read
+    /// the thinking switch as a top-level `enable_thinking` boolean and ignore
+    /// `chat_template_kwargs`. Send both shapes to local endpoints so "off" and
+    /// recovery downgrades actually stop hidden reasoning.
+    top_level_enable_thinking: bool,
     omit_reasoning: bool,
     field_switches: u8,
 }
@@ -820,8 +924,12 @@ fn build_main_body(
             if tuning.local_chat_template {
                 let think = !level.eq_ignore_ascii_case("off") && !downgrade_reasoning;
                 body["chat_template_kwargs"] = json!({ "enable_thinking": think });
+                if tuning.top_level_enable_thinking {
+                    body["enable_thinking"] = json!(think);
+                }
                 if !is_builtin && !level.eq_ignore_ascii_case("off") {
-                    body["reasoning_effort"] = json!(if downgrade_reasoning { "low" } else { level });
+                    body["reasoning_effort"] =
+                        json!(if downgrade_reasoning { "low" } else { level });
                 }
             } else {
                 // Command Code's DeepSeek route accepts "off" to disable
@@ -838,6 +946,9 @@ fn build_main_body(
             }
         } else if tuning.local_chat_template && downgrade_reasoning {
             body["chat_template_kwargs"] = json!({ "enable_thinking": false });
+            if tuning.top_level_enable_thinking {
+                body["enable_thinking"] = json!(false);
+            }
         }
     }
     body
@@ -917,12 +1028,23 @@ fn sleep_unless_cancelled(delay: Duration, cancel: &AtomicBool) -> bool {
 
 /// Mutate tuning in response to a provider HTTP 400 that names an optional
 /// field. Returns true when something changed and the request is worth retrying.
-fn adapt_request_tuning(tuning: &mut RequestTuning, detail_lower: &str, reasoning_sent: bool) -> bool {
+fn adapt_request_tuning(
+    tuning: &mut RequestTuning,
+    detail_lower: &str,
+    reasoning_sent: bool,
+) -> bool {
     let has = |needles: &[&str]| needles.iter().any(|n| detail_lower.contains(n));
     let mut changed = false;
     if tuning.include_usage
         && has(&["stream_options", "include_usage"])
-        && has(&["unsupported", "unknown", "unrecognized", "not supported", "extra", "invalid"])
+        && has(&[
+            "unsupported",
+            "unknown",
+            "unrecognized",
+            "not supported",
+            "extra",
+            "invalid",
+        ])
     {
         tuning.include_usage = false;
         changed = true;
@@ -935,7 +1057,15 @@ fn adapt_request_tuning(tuning: &mut RequestTuning, detail_lower: &str, reasonin
         tuning.cache_prompt = false;
         changed = true;
     }
-    if reasoning_sent && !tuning.omit_reasoning && has(&["reasoning_effort", "reasoning effort", "enable_thinking", "chat_template_kwargs"]) {
+    if reasoning_sent
+        && !tuning.omit_reasoning
+        && has(&[
+            "reasoning_effort",
+            "reasoning effort",
+            "enable_thinking",
+            "chat_template_kwargs",
+        ])
+    {
         tuning.omit_reasoning = true;
         changed = true;
     }
@@ -946,8 +1076,26 @@ fn adapt_request_tuning(tuning: &mut RequestTuning, detail_lower: &str, reasonin
             || detail_lower.contains("output token limit")
             || detail_lower.contains("max_tokens field");
         if mentions_completion || mentions_max {
-            let unsupported = has(&["unsupported", "unknown", "unrecognized", "not supported", "extra", "not permitted", "is not allowed"]);
-            let too_large = has(&["too large", "exceed", "greater", "maximum", "max allowed", "must be", "range", "at most", "more than"]);
+            let unsupported = has(&[
+                "unsupported",
+                "unknown",
+                "unrecognized",
+                "not supported",
+                "extra",
+                "not permitted",
+                "is not allowed",
+            ]);
+            let too_large = has(&[
+                "too large",
+                "exceed",
+                "greater",
+                "maximum",
+                "max allowed",
+                "must be",
+                "range",
+                "at most",
+                "more than",
+            ]);
             if unsupported && tuning.field_switches == 0 {
                 tuning.output_field = if tuning.output_field == "max_tokens" {
                     "max_completion_tokens"
@@ -1031,13 +1179,17 @@ fn apply_chunk(mut chunk: ParsedSseChunk, state: &mut StreamAccum) -> (Option<St
                 if let Some(existing) = state.pending_calls.iter().position(|c| c.0 == id_s) {
                     slot = existing;
                 } else {
-                    state.pending_calls.push((String::new(), String::new(), String::new()));
+                    state
+                        .pending_calls
+                        .push((String::new(), String::new(), String::new()));
                     slot = state.pending_calls.len() - 1;
                 }
             }
         }
         while state.pending_calls.len() <= slot {
-            state.pending_calls.push((String::new(), String::new(), String::new()));
+            state
+                .pending_calls
+                .push((String::new(), String::new(), String::new()));
         }
         if let Some(id_s) = id
             && state.pending_calls[slot].0.is_empty()
@@ -1054,6 +1206,61 @@ fn apply_chunk(mut chunk: ParsedSseChunk, state: &mut StreamAccum) -> (Option<St
     (reasoning, content_added)
 }
 
+/// Detect a model that has collapsed into emitting a tiny vocabulary of short
+/// lines over and over (for example "Hmm. / OK. / Writing. / Now. / Emit." in
+/// hidden reasoning, or the same sentence repeatedly in visible content).
+/// Models can do this for tens of thousands of tokens without ever finishing;
+/// stopping early and retrying with hidden thinking turned down recovers in
+/// seconds instead of burning the whole output/context budget.
+///
+/// Deliberately conservative: requires a long tail made almost entirely of a
+/// few repeated short lines, so ordinary prose, lists, tables and code are
+/// untouched. A no-newline fallback looks for extremely low 16-byte diversity.
+fn looks_degenerate_repetition(text: &str) -> bool {
+    const TAIL_CHARS: usize = 2048;
+    let tail: String = text
+        .chars()
+        .rev()
+        .take(TAIL_CHARS)
+        .collect::<Vec<char>>()
+        .into_iter()
+        .rev()
+        .collect();
+    let lines: Vec<&str> = tail
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    if lines.len() >= 48 {
+        let unique: HashSet<&str> = lines.iter().copied().collect();
+        // The captured Qwen4 loop collapses to ~15 tiny lines ("Hmm.", "OK.",
+        // "Writing.", "Now.", …) across hundreds of non-empty lines.
+        let mostly_short =
+            lines.iter().filter(|l| l.chars().count() <= 80).count() * 4 >= lines.len() * 3;
+        if unique.len() <= 20 && lines.len() >= unique.len() * 3 && mostly_short {
+            return true;
+        }
+    }
+    // Single-line repetition with no line breaks to count.
+    if tail.matches('\n').count() <= 8 && tail.len() >= 1024 {
+        let bytes = tail.as_bytes();
+        let mut seen: HashSet<[u8; 16]> = HashSet::new();
+        let mut blocks = 0usize;
+        let mut i = 0usize;
+        while i + 16 <= bytes.len() {
+            let mut block = [0u8; 16];
+            block.copy_from_slice(&bytes[i..i + 16]);
+            seen.insert(block);
+            blocks += 1;
+            i += 16;
+        }
+        if blocks >= 48 && seen.len() * 5 <= blocks {
+            return true;
+        }
+    }
+    false
+}
+
 /// Stream newly arrived visible prose from `state.content`, holding back only
 /// the short suffix that could be a raw embedded `<tool_call>` marker.
 fn emit_visible_content(
@@ -1061,9 +1268,10 @@ fn emit_visible_content(
     emitted_content_bytes: &mut usize,
     need_step_sep: &mut bool,
     separator_emitted: &mut usize,
+    tool_names: &[String],
     on_event: &mut impl FnMut(StreamEvent),
 ) {
-    let visible_end = embedded_tool_visible_prefix_len(&state.content);
+    let visible_end = embedded_tool_visible_prefix_len_for(&state.content, tool_names);
     if visible_end > state.emitted_visible_step_bytes {
         let display = state.content[state.emitted_visible_step_bytes..visible_end].to_string();
         state.emitted_visible_step_bytes = visible_end;
@@ -1111,6 +1319,8 @@ fn write_turn_telemetry(
         "transport_recoveries": metrics.transport_recoveries,
         "empty_retries": metrics.empty_retries,
         "http_retries": metrics.http_retries,
+        "loop_recoveries": metrics.loop_recoveries,
+        "model_reloads": metrics.model_reloads,
         "step_usage": metrics.step_usage.iter().map(|(step, u)| json!({
             "step": step,
             "prompt_tokens": u.prompt_tokens,
@@ -1124,7 +1334,10 @@ fn write_turn_telemetry(
         return;
     }
     let path = dir.join("harness-metrics.jsonl");
-    if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(&path)
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
         && let Ok(mut text) = serde_json::to_string(&line)
     {
         use std::io::Write;
@@ -1154,20 +1367,88 @@ fn output_limit_reached(reason: Option<&str>) -> bool {
 
 const EMBEDDED_TOOL_OPEN: &str = "<tool_call>";
 const EMBEDDED_TOOL_CLOSE: &str = "</tool_call>";
+const EMBEDDED_INVOKE_OPEN: &str = "<invoke";
+const EMBEDDED_INVOKE_CLOSE: &str = "</invoke>";
+const EMBEDDED_FUNCTION_CALLS_OPEN: &str = "<function_calls>";
+const EMBEDDED_FUNCTION_CALLS_CLOSE: &str = "</function_calls>";
+
+/// Raw tool-call openers emitted as ordinary content by models whose provider
+/// ignores the native `tools` field. Qwen-style models use `<tool_call>`; some
+/// Qwen4 / Claude-style checkpoints emit `<invoke name="…">` blocks directly
+/// (optionally wrapped in `<function_calls>`), or wrap a tool call in an XML
+/// element named after the tool itself (`<read_file><path>…</path></read_file>`).
+const EMBEDDED_TOOL_OPENERS: &[&str] = &[
+    EMBEDDED_TOOL_OPEN,
+    EMBEDDED_INVOKE_OPEN,
+    EMBEDDED_FUNCTION_CALLS_OPEN,
+];
+
+/// Tool names that can safely be used as raw XML element names in embedded
+/// function-tag calls, taken from the live tool definitions (built-ins + MCP).
+fn tool_tag_names(tool_defs: &[Value]) -> Vec<String> {
+    let mut names: Vec<String> = tool_defs
+        .iter()
+        .filter_map(|tool| {
+            tool.pointer("/function/name")
+                .or_else(|| tool.get("name"))
+                .and_then(Value::as_str)
+        })
+        .filter(|name| {
+            let mut chars = name.chars();
+            matches!(chars.next(), Some(c) if c.is_ascii_alphabetic() || c == '_')
+                && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+        })
+        .map(str::to_string)
+        .collect();
+    names.sort();
+    names.dedup();
+    names
+}
+
+fn valid_opener_at(line: &str, pos: usize, opener: &str) -> bool {
+    if opener == EMBEDDED_INVOKE_OPEN || opener.starts_with('<') && !opener.ends_with('>') {
+        // `<invocation>` or `<invoked>` in prose is not a tool block; a real
+        // invoke or tool-name tag is followed by whitespace, `>`, or `/`.
+        return matches!(
+            line[pos + opener.len()..].chars().next(),
+            Some(c) if c.is_whitespace() || c == '>' || c == '/'
+        );
+    }
+    true
+}
 
 /// Find a raw model-emitted tool-call marker, ignoring examples inside
 /// Markdown fenced code blocks.
+#[cfg(test)]
 fn find_raw_tool_marker(content: &str) -> Option<usize> {
+    find_raw_tool_marker_for(content, &[])
+}
+
+fn find_raw_tool_marker_for(content: &str, tool_names: &[String]) -> Option<usize> {
+    let dynamic_openers: Vec<String> = tool_names.iter().map(|name| format!("<{name}")).collect();
     let mut offset = 0usize;
     let mut in_fence = false;
     for line in content.split_inclusive('\n') {
         let trimmed = line.trim_start();
         if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
             in_fence = !in_fence;
-        } else if !in_fence
-            && let Some(pos) = line.find(EMBEDDED_TOOL_OPEN)
-        {
-            return Some(offset + pos);
+        } else if !in_fence {
+            let mut earliest: Option<usize> = None;
+            let dynamic = dynamic_openers.iter().map(String::as_str);
+            for opener in EMBEDDED_TOOL_OPENERS.iter().copied().chain(dynamic) {
+                let mut from = 0usize;
+                while let Some(rel) = line[from..].find(opener) {
+                    let pos = from + rel;
+                    if valid_opener_at(line, pos, opener) {
+                        earliest = Some(earliest.map_or(pos, |e| e.min(pos)));
+                        break;
+                    }
+                    from = pos + opener.len();
+                }
+            }
+            if let Some(pos) = earliest {
+                return Some(offset + pos);
+            }
         }
         offset += line.len();
     }
@@ -1178,14 +1459,33 @@ fn find_raw_tool_marker(content: &str) -> Option<usize> {
 /// prose streams immediately; a short suffix that may become `<tool_call>` is
 /// held back, and everything from a real marker onward is treated as control
 /// syntax rather than assistant text.
+#[cfg(test)]
 fn embedded_tool_visible_prefix_len(content: &str) -> usize {
-    if let Some(pos) = find_raw_tool_marker(content) {
+    embedded_tool_visible_prefix_len_for(content, &[])
+}
+
+fn embedded_tool_visible_prefix_len_for(content: &str, tool_names: &[String]) -> usize {
+    if let Some(pos) = find_raw_tool_marker_for(content, tool_names) {
         return pos;
     }
-    let max = (EMBEDDED_TOOL_OPEN.len() - 1).min(content.len());
+    let dynamic_openers: Vec<String> = tool_names.iter().map(|name| format!("<{name}")).collect();
+    let openers: Vec<&str> = EMBEDDED_TOOL_OPENERS
+        .iter()
+        .copied()
+        .chain(dynamic_openers.iter().map(String::as_str))
+        .collect();
+    let max = openers
+        .iter()
+        .map(|o| o.len() - 1)
+        .max()
+        .unwrap_or(0)
+        .min(content.len());
     for keep in (1..=max).rev() {
         let tail = &content.as_bytes()[content.len() - keep..];
-        if tail == &EMBEDDED_TOOL_OPEN.as_bytes()[..keep] {
+        if openers
+            .iter()
+            .any(|opener| keep <= opener.len() && tail == &opener.as_bytes()[..keep])
+        {
             return content.len() - keep;
         }
     }
@@ -1218,9 +1518,7 @@ fn coerce_embedded_parameter(
 ) -> Result<Value, String> {
     let schema = tool_defs
         .iter()
-        .find(|tool| {
-            tool.pointer("/function/name").and_then(Value::as_str) == Some(tool_name)
-        })
+        .find(|tool| tool.pointer("/function/name").and_then(Value::as_str) == Some(tool_name))
         .and_then(|tool| tool.pointer("/function/parameters/properties"))
         .and_then(Value::as_object)
         .and_then(|props| props.get(param));
@@ -1253,8 +1551,9 @@ fn coerce_embedded_parameter(
         return Ok(Value::String(raw.to_string()));
     }
     if types.contains(&"array") || types.contains(&"object") {
-        return serde_json::from_str::<Value>(trimmed)
-            .map_err(|e| format!("embedded tool {tool_name} parameter {param} is not valid JSON: {e}"));
+        return serde_json::from_str::<Value>(trimmed).map_err(|e| {
+            format!("embedded tool {tool_name} parameter {param} is not valid JSON: {e}")
+        });
     }
     // No schema for this parameter: preserve strings, decode structured values.
     match serde_json::from_str::<Value>(trimmed) {
@@ -1298,9 +1597,9 @@ fn parse_xml_embedded_calls(
                 return Err(format!("empty parameter name in embedded function {name}"));
             }
             let after_ptag = &after_param[pgt + 1..];
-            let close_param = after_ptag
-                .find("</parameter>")
-                .ok_or_else(|| format!("unterminated parameter {key} in embedded function {name}"))?;
+            let close_param = after_ptag.find("</parameter>").ok_or_else(|| {
+                format!("unterminated parameter {key} in embedded function {name}")
+            })?;
             let raw_value = strip_parameter_wrapper(&after_ptag[..close_param]);
             let decoded = decode_xml_parameter(raw_value);
             let value = coerce_embedded_parameter(tool_defs, &name, &key, &decoded)?;
@@ -1309,6 +1608,293 @@ fn parse_xml_embedded_calls(
         }
         calls.push((name, Value::Object(args).to_string()));
         rest = after_open[close_fn + "</function>".len()..].trim_start();
+    }
+    Ok(calls)
+}
+
+/// Extract an XML attribute value (`name="x"`, `name='x'`, or unquoted) from a
+/// tag's attribute text. Only the attribute name is matched case-sensitively
+/// at a token boundary so `name` does not match `filename`.
+fn extract_xml_attr(attrs: &str, key: &str) -> Option<String> {
+    let bytes = attrs.as_bytes();
+    let needle = key.as_bytes();
+    let mut i = 0usize;
+    while i + needle.len() <= bytes.len() {
+        if &bytes[i..i + needle.len()] == needle {
+            let before_ok = i == 0 || bytes[i - 1].is_ascii_whitespace();
+            let mut j = i + needle.len();
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if before_ok && j < bytes.len() && bytes[j] == b'=' {
+                j += 1;
+                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if j >= bytes.len() {
+                    return None;
+                }
+                let quote = bytes[j];
+                if quote == b'"' || quote == b'\'' {
+                    let start = j + 1;
+                    let end = start + bytes[start..].iter().position(|&b| b == quote)?;
+                    return Some(attrs[start..end].to_string());
+                }
+                let start = j;
+                while j < bytes.len() && !bytes[j].is_ascii_whitespace() && bytes[j] != b'>' {
+                    j += 1;
+                }
+                if j > start {
+                    return Some(attrs[start..j].to_string());
+                }
+                return None;
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn xml_attr_pairs(attrs: &str) -> Vec<(String, String)> {
+    let bytes = attrs.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        while i < bytes.len() && (bytes[i].is_ascii_whitespace() || bytes[i] == b'/') {
+            i += 1;
+        }
+        let start = i;
+        while i < bytes.len()
+            && !bytes[i].is_ascii_whitespace()
+            && !matches!(bytes[i], b'=' | b'/' | b'>')
+        {
+            i += 1;
+        }
+        if i == start {
+            i += 1;
+            continue;
+        }
+        let key = &attrs[start..i];
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() || bytes[i] != b'=' {
+            continue;
+        }
+        i += 1;
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let quote = bytes[i];
+        let value = if quote == b'"' || quote == b'\'' {
+            let start_v = i + 1;
+            let Some(end_v) = bytes[start_v..].iter().position(|&b| b == quote) else {
+                break;
+            };
+            let value = attrs[start_v..start_v + end_v].to_string();
+            i = start_v + end_v + 1;
+            value
+        } else {
+            let start_v = i;
+            while i < bytes.len()
+                && !bytes[i].is_ascii_whitespace()
+                && !matches!(bytes[i], b'/' | b'>')
+            {
+                i += 1;
+            }
+            attrs[start_v..i].to_string()
+        };
+        out.push((key.to_string(), value));
+    }
+    out
+}
+
+fn xml_tag_name(text: &str) -> Option<&str> {
+    let rest = text.strip_prefix('<')?;
+    if rest.starts_with('/') {
+        return None;
+    }
+    let end = rest.find(|c: char| c.is_whitespace() || c == '>' || c == '/')?;
+    (end > 0).then_some(&rest[..end])
+}
+
+fn starts_known_tool_tag(text: &str, tool_names: &[String]) -> bool {
+    xml_tag_name(text.trim_start()).is_some_and(|name| tool_names.iter().any(|n| n == name))
+}
+
+/// Parse Qwen4's function-tag form where the tool name itself is the XML
+/// element and each parameter is a child element:
+/// `<read_file><path>C:\x</path></read_file>`. Self-closing
+/// `<read_file path="C:\x"/>` and repeated calls are accepted too.
+fn parse_named_tag_embedded_calls(
+    raw: &str,
+    tool_defs: &[Value],
+) -> Result<Vec<(String, String)>, String> {
+    let tool_names = tool_tag_names(tool_defs);
+    let mut calls = Vec::new();
+    let mut rest = raw.trim_start();
+    while !rest.is_empty() {
+        let Some(name) = xml_tag_name(rest).map(str::to_string) else {
+            if calls.is_empty() {
+                return Err("expected an embedded <tool_name> element".into());
+            }
+            break;
+        };
+        if !tool_names.iter().any(|n| n == &name) {
+            if calls.is_empty() {
+                return Err(format!(
+                    "embedded XML element <{name}> is not an available tool"
+                ));
+            }
+            break;
+        }
+        let after_lt = &rest[1..];
+        let after_name = &after_lt[name.len()..];
+        let gt = after_name
+            .find('>')
+            .ok_or_else(|| format!("unterminated embedded <{name}> element"))?;
+        let attrs = &after_name[..gt];
+        let self_closing = attrs.trim_end().ends_with('/');
+        let mut args = serde_json::Map::new();
+        for (key, value) in xml_attr_pairs(attrs) {
+            let decoded = decode_xml_parameter(&value);
+            let coerced = coerce_embedded_parameter(tool_defs, &name, &key, &decoded)?;
+            args.insert(key, coerced);
+        }
+        if self_closing {
+            calls.push((name, Value::Object(args).to_string()));
+            rest = after_name[gt + 1..].trim_start();
+            continue;
+        }
+        let after_open = &after_name[gt + 1..];
+        let close = format!("</{name}>");
+        let close_at = after_open
+            .find(&close)
+            .ok_or_else(|| format!("unterminated embedded <{name}> element"))?;
+        let mut body = after_open[..close_at].trim();
+        while !body.is_empty() {
+            if !body.starts_with('<') {
+                return Err(format!("unexpected text inside embedded <{name}>"));
+            }
+            let child_after_lt = &body[1..];
+            let child_name_end = child_after_lt
+                .find(|c: char| c.is_whitespace() || c == '>' || c == '/')
+                .ok_or_else(|| format!("unterminated parameter element inside <{name}>"))?;
+            let key = child_after_lt[..child_name_end].to_string();
+            if key.is_empty() {
+                return Err(format!("empty parameter element inside <{name}>"));
+            }
+            let child_after_name = &child_after_lt[child_name_end..];
+            let child_gt = child_after_name
+                .find('>')
+                .ok_or_else(|| format!("unterminated <{key}> parameter inside <{name}>"))?;
+            let child_attrs = &child_after_name[..child_gt];
+            if child_attrs.trim_end().ends_with('/') {
+                let coerced = coerce_embedded_parameter(tool_defs, &name, &key, "")?;
+                args.insert(key, coerced);
+                body = child_after_name[child_gt + 1..].trim_start();
+                continue;
+            }
+            let child_after_open = &child_after_name[child_gt + 1..];
+            let child_close = format!("</{key}>");
+            let child_close_at = child_after_open
+                .find(&child_close)
+                .ok_or_else(|| format!("unterminated <{key}> parameter inside <{name}>"))?;
+            let raw_value = strip_parameter_wrapper(&child_after_open[..child_close_at]);
+            let decoded = decode_xml_parameter(raw_value);
+            let coerced = coerce_embedded_parameter(tool_defs, &name, &key, &decoded)?;
+            args.insert(key, coerced);
+            body = child_after_open[child_close_at + child_close.len()..].trim_start();
+        }
+        calls.push((name, Value::Object(args).to_string()));
+        rest = after_open[close_at + close.len()..].trim_start();
+    }
+    if calls.is_empty() {
+        return Err("no embedded tool calls found".into());
+    }
+    Ok(calls)
+}
+
+/// Parse `<invoke name="tool"><parameter name="key">value</parameter></invoke>`
+/// blocks (also inside `<function_calls>…</function_calls>`), which some Qwen4
+/// checkpoints emit as plain content when native tools are unavailable.
+fn parse_invoke_embedded_calls(
+    raw: &str,
+    tool_defs: &[Value],
+) -> Result<Vec<(String, String)>, String> {
+    let mut calls = Vec::new();
+    let mut rest = raw.trim_start();
+    if let Some(after) = rest.strip_prefix(EMBEDDED_FUNCTION_CALLS_OPEN) {
+        rest = after.trim_start();
+    }
+    while !rest.is_empty() {
+        if let Some(after) = rest.strip_prefix(EMBEDDED_FUNCTION_CALLS_CLOSE) {
+            rest = after.trim_start();
+            continue;
+        }
+        if !rest.starts_with(EMBEDDED_INVOKE_OPEN) {
+            if calls.is_empty() {
+                return Err("expected <invoke name=…>".into());
+            }
+            // Anything after the last invoke (for example hallucinated command
+            // output) is not part of the call.
+            break;
+        }
+        let after_prefix = &rest[EMBEDDED_INVOKE_OPEN.len()..];
+        let gt = after_prefix
+            .find('>')
+            .ok_or_else(|| "unterminated embedded <invoke>".to_string())?;
+        let attrs = &after_prefix[..gt];
+        let name = extract_xml_attr(attrs, "name")
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "embedded <invoke> has no name".to_string())?;
+        if attrs.trim_end().ends_with('/') {
+            calls.push((name, "{}".to_string()));
+            rest = after_prefix[gt + 1..].trim_start();
+            continue;
+        }
+        let after_open = &after_prefix[gt + 1..];
+        let close_invoke = after_open
+            .find(EMBEDDED_INVOKE_CLOSE)
+            .ok_or_else(|| format!("unterminated embedded invoke {name}"))?;
+        let mut body = after_open[..close_invoke].trim();
+        let mut args = serde_json::Map::new();
+        while !body.is_empty() {
+            let after_param = body
+                .strip_prefix("<parameter")
+                .ok_or_else(|| format!("unexpected text inside embedded invoke {name}"))?;
+            let pgt = after_param
+                .find('>')
+                .ok_or_else(|| format!("unterminated parameter in embedded invoke {name}"))?;
+            let param_attrs = &after_param[..pgt];
+            let key = extract_xml_attr(param_attrs, "name")
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| format!("embedded invoke {name} has a parameter without a name"))?;
+            if param_attrs.trim_end().ends_with('/') {
+                args.insert(key, Value::String(String::new()));
+                body = after_param[pgt + 1..].trim_start();
+                continue;
+            }
+            let after_ptag = &after_param[pgt + 1..];
+            let close_param = after_ptag
+                .find("</parameter>")
+                .ok_or_else(|| format!("unterminated parameter {key} in embedded invoke {name}"))?;
+            let raw_value = strip_parameter_wrapper(&after_ptag[..close_param]);
+            let decoded = decode_xml_parameter(raw_value);
+            let value = coerce_embedded_parameter(tool_defs, &name, &key, &decoded)?;
+            args.insert(key, value);
+            body = after_ptag[close_param + "</parameter>".len()..].trim_start();
+        }
+        calls.push((name, Value::Object(args).to_string()));
+        rest = after_open[close_invoke + EMBEDDED_INVOKE_CLOSE.len()..].trim_start();
+    }
+    if calls.is_empty() {
+        return Err("no embedded tool calls found".into());
     }
     Ok(calls)
 }
@@ -1338,15 +1924,23 @@ fn parse_json_embedded_calls(v: &Value) -> Result<Vec<(String, String)>, String>
             let args = match raw_args {
                 None | Some(Value::Null) => "{}".to_string(),
                 Some(Value::String(s)) => {
-                    let parsed: Value = serde_json::from_str(if s.trim().is_empty() { "{}" } else { s })
-                        .map_err(|e| format!("embedded tool {name} arguments are not valid JSON: {e}"))?;
+                    let parsed: Value =
+                        serde_json::from_str(if s.trim().is_empty() { "{}" } else { s }).map_err(
+                            |e| format!("embedded tool {name} arguments are not valid JSON: {e}"),
+                        )?;
                     if !parsed.is_object() {
-                        return Err(format!("embedded tool {name} arguments must be a JSON object"));
+                        return Err(format!(
+                            "embedded tool {name} arguments must be a JSON object"
+                        ));
                     }
                     parsed.to_string()
                 }
                 Some(other) if other.is_object() => other.to_string(),
-                Some(_) => return Err(format!("embedded tool {name} arguments must be a JSON object")),
+                Some(_) => {
+                    return Err(format!(
+                        "embedded tool {name} arguments must be a JSON object"
+                    ));
+                }
             };
             Ok(vec![(name.to_string(), args)])
         }
@@ -1360,6 +1954,15 @@ fn parse_embedded_tool_calls(
     raw: &str,
     tool_defs: &[Value],
 ) -> Result<Vec<(String, String)>, String> {
+    let trimmed_raw = raw.trim_start();
+    if trimmed_raw.starts_with(EMBEDDED_INVOKE_OPEN)
+        || trimmed_raw.starts_with(EMBEDDED_FUNCTION_CALLS_OPEN)
+    {
+        return parse_invoke_embedded_calls(trimmed_raw, tool_defs);
+    }
+    if starts_known_tool_tag(trimmed_raw, &tool_tag_names(tool_defs)) {
+        return parse_named_tag_embedded_calls(trimmed_raw, tool_defs);
+    }
     let mut calls = Vec::new();
     let mut rest = raw.trim_start();
     while !rest.is_empty() {
@@ -1380,6 +1983,12 @@ fn parse_embedded_tool_calls(
             let value: Value = serde_json::from_str(inner)
                 .map_err(|e| format!("invalid JSON in embedded tool call: {e}"))?;
             parse_json_embedded_calls(&value)?
+        } else if inner.starts_with(EMBEDDED_INVOKE_OPEN)
+            || inner.starts_with(EMBEDDED_FUNCTION_CALLS_OPEN)
+        {
+            parse_invoke_embedded_calls(inner, tool_defs)?
+        } else if starts_known_tool_tag(inner, &tool_tag_names(tool_defs)) {
+            parse_named_tag_embedded_calls(inner, tool_defs)?
         } else {
             parse_xml_embedded_calls(inner, tool_defs)?
         };
@@ -1390,6 +1999,39 @@ fn parse_embedded_tool_calls(
         return Err("no embedded tool calls found".into());
     }
     Ok(calls)
+}
+
+/// Text manifest for providers whose local wrapper drops the OpenAI `tools`
+/// array before the model sees it. Kept in the static system prompt so it
+/// stays part of the durable cache prefix. Uses Qwen's native
+/// `<tool_call><function=…><parameter=…>` form, which the harness parses back
+/// into the same native tool-call pipeline as every other provider.
+fn inline_tool_manifest(tool_defs: &[Value]) -> String {
+    let mut out = String::from(
+        "\n\n# Tool calling\n\
+The local inference gateway in front of you does not pass native function definitions to the model. \
+You still have real tools. To call one, emit a complete tool-call block as plain text (never inside a Markdown code fence) in this exact form:\n\
+<tool_call>\n\
+<function=TOOL_NAME>\n\
+<parameter=PARAMETER_NAME>\n\
+value\n\
+</parameter>\n\
+</function>\n\
+</tool_call>\n\
+Use the exact tool names and parameter names from the definitions below; every required parameter must be present. \
+Emit one block per call, or several consecutive blocks for a batch. After the blocks are executed, the harness sends you a tool result message; only then report the real result. \
+Never invent tool output and never claim a tool ran if you did not emit a call.\n\n\
+Available tools (one JSON definition per line):\n",
+    );
+    for tool in tool_defs {
+        if let Some(function) = tool.pointer("/function").or_else(|| tool.get("function")) {
+            if let Ok(line) = serde_json::to_string(function) {
+                out.push_str(&line);
+                out.push('\n');
+            }
+        }
+    }
+    out
 }
 
 pub fn run_turn_with_metrics(req: RunRequest, on_event: impl FnMut(StreamEvent)) -> TurnMetrics {
@@ -1441,7 +2083,8 @@ fn run_turn_inner(req: RunRequest, mut on_event: impl FnMut(StreamEvent)) -> Tur
     }
     let base_tool_count = tool_defs.len();
 
-    let context_window = compaction::resolve_context_window(&req.provider, &req.model_id, is_builtin);
+    let context_window =
+        compaction::resolve_context_window(&req.provider, &req.model_id, is_builtin);
     let trigger_at = compaction::trigger_tokens(context_window);
     let keep_recent = compaction::keep_recent_tokens(context_window);
     let summary_tokens = compaction::summary_request_tokens(context_window);
@@ -1453,7 +2096,14 @@ fn run_turn_inner(req: RunRequest, mut on_event: impl FnMut(StreamEvent)) -> Tur
     // Static system prompt first, then volatile environment/skills as a user
     // role snapshot. Nothing in the system prompt changes per step, project,
     // day, or skill installation, so it is a durable cache prefix.
-    let system_prompt = build_system_prompt(&[], &req.project_dir);
+    let mut system_prompt = build_system_prompt(&[], &req.project_dir);
+    if req.provider.inline_tools {
+        // Native tool definitions are still sent for gateways that understand
+        // them; this text manifest is the fallback for wrappers that drop them.
+        let mut manifest_defs = tool_defs.clone();
+        manifest_defs.extend(mcp_manager.tool_definitions());
+        system_prompt.push_str(&inline_tool_manifest(&manifest_defs));
+    }
     let mut runtime_snapshot = runtime_context_for(&skill_manager.active(), &req.project_dir);
     let mut messages = vec![json!({ "role": "system", "content": system_prompt })];
     messages.push(json!({ "role": "user", "content": runtime_snapshot.clone() }));
@@ -1469,9 +2119,10 @@ fn run_turn_inner(req: RunRequest, mut on_event: impl FnMut(StreamEvent)) -> Tur
         // only that trailing new user message so the request is a strict prefix
         // extension of the previous turn.
         if let Some(last_user) = req.history.iter().rev().find(|m| m.role == "user")
-            && let Some(user_api) = build_history_messages(std::slice::from_ref(last_user), &modalities)
-                .into_iter()
-                .next()
+            && let Some(user_api) =
+                build_history_messages(std::slice::from_ref(last_user), &modalities)
+                    .into_iter()
+                    .next()
         {
             let already_last = messages.last().is_some_and(|m| {
                 m.get("role").and_then(Value::as_str) == Some("user")
@@ -1495,7 +2146,10 @@ fn run_turn_inner(req: RunRequest, mut on_event: impl FnMut(StreamEvent)) -> Tur
         messages.extend(build_history_messages(&req.history, &modalities));
     }
 
-    let endpoint = format!("{}/chat/completions", req.provider.base_url.trim_end_matches('/'));
+    let endpoint = format!(
+        "{}/chat/completions",
+        req.provider.base_url.trim_end_matches('/')
+    );
     let agent = ureq::AgentBuilder::new()
         .timeout_connect(Duration::from_secs(30))
         // Idle read timeout: a provider that stops streaming entirely no longer
@@ -1511,6 +2165,7 @@ fn run_turn_inner(req: RunRequest, mut on_event: impl FnMut(StreamEvent)) -> Tur
         prompt_cache_key: !is_builtin && !req.thread_id.is_empty(),
         cache_prompt: is_builtin || local_endpoint,
         local_chat_template: is_builtin || local_endpoint,
+        top_level_enable_thinking: !is_builtin && local_endpoint,
         omit_reasoning: false,
         field_switches: 0,
     };
@@ -1529,6 +2184,7 @@ fn run_turn_inner(req: RunRequest, mut on_event: impl FnMut(StreamEvent)) -> Tur
     let mut usage_anchor: Option<UsageAnchor> = None;
     let mut next_compact_retry = 0u64;
     let mut pending_force_compact: Option<String> = None;
+    let mut last_lifecycle_attempt: Option<Instant> = None;
 
     on_event(StreamEvent::Status("Thinking…".into()));
 
@@ -1544,16 +2200,13 @@ fn run_turn_inner(req: RunRequest, mut on_event: impl FnMut(StreamEvent)) -> Tur
         // rebuilt in canonical order; the built-in prefix stays byte-identical.
         tool_defs.truncate(base_tool_count);
         tool_defs.extend(mcp_manager.tool_definitions());
+        let tool_names = tool_tag_names(&tool_defs);
         let fresh_runtime = runtime_context_for(&skill_manager.active(), &req.project_dir);
         if step > 0 && fresh_runtime != runtime_snapshot {
             // Skill installs/edits and a date rollover append an update at the
             // tail instead of rewriting the earlier snapshot. Existing prefix
             // tokens remain reusable and the newest values supersede old ones.
-            let update = fresh_runtime.replacen(
-                RUNTIME_CONTEXT_MARKER,
-                RUNTIME_UPDATE_MARKER,
-                1,
-            );
+            let update = fresh_runtime.replacen(RUNTIME_CONTEXT_MARKER, RUNTIME_UPDATE_MARKER, 1);
             messages.push(json!({ "role": "user", "content": update }));
             runtime_snapshot = fresh_runtime;
         }
@@ -1561,18 +2214,24 @@ fn run_turn_inner(req: RunRequest, mut on_event: impl FnMut(StreamEvent)) -> Tur
         let current_tokens = match usage_anchor {
             Some(anchor) if anchor.message_count <= messages.len() => anchor
                 .total_tokens
-                .saturating_add(compaction::estimate_messages_tokens(&messages[anchor.message_count..])),
+                .saturating_add(compaction::estimate_messages_tokens(
+                    &messages[anchor.message_count..],
+                )),
             _ => compaction::estimate_request_tokens(&messages, &tool_defs),
         };
         let force_compact = pending_force_compact.is_some();
         if force_compact || (current_tokens >= trigger_at && current_tokens >= next_compact_retry) {
             let keep_budget = if force_compact { 0 } else { keep_recent };
-            let conv_start = if messages.get(2).is_some_and(compaction::is_checkpoint_message) {
+            let conv_start = if messages
+                .get(2)
+                .is_some_and(compaction::is_checkpoint_message)
+            {
                 3
             } else {
                 2
             };
-            let retain_from = compaction::choose_retain_start_from(&messages, conv_start, keep_budget);
+            let retain_from =
+                compaction::choose_retain_start_from(&messages, conv_start, keep_budget);
             if retain_from > conv_start {
                 on_event(StreamEvent::Status("Compacting context…".into()));
                 let older = &messages[conv_start..retain_from];
@@ -1624,7 +2283,9 @@ fn run_turn_inner(req: RunRequest, mut on_event: impl FnMut(StreamEvent)) -> Tur
                     };
                     match warm_result {
                         Ok(out) => Ok(out),
-                        Err(err) if err == "cancelled" || req.cancel.load(Ordering::SeqCst) => Err(err),
+                        Err(err) if err == "cancelled" || req.cancel.load(Ordering::SeqCst) => {
+                            Err(err)
+                        }
                         Err(warm_err) => {
                             // Isolated fallback (Pi-style): smaller summarizer
                             // prompt, thinking omitted, every tool result/argument
@@ -1634,7 +2295,8 @@ fn run_turn_inner(req: RunRequest, mut on_event: impl FnMut(StreamEvent)) -> Tur
                             let bounded = compaction::render_transcript_bounded(
                                 older,
                                 2000,
-                                ((context_window as usize).saturating_mul(3)).clamp(24_000, 600_000),
+                                ((context_window as usize).saturating_mul(3))
+                                    .clamp(24_000, 600_000),
                             );
                             compaction::request_checkpoint(compaction::CheckpointCall {
                                 agent: &agent,
@@ -1651,7 +2313,9 @@ fn run_turn_inner(req: RunRequest, mut on_event: impl FnMut(StreamEvent)) -> Tur
                                 budget_tokens: summary_tokens,
                                 cancel: &req.cancel,
                             })
-                            .map_err(|iso_err| format!("warm prefix: {warm_err}; isolated retry: {iso_err}"))
+                            .map_err(|iso_err| {
+                                format!("warm prefix: {warm_err}; isolated retry: {iso_err}")
+                            })
                         }
                     }
                 };
@@ -1664,7 +2328,8 @@ fn run_turn_inner(req: RunRequest, mut on_event: impl FnMut(StreamEvent)) -> Tur
                         };
                         metrics.record_aux_usage(&aux);
                         metrics.compaction_warm_prefix = outcome.warm_prefix;
-                        let archive = compaction::archive_messages(older, context_summary.as_deref());
+                        let archive =
+                            compaction::archive_messages(older, context_summary.as_deref());
                         let full_summary = compaction::attach_archive_footers(
                             &outcome.summary,
                             context_summary.as_deref(),
@@ -1751,7 +2416,7 @@ fn run_turn_inner(req: RunRequest, mut on_event: impl FnMut(StreamEvent)) -> Tur
                     let raw = response.into_string().unwrap_or_default();
                     let detail = extract_http_error_detail(&raw);
                     let lower = detail.to_ascii_lowercase();
-                    let rendered = if detail.is_empty() {
+                    let mut rendered = if detail.is_empty() {
                         format!("request failed: HTTP {code}")
                     } else {
                         format!("request failed: HTTP {code}: {detail}")
@@ -1770,6 +2435,24 @@ fn run_turn_inner(req: RunRequest, mut on_event: impl FnMut(StreamEvent)) -> Tur
                                 .is_some();
                         if adapt_request_tuning(&mut tuning, &lower, reasoning_sent) {
                             continue;
+                        }
+                    }
+                    // A managed local provider can have its model unloaded or
+                    // its engine process die between steps. Load it again and
+                    // continue instead of surfacing a dead-end error.
+                    if lower.contains("no model loaded")
+                        && metrics.model_reloads < 3
+                        && let Some(lc) = req.provider.lifecycle.as_ref().filter(|lc| lc.auto_start)
+                    {
+                        metrics.model_reloads += 1;
+                        on_event(StreamEvent::Status(
+                            "Model unloaded — reloading provider…".into(),
+                        ));
+                        match lifecycle::ensure_started_and_loaded(lc) {
+                            Ok(()) => continue,
+                            Err(reload_err) => {
+                                rendered = format!("{rendered} (reload failed: {reload_err})");
+                            }
                         }
                     }
                     if is_transient_status(code) {
@@ -1795,6 +2478,17 @@ fn run_turn_inner(req: RunRequest, mut on_event: impl FnMut(StreamEvent)) -> Tur
                 }
                 Err(e) => {
                     metrics.http_retries += 1;
+                    if let Some(lc) = req.provider.lifecycle.as_ref().filter(|lc| lc.auto_start)
+                        && last_lifecycle_attempt
+                            .is_none_or(|at| at.elapsed() >= Duration::from_secs(10))
+                    {
+                        last_lifecycle_attempt = Some(Instant::now());
+                        if let Err(start_err) = lifecycle::ensure_started_and_loaded(lc) {
+                            on_event(StreamEvent::Status(format!(
+                                "Provider start/load failed: {start_err}"
+                            )));
+                        }
+                    }
                     let delay = retry_delay(metrics.http_retries, None);
                     on_event(StreamEvent::Status(format!(
                         "Connection problem ({e}) — retrying in {}s…",
@@ -1815,8 +2509,9 @@ fn run_turn_inner(req: RunRequest, mut on_event: impl FnMut(StreamEvent)) -> Tur
         let mut explicit_stream_error: Option<String> = None;
         let mut read_error: Option<String> = None;
         let mut protocol_error: Option<String> = None;
-        let mut need_step_sep =
-            emitted_content_before_tool && final_content_so_far.is_empty();
+        let mut degenerate_loop: Option<&'static str> = None;
+        let mut last_repetition_check = 0usize;
+        let mut need_step_sep = emitted_content_before_tool && final_content_so_far.is_empty();
         let mut separator_emitted = 0usize;
         let mut sse_mode: Option<bool> = None;
         let mut json_buf = String::new();
@@ -1880,14 +2575,32 @@ fn run_turn_inner(req: RunRequest, mut on_event: impl FnMut(StreamEvent)) -> Tur
                         &mut emitted_content_bytes,
                         &mut need_step_sep,
                         &mut separator_emitted,
+                        &tool_names,
                         &mut on_event,
                     );
+                }
+                let streamed_len = accum.reasoning.len() + accum.content.len();
+                if streamed_len >= last_repetition_check + 256 {
+                    last_repetition_check = streamed_len;
+                    if looks_degenerate_repetition(&accum.reasoning) {
+                        degenerate_loop = Some("reasoning");
+                    } else if looks_degenerate_repetition(&accum.content) {
+                        degenerate_loop = Some("content");
+                    }
+                    if degenerate_loop.is_some() {
+                        break;
+                    }
                 }
             } else if !trimmed.is_empty() {
                 // Complete JSON body (possibly pretty-printed across lines).
                 json_buf.push_str(&line);
                 json_buf.push('\n');
             }
+        }
+        if degenerate_loop.is_some() {
+            // Drop the response handle first so the local engine sees the
+            // disconnect and cancels the wasted generation immediately.
+            drop(lines);
         }
         if sse_mode == Some(false) {
             let raw = json_buf.trim();
@@ -1915,6 +2628,7 @@ fn run_turn_inner(req: RunRequest, mut on_event: impl FnMut(StreamEvent)) -> Tur
                             &mut emitted_content_bytes,
                             &mut need_step_sep,
                             &mut separator_emitted,
+                            &tool_names,
                             &mut on_event,
                         );
                     }
@@ -1927,6 +2641,28 @@ fn run_turn_inner(req: RunRequest, mut on_event: impl FnMut(StreamEvent)) -> Tur
             }
         }
         if let Some(err) = explicit_stream_error {
+            // A managed local backend can unload/crash between tool steps. Its
+            // streamed form reports this inside an HTTP-200 diagnostic chunk.
+            // Reload the model and retry the same request instead of ending
+            // the turn on a recoverable backend state.
+            if err.to_ascii_lowercase().contains("no model loaded")
+                && metrics.model_reloads < 3
+                && let Some(lc) = req.provider.lifecycle.as_ref().filter(|lc| lc.auto_start)
+            {
+                metrics.model_reloads += 1;
+                on_event(StreamEvent::Status(
+                    "Model unloaded — reloading provider…".into(),
+                ));
+                match lifecycle::ensure_started_and_loaded(lc) {
+                    Ok(()) => continue 'turn,
+                    Err(reload_err) => {
+                        let msg = format!("provider error: {err} (reload failed: {reload_err})");
+                        metrics.error = Some(msg.clone());
+                        on_event(StreamEvent::Error(msg));
+                        return metrics;
+                    }
+                }
+            }
             let msg = format!("provider error: {err}");
             metrics.error = Some(msg.clone());
             on_event(StreamEvent::Error(msg));
@@ -1940,7 +2676,7 @@ fn run_turn_inner(req: RunRequest, mut on_event: impl FnMut(StreamEvent)) -> Tur
         // Flush prose held back only because its final characters could have
         // been the prefix of a raw <tool_call> marker.
         if accum.emitted_visible_step_bytes < accum.content.len()
-            && find_raw_tool_marker(&accum.content).is_none()
+            && find_raw_tool_marker_for(&accum.content, &tool_names).is_none()
         {
             let display = accum.content[accum.emitted_visible_step_bytes..].to_string();
             accum.emitted_visible_step_bytes = accum.content.len();
@@ -1971,7 +2707,7 @@ fn run_turn_inner(req: RunRequest, mut on_event: impl FnMut(StreamEvent)) -> Tur
         // Recognize raw Qwen-style embedded tool markup returned as content by
         // providers that ignore native tools. The streaming filter above keeps
         // control markup out of the chat UI.
-        let raw_marker_pos = find_raw_tool_marker(&assistant_content);
+        let raw_marker_pos = find_raw_tool_marker_for(&assistant_content, &tool_names);
         let mut embedded_raw_calls = false;
         let mut raw_tool_malformed = false;
         if pending_calls.is_empty()
@@ -1999,7 +2735,10 @@ fn run_turn_inner(req: RunRequest, mut on_event: impl FnMut(StreamEvent)) -> Tur
             .unwrap_or_default();
         // Terminal refusals/errors are never retried or nudged. Without this
         // guard a content_filter could loop as if it were truncation.
-        if matches!(finish_lower.as_str(), "content_filter" | "refusal" | "error" | "safety") {
+        if matches!(
+            finish_lower.as_str(),
+            "content_filter" | "refusal" | "error" | "safety"
+        ) {
             let msg = format!("model stopped without answering (finish_reason: {finish_lower})");
             metrics.error = Some(msg.clone());
             on_event(StreamEvent::Error(msg));
@@ -2060,8 +2799,7 @@ fn run_turn_inner(req: RunRequest, mut on_event: impl FnMut(StreamEvent)) -> Tur
             // arrives. Only the final reply is persisted for the turn. This
             // also covers all partial final segments of a resumed reply.
             on_event(StreamEvent::FinalizeAssistantReply {
-                obsolete_prefix_bytes: interim_content_bytes
-                    .saturating_add(leading_separator),
+                obsolete_prefix_bytes: interim_content_bytes.saturating_add(leading_separator),
             });
             if sidecar_enabled {
                 // Persist the final answer so the next turn extends this exact
@@ -2073,11 +2811,48 @@ fn run_turn_inner(req: RunRequest, mut on_event: impl FnMut(StreamEvent)) -> Tur
             return metrics;
         }
 
-        let can_execute_calls = !pending_calls.is_empty()
-            && complete
-            && !limit_reached
-            && !raw_tool_malformed;
+        let can_execute_calls =
+            !pending_calls.is_empty() && complete && !limit_reached && !raw_tool_malformed;
         if !can_execute_calls {
+            if let Some(kind) = degenerate_loop {
+                // The stream was cut off on purpose after the model collapsed
+                // into repeating a handful of phrases. None of that loop is
+                // useful context, so discard it and retry with hidden thinking
+                // turned down instead of waiting out the full output budget.
+                if metrics.loop_recoveries >= 3 {
+                    let msg = format!(
+                        "model kept repeating itself in {kind} even after thinking was turned down; no answer was produced"
+                    );
+                    metrics.error = Some(msg.clone());
+                    on_event(StreamEvent::Error(msg));
+                    return metrics;
+                }
+                metrics.loop_recoveries += 1;
+                if !emitted_visible_text.trim().is_empty() {
+                    emitted_content_before_tool = true;
+                    interim_content_bytes = emitted_content_bytes;
+                }
+                final_content_so_far.clear();
+                final_leading_separator_bytes = 0;
+                downgrade_reasoning = true;
+                on_event(StreamEvent::Status(format!(
+                    "Repetition loop detected in {kind} — retrying with thinking turned down…"
+                )));
+                messages.push(json!({
+                    "role": "assistant",
+                    "content": "[My previous attempt got stuck repeating itself instead of answering; that output was stopped and discarded.]"
+                }));
+                messages.push(json!({
+                    "role": "user",
+                    "content": "Your previous attempt got stuck in a repetition loop and was stopped. Do not repeat phrases or self-talk. Make the next complete tool call directly, or give the user the final answer now."
+                }));
+                if sleep_unless_cancelled(Duration::from_millis(150), &req.cancel) {
+                    on_event(StreamEvent::Done);
+                    return metrics;
+                }
+                step += 1;
+                continue 'turn;
+            }
             let interrupted = !complete && !limit_reached;
             let no_output = assistant_content.trim().is_empty()
                 && assistant_reasoning.trim().is_empty()
@@ -2156,13 +2931,16 @@ fn run_turn_inner(req: RunRequest, mut on_event: impl FnMut(StreamEvent)) -> Tur
             } else if limit_reached && had_reasoning {
                 "[My previous attempt hit the output token limit while thinking and was cut off before producing an answer.]".to_string()
             } else if limit_reached {
-                "[My previous attempt hit the output token limit before producing an answer.]".to_string()
+                "[My previous attempt hit the output token limit before producing an answer.]"
+                    .to_string()
             } else if had_reasoning {
-                "[My previous attempt ended after thinking without producing a final answer.]".to_string()
+                "[My previous attempt ended after thinking without producing a final answer.]"
+                    .to_string()
             } else if interrupted {
                 "[My previous attempt was interrupted before producing an answer.]".to_string()
             } else {
-                "[My previous response ended without producing any content or an answer.]".to_string()
+                "[My previous response ended without producing any content or an answer.]"
+                    .to_string()
             };
             let mut recovery_msg = json!({
                 "role": "assistant",
@@ -2202,13 +2980,15 @@ fn run_turn_inner(req: RunRequest, mut on_event: impl FnMut(StreamEvent)) -> Tur
             // account for the resumed context.
             usage_anchor = prompt_usage.map(|prompt| {
                 let total_tokens = if let Some(completion) = completion_usage {
-                    prompt
-                        .saturating_add(completion)
-                        .saturating_add(compaction::estimate_messages_tokens(
+                    prompt.saturating_add(completion).saturating_add(
+                        compaction::estimate_messages_tokens(
                             &messages[request_len.saturating_add(1)..],
-                        ))
+                        ),
+                    )
                 } else {
-                    prompt.saturating_add(compaction::estimate_messages_tokens(&messages[request_len..]))
+                    prompt.saturating_add(compaction::estimate_messages_tokens(
+                        &messages[request_len..],
+                    ))
                 };
                 UsageAnchor {
                     message_count: messages.len(),
@@ -2334,13 +3114,15 @@ fn run_turn_inner(req: RunRequest, mut on_event: impl FnMut(StreamEvent)) -> Tur
         // Provider-reported usage is the authoritative context measurement.
         usage_anchor = prompt_usage.map(|prompt| {
             let total_tokens = if let Some(completion) = completion_usage {
-                prompt
-                    .saturating_add(completion)
-                    .saturating_add(compaction::estimate_messages_tokens(
+                prompt.saturating_add(completion).saturating_add(
+                    compaction::estimate_messages_tokens(
                         &messages[request_len.saturating_add(1)..],
-                    ))
+                    ),
+                )
             } else {
-                prompt.saturating_add(compaction::estimate_messages_tokens(&messages[request_len..]))
+                prompt.saturating_add(compaction::estimate_messages_tokens(
+                    &messages[request_len..],
+                ))
             };
             UsageAnchor {
                 message_count: messages.len(),
@@ -2359,12 +3141,11 @@ pub fn fetch_models(provider: &ProviderConfig) -> Result<Vec<ModelSpec>, String>
         .build();
     let mut http = agent.get(&endpoint).set("Accept", "application/json");
     if let Some(key) = provider.api_key.as_deref()
-        && !key.trim().is_empty() {
-            http = http.set("Authorization", &format!("Bearer {}", key.trim()));
-        }
-    let resp = http
-        .call()
-        .map_err(|e| format!("GET {endpoint}: {e}"))?;
+        && !key.trim().is_empty()
+    {
+        http = http.set("Authorization", &format!("Bearer {}", key.trim()));
+    }
+    let resp = http.call().map_err(|e| format!("GET {endpoint}: {e}"))?;
     let json: Value = resp
         .into_json()
         .map_err(|e| format!("invalid /models JSON: {e}"))?;
@@ -2419,7 +3200,9 @@ mod tests {
 
     fn mock_read_http(stream: &mut std::net::TcpStream) -> (String, Value) {
         use std::io::Read;
-        stream.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(15)))
+            .unwrap();
         let mut data = Vec::new();
         let mut buf = [0u8; 8192];
         loop {
@@ -2485,6 +3268,7 @@ mod tests {
                 max_output_tokens: Some(8_192),
             }],
             lifecycle: None,
+            inline_tools: false,
         };
         RunRequest {
             thread_id: String::new(),
@@ -2558,15 +3342,30 @@ mod tests {
     #[test]
     fn parse_sse_chunk_recognizes_reasoning_aliases_errors_and_null_error() {
         for (payload, expected) in [
-            (r#"{"choices":[{"delta":{"reasoning":"I am thinking"}}]}"#, "I am thinking"),
-            (r#"{"choices":[{"delta":{"thinking":"Let me check"}}]}"#, "Let me check"),
-            (r#"{"choices":[{"delta":{"reasoning_details":[{"text":"First."},{"text":" Second."}]}}]}"#, "First. Second."),
+            (
+                r#"{"choices":[{"delta":{"reasoning":"I am thinking"}}]}"#,
+                "I am thinking",
+            ),
+            (
+                r#"{"choices":[{"delta":{"thinking":"Let me check"}}]}"#,
+                "Let me check",
+            ),
+            (
+                r#"{"choices":[{"delta":{"reasoning_details":[{"text":"First."},{"text":" Second."}]}}]}"#,
+                "First. Second.",
+            ),
         ] {
             let parsed = parse_sse_chunk(payload).unwrap();
-            assert_eq!(parsed.reasoning_delta.as_deref(), Some(expected), "{payload}");
+            assert_eq!(
+                parsed.reasoning_delta.as_deref(),
+                Some(expected),
+                "{payload}"
+            );
             assert!(parsed.stream_error.is_none());
         }
-        let err = parse_sse_chunk(r#"{"error":{"message":"Upstream overloaded","type":"server_error"}}"#).unwrap();
+        let err =
+            parse_sse_chunk(r#"{"error":{"message":"Upstream overloaded","type":"server_error"}}"#)
+                .unwrap();
         assert_eq!(err.stream_error.as_deref(), Some("Upstream overloaded"));
         let string_err = parse_sse_chunk(r#"{"error":"bad gateway"}"#).unwrap();
         assert_eq!(string_err.stream_error.as_deref(), Some("bad gateway"));
@@ -2575,9 +3374,16 @@ mod tests {
         )
         .unwrap();
         let backend_msg = backend_err.stream_error.as_deref().unwrap();
-        assert!(backend_msg.contains("write GEN: The pipe is being closed"), "{backend_msg}");
-        assert!(backend_msg.contains("restart the provider server"), "{backend_msg}");
-        let ok_with_null = parse_sse_chunk(r#"{"error":null,"choices":[{"delta":{"content":"Hi"}}]}"#).unwrap();
+        assert!(
+            backend_msg.contains("write GEN: The pipe is being closed"),
+            "{backend_msg}"
+        );
+        assert!(
+            backend_msg.contains("restart the provider server"),
+            "{backend_msg}"
+        );
+        let ok_with_null =
+            parse_sse_chunk(r#"{"error":null,"choices":[{"delta":{"content":"Hi"}}]}"#).unwrap();
         assert!(ok_with_null.stream_error.is_none());
         assert_eq!(ok_with_null.content_delta.as_deref(), Some("Hi"));
     }
@@ -2619,7 +3425,8 @@ line two
         assert_eq!(args["path"], "nested.txt");
         assert_eq!(args["content"], "line <one>\nline two");
 
-        let json_wrapper = r#"<tool_call>{"name":"read_file","arguments":{"path":"a.txt"}}</tool_call>"#;
+        let json_wrapper =
+            r#"<tool_call>{"name":"read_file","arguments":{"path":"a.txt"}}</tool_call>"#;
         let calls = parse_embedded_tool_calls(json_wrapper, &defs).unwrap();
         assert_eq!(calls[0].0, "read_file");
         let args: Value = serde_json::from_str(&calls[0].1).unwrap();
@@ -2631,7 +3438,13 @@ line two
         let args: Value = serde_json::from_str(&calls[0].1).unwrap();
         assert_eq!(args["path"], "b.txt");
 
-        assert!(parse_embedded_tool_calls("<tool_call><function=run_command><parameter=command>partial", &defs).is_err());
+        assert!(
+            parse_embedded_tool_calls(
+                "<tool_call><function=run_command><parameter=command>partial",
+                &defs
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -2645,7 +3458,11 @@ line two
         let raw = "Checking.\n\n<tool_call>\n<function=run_command>\n<parameter=command>echo hi</parameter>\n</function>\n</tool_call>";
         let mut streamed = String::new();
         let mut previous = 0usize;
-        for (i, _) in raw.char_indices().skip(1).chain(std::iter::once((raw.len(), '\0'))) {
+        for (i, _) in raw
+            .char_indices()
+            .skip(1)
+            .chain(std::iter::once((raw.len(), '\0')))
+        {
             let prefix = embedded_tool_visible_prefix_len(&raw[..i]);
             if prefix > previous {
                 streamed.push_str(&raw[previous..prefix]);
@@ -2660,7 +3477,8 @@ line two
 
     #[test]
     fn normalize_tool_call_fills_empty_id_and_args() {
-        let (id, name, args) = normalize_tool_call(3, 1, "".into(), "find_files".into(), "  ".into());
+        let (id, name, args) =
+            normalize_tool_call(3, 1, "".into(), "find_files".into(), "  ".into());
         assert_eq!(id, "call_3_1");
         assert_eq!(name, "find_files");
         assert_eq!(args, "{}");
@@ -2680,9 +3498,21 @@ line two
         let prepared = prepare_calls(
             0,
             vec![
-                ("id1".into(), "read_file".into(), r#"{"path":"a.txt"}"#.into()),
-                ("id2".into(), "read_file".into(), r#"{"path":"b.txt"}"#.into()),
-                ("id3".into(), "read_file".into(), r#"{"path":"a.txt"}"#.into()),
+                (
+                    "id1".into(),
+                    "read_file".into(),
+                    r#"{"path":"a.txt"}"#.into(),
+                ),
+                (
+                    "id2".into(),
+                    "read_file".into(),
+                    r#"{"path":"b.txt"}"#.into(),
+                ),
+                (
+                    "id3".into(),
+                    "read_file".into(),
+                    r#"{"path":"a.txt"}"#.into(),
+                ),
             ],
         );
         let cancel = AtomicBool::new(false);
@@ -2722,10 +3552,7 @@ line two
         let mut msg = user_msg("look");
         msg.attachments = vec![img.to_string_lossy().into_owned()];
 
-        let reason = validate_last_user_attachments(
-            &[msg.clone()],
-            &ModelModalities::text_only(),
-        );
+        let reason = validate_last_user_attachments(&[msg.clone()], &ModelModalities::text_only());
         assert!(reason.unwrap().contains("can't view images"));
 
         let image_model = ModelModalities {
@@ -2756,19 +3583,27 @@ line two
         let content = msgs[0]["content"].as_array().expect("multimodal array");
         assert_eq!(content[0]["type"], "text");
         assert_eq!(content[1]["type"], "image_url");
-        assert!(content[1]["image_url"]["url"]
-            .as_str()
-            .unwrap()
-            .starts_with("data:image/png;base64,"));
+        assert!(
+            content[1]["image_url"]["url"]
+                .as_str()
+                .unwrap()
+                .starts_with("data:image/png;base64,")
+        );
 
         // Video on an image-only model: no native part, frames-tool guidance.
         if media::ffmpeg_available() {
             let vid = dir.join("clip.mp4");
             let made = std::process::Command::new("ffmpeg")
                 .args([
-                    "-y", "-v", "error", "-f", "lavfi",
-                    "-i", "testsrc=duration=2:size=320x240:rate=10",
-                    "-pix_fmt", "yuv420p",
+                    "-y",
+                    "-v",
+                    "error",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "testsrc=duration=2:size=320x240:rate=10",
+                    "-pix_fmt",
+                    "yuv420p",
                 ])
                 .arg(&vid)
                 .status()
@@ -2795,9 +3630,10 @@ line two
                 vmsg2.attachments = vec![vid.to_string_lossy().into_owned()];
                 let msgs = build_history_messages(&[vmsg2], &video_model);
                 let content = msgs[0]["content"].as_array().expect("multimodal array");
-                assert!(content
-                    .iter()
-                    .any(|p| p["type"] == "video_url"), "got: {content:?}");
+                assert!(
+                    content.iter().any(|p| p["type"] == "video_url"),
+                    "got: {content:?}"
+                );
             }
         }
         let _ = fs::remove_dir_all(dir);
@@ -2860,7 +3696,11 @@ line two
                 m.later_cached_tokens as f64 / m.later_prompt_tokens as f64 * 100.0
             }
         );
-        println!("--- final_content ({} chars) ---\n{}", m.final_content.len(), m.final_content);
+        println!(
+            "--- final_content ({} chars) ---\n{}",
+            m.final_content.len(),
+            m.final_content
+        );
     }
 
     fn run_live(dir: &std::path::Path, history: Vec<StoredMessage>) -> TurnMetrics {
@@ -2927,7 +3767,9 @@ line two
 
         let t1 = run_live(
             &empty,
-            vec![user_msg("Pick a short memorable name for a fast CLI note app.")],
+            vec![user_msg(
+                "Pick a short memorable name for a fast CLI note app.",
+            )],
         );
         let t2 = run_live(
             &empty,
@@ -2949,11 +3791,22 @@ line two
         );
         println!(
             "\n=== 1D. 3-Turn Cache Check ===\nT1 prompt={} cached={}\nT2 prompt={} cached={} ({:.1}%)\nT3 prompt={} cached={} ({:.1}%)",
-            t1.first_step_prompt_tokens, t1.last_cached_tokens,
-            t2.first_step_prompt_tokens, t2.last_cached_tokens,
-            if t2.first_step_prompt_tokens > 0 { t2.last_cached_tokens as f64 / t2.first_step_prompt_tokens as f64 * 100.0 } else { 0.0 },
-            t3.first_step_prompt_tokens, t3.last_cached_tokens,
-            if t3.first_step_prompt_tokens > 0 { t3.last_cached_tokens as f64 / t3.first_step_prompt_tokens as f64 * 100.0 } else { 0.0 },
+            t1.first_step_prompt_tokens,
+            t1.last_cached_tokens,
+            t2.first_step_prompt_tokens,
+            t2.last_cached_tokens,
+            if t2.first_step_prompt_tokens > 0 {
+                t2.last_cached_tokens as f64 / t2.first_step_prompt_tokens as f64 * 100.0
+            } else {
+                0.0
+            },
+            t3.first_step_prompt_tokens,
+            t3.last_cached_tokens,
+            if t3.first_step_prompt_tokens > 0 {
+                t3.last_cached_tokens as f64 / t3.first_step_prompt_tokens as f64 * 100.0
+            } else {
+                0.0
+            },
         );
 
         // 2. SWE bug fix + natural auto-verification (prompt does NOT say "run tests")
@@ -3027,7 +3880,9 @@ line two
         println!(
             "stats.py exists={} len={}",
             scratch_dir.join("stats.py").exists(),
-            fs::read_to_string(scratch_dir.join("stats.py")).map(|s| s.len()).unwrap_or(0)
+            fs::read_to_string(scratch_dir.join("stats.py"))
+                .map(|s| s.len())
+                .unwrap_or(0)
         );
 
         // 4. Live web research
@@ -3059,7 +3914,9 @@ line two
         use std::net::{TcpListener, TcpStream};
 
         fn read_http(stream: &mut TcpStream) -> (String, Value) {
-            stream.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(15)))
+                .unwrap();
             let mut data = Vec::new();
             let mut buf = [0u8; 8192];
             loop {
@@ -3098,7 +3955,10 @@ line two
 
         let dir = std::env::temp_dir().join(format!(
             "bw_compact_e2e_{}",
-            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
         ));
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join("note.txt"), "NOTE_CONTENT_KEEP").unwrap();
@@ -3130,19 +3990,39 @@ line two
             // 2) Warm-prefix compaction: exact main prefix + one instruction.
             let (mut s2, _) = listener.accept().unwrap();
             let (h2, b2) = read_http(&mut s2);
-            assert!(h2.to_ascii_lowercase().contains("authorization: bearer mock-key"));
-            assert_eq!(b2["stream"], false, "second request was not compaction: {b2}");
-            assert_eq!(b2["max_tokens"], 3072, "summary cap = 1024 summary + 2048 thinking headroom");
-            assert_eq!(b2["tools"], prefix_tools, "tools must stay byte-identical for a cache hit");
+            assert!(
+                h2.to_ascii_lowercase()
+                    .contains("authorization: bearer mock-key")
+            );
+            assert_eq!(
+                b2["stream"], false,
+                "second request was not compaction: {b2}"
+            );
+            assert_eq!(
+                b2["max_tokens"], 3072,
+                "summary cap = 1024 summary + 2048 thinking headroom"
+            );
+            assert_eq!(
+                b2["tools"], prefix_tools,
+                "tools must stay byte-identical for a cache hit"
+            );
             assert_eq!(b2["cache_prompt"], true);
             let msgs2 = b2["messages"].as_array().unwrap();
             let main_prefix = prefix_messages.len() + 2; // assistant tool call + tool result
             assert_eq!(&msgs2[..prefix_messages.len()], prefix_messages.as_slice());
             let instruction = msgs2.last().unwrap()["content"].as_str().unwrap();
-            assert!(instruction.contains("CONTEXT CHECKPOINT COMPACTION"), "{instruction}");
+            assert!(
+                instruction.contains("CONTEXT CHECKPOINT COMPACTION"),
+                "{instruction}"
+            );
             assert_eq!(msgs2.len(), main_prefix + 1);
             let all = b2.to_string();
-            for marker in ["OLD_SETUP_MARKER", "OLD_ASSISTANT_MARKER", "CURRENT_TASK_MARKER", "NOTE_CONTENT_KEEP"] {
+            for marker in [
+                "OLD_SETUP_MARKER",
+                "OLD_ASSISTANT_MARKER",
+                "CURRENT_TASK_MARKER",
+                "NOTE_CONTENT_KEEP",
+            ] {
                 assert!(all.contains(marker), "compaction request missed {marker}");
             }
             let checkpoint = "# CHECKPOINT_MARKER\n- Preserved old task and constraints\n- Current file: note.txt";
@@ -3162,21 +4042,44 @@ line two
             let (_h3, b3) = read_http(&mut s3);
             assert_eq!(b3["stream"], true);
             let msgs = b3["messages"].as_array().unwrap();
-            assert_eq!(msgs[0]["content"], prefix_messages[0]["content"], "system prompt must not be rewritten");
-            assert_eq!(msgs[1]["content"], prefix_messages[1]["content"], "runtime snapshot stays stable");
+            assert_eq!(
+                msgs[0]["content"], prefix_messages[0]["content"],
+                "system prompt must not be rewritten"
+            );
+            assert_eq!(
+                msgs[1]["content"], prefix_messages[1]["content"],
+                "runtime snapshot stays stable"
+            );
             assert_eq!(msgs[2]["role"], "user");
             let checkpoint_msg = msgs[2]["content"].as_str().unwrap();
-            assert!(checkpoint_msg.contains("# CHECKPOINT_MARKER\n- Preserved old task and constraints"), "{checkpoint_msg}");
-            assert!(checkpoint_msg.contains("Full pre-compaction transcript archived at"), "{checkpoint_msg}");
-            assert_eq!(msgs.len(), 6, "system + runtime + checkpoint + current user + tool group: {msgs:?}");
-            assert_eq!(msgs[3]["content"], "CURRENT_TASK_MARKER: please read note.txt and report.");
+            assert!(
+                checkpoint_msg
+                    .contains("# CHECKPOINT_MARKER\n- Preserved old task and constraints"),
+                "{checkpoint_msg}"
+            );
+            assert!(
+                checkpoint_msg.contains("Full pre-compaction transcript archived at"),
+                "{checkpoint_msg}"
+            );
+            assert_eq!(
+                msgs.len(),
+                6,
+                "system + runtime + checkpoint + current user + tool group: {msgs:?}"
+            );
+            assert_eq!(
+                msgs[3]["content"],
+                "CURRENT_TASK_MARKER: please read note.txt and report."
+            );
             assert_eq!(msgs[4]["role"], "assistant");
             assert!(msgs[4]["tool_calls"].is_array());
             assert_eq!(msgs[5]["role"], "tool");
             assert_eq!(msgs[5]["content"], "1| NOTE_CONTENT_KEEP");
             let all3 = b3.to_string();
             for compacted_away in ["OLD_SETUP_MARKER", "OLD_ASSISTANT_MARKER"] {
-                assert!(!all3.contains(compacted_away), "{compacted_away} leaked past compaction");
+                assert!(
+                    !all3.contains(compacted_away),
+                    "{compacted_away} leaked past compaction"
+                );
             }
             let mut sse = String::new();
             for chunk in [
@@ -3205,10 +4108,17 @@ line two
                 max_output_tokens: Some(4_096),
             }],
             lifecycle: None,
+            inline_tools: false,
         };
         let history = vec![
-            user_msg(&format!("OLD_SETUP_MARKER: initial constraints and background. {}", "A".repeat(9000))),
-            asst_msg(&format!("OLD_ASSISTANT_MARKER: earlier analysis and findings. {}", "B".repeat(9000))),
+            user_msg(&format!(
+                "OLD_SETUP_MARKER: initial constraints and background. {}",
+                "A".repeat(9000)
+            )),
+            asst_msg(&format!(
+                "OLD_ASSISTANT_MARKER: earlier analysis and findings. {}",
+                "B".repeat(9000)
+            )),
             user_msg("CURRENT_TASK_MARKER: please read note.txt and report."),
         ];
         let req = RunRequest {
@@ -3240,7 +4150,10 @@ line two
         assert!(metrics.cache_measured);
         let hit = metrics.cache_hit_percent().unwrap();
         let expected_hit = 18_800.0 / 23_800.0 * 100.0;
-        assert!((hit - expected_hit).abs() < 0.001, "weighted turn cache hit should include the warm summary call, got {hit}");
+        assert!(
+            (hit - expected_hit).abs() < 0.001,
+            "weighted turn cache hit should include the warm summary call, got {hit}"
+        );
         let streamed_content: String = events
             .iter()
             .filter_map(|ev| match ev {
@@ -3248,11 +4161,16 @@ line two
                 _ => None,
             })
             .collect();
-        assert_eq!(streamed_content, format!("{interim_msg}\n\nCompleted after compaction"));
+        assert_eq!(
+            streamed_content,
+            format!("{interim_msg}\n\nCompleted after compaction")
+        );
         let obsolete = events
             .iter()
             .find_map(|ev| match ev {
-                StreamEvent::FinalizeAssistantReply { obsolete_prefix_bytes } => Some(*obsolete_prefix_bytes),
+                StreamEvent::FinalizeAssistantReply {
+                    obsolete_prefix_bytes,
+                } => Some(*obsolete_prefix_bytes),
                 _ => None,
             })
             .expect("FinalizeAssistantReply event");
@@ -3262,11 +4180,17 @@ line two
         let (summary, covered) = events
             .iter()
             .find_map(|ev| match ev {
-                StreamEvent::ContextCompacted { summary, covered_history: c } => Some((summary.clone(), *c)),
+                StreamEvent::ContextCompacted {
+                    summary,
+                    covered_history: c,
+                } => Some((summary.clone(), *c)),
                 _ => None,
             })
             .expect("ContextCompacted event");
-        assert_eq!(covered, 2, "the two older visible messages were compacted; current task stayed verbatim");
+        assert_eq!(
+            covered, 2,
+            "the two older visible messages were compacted; current task stayed verbatim"
+        );
         assert!(summary.starts_with("# CHECKPOINT_MARKER"));
         let footer = summary
             .lines()
@@ -3303,13 +4227,15 @@ line two
 
         let dir = std::env::temp_dir().join(format!(
             "bw_think_limit_e2e_{}",
-            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
         ));
         fs::create_dir_all(&dir).unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
-        let truncated_reasoning =
-            "I need to work through this carefully. Step one is to establish the constraints, and then ";
+        let truncated_reasoning = "I need to work through this carefully. Step one is to establish the constraints, and then ";
         let server = std::thread::spawn(move || {
             let (mut s1, _) = listener.accept().unwrap();
             let (_h1, b1) = mock_read_http(&mut s1);
@@ -3336,7 +4262,12 @@ line two
             (b1, b2)
         });
 
-        let req = mock_request(addr, &dir, Some("high"), vec![user_msg("Solve the puzzle.")]);
+        let req = mock_request(
+            addr,
+            &dir,
+            Some("high"),
+            vec![user_msg("Solve the puzzle.")],
+        );
         let mut events = Vec::new();
         let metrics = run_turn_with_metrics(req, |ev| events.push(ev));
         assert_eq!(metrics.error, None, "{events:?}");
@@ -3359,9 +4290,18 @@ line two
             })
             .collect();
         assert_eq!(content, "The final answer is 42.");
-        assert!(events.iter().any(|ev| matches!(ev, StreamEvent::Status(s) if s.contains("continuing"))));
+        assert!(
+            events
+                .iter()
+                .any(|ev| matches!(ev, StreamEvent::Status(s) if s.contains("continuing")))
+        );
         assert!(!events.iter().any(|ev| matches!(ev, StreamEvent::Error(_))));
-        assert!(events.iter().any(|ev| matches!(ev, StreamEvent::FinalizeAssistantReply { obsolete_prefix_bytes: 0 })));
+        assert!(events.iter().any(|ev| matches!(
+            ev,
+            StreamEvent::FinalizeAssistantReply {
+                obsolete_prefix_bytes: 0
+            }
+        )));
         assert!(events.iter().any(|ev| matches!(ev, StreamEvent::Done)));
 
         let (b1, b2) = server.join().unwrap();
@@ -3370,17 +4310,34 @@ line two
         // output budget on an answer rather than another truncated monologue.
         assert_eq!(b2["reasoning_effort"], "low");
         let msgs = b2["messages"].as_array().unwrap();
-        assert_eq!(msgs.len(), 5, "system + runtime + user + recovery assistant + continuation nudge: {msgs:?}");
+        assert_eq!(
+            msgs.len(),
+            5,
+            "system + runtime + user + recovery assistant + continuation nudge: {msgs:?}"
+        );
         assert_eq!(msgs[0]["role"], "system");
         assert_eq!(msgs[1]["role"], "user");
-        assert!(msgs[1]["content"].as_str().unwrap().contains(crate::skills::RUNTIME_CONTEXT_MARKER));
+        assert!(
+            msgs[1]["content"]
+                .as_str()
+                .unwrap()
+                .contains(crate::skills::RUNTIME_CONTEXT_MARKER)
+        );
         assert_eq!(msgs[2]["role"], "user");
         assert_eq!(msgs[3]["role"], "assistant");
         assert_eq!(msgs[3]["reasoning_content"], truncated_reasoning);
         let marker = msgs[3]["content"].as_str().unwrap();
-        assert!(marker.contains("output token limit while thinking"), "{marker}");
+        assert!(
+            marker.contains("output token limit while thinking"),
+            "{marker}"
+        );
         assert_eq!(msgs[4]["role"], "user");
-        assert!(msgs[4]["content"].as_str().unwrap().contains("Continue from where that reasoning stopped"));
+        assert!(
+            msgs[4]["content"]
+                .as_str()
+                .unwrap()
+                .contains("Continue from where that reasoning stopped")
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -3390,7 +4347,10 @@ line two
 
         let dir = std::env::temp_dir().join(format!(
             "bw_reply_limit_e2e_{}",
-            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
         ));
         fs::create_dir_all(&dir).unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -3417,7 +4377,12 @@ line two
             (b1, b2)
         });
 
-        let req = mock_request(addr, &dir, Some("high"), vec![user_msg("What is the answer?")]);
+        let req = mock_request(
+            addr,
+            &dir,
+            Some("high"),
+            vec![user_msg("What is the answer?")],
+        );
         let mut events = Vec::new();
         let metrics = run_turn_with_metrics(req, |ev| events.push(ev));
         assert_eq!(metrics.error, None, "{events:?}");
@@ -3430,15 +4395,28 @@ line two
                 _ => None,
             })
             .collect();
-        assert_eq!(content, "The answer is 42.", "continuation must not insert paragraph breaks");
-        assert!(events.iter().any(|ev| matches!(ev, StreamEvent::FinalizeAssistantReply { obsolete_prefix_bytes: 0 })));
+        assert_eq!(
+            content, "The answer is 42.",
+            "continuation must not insert paragraph breaks"
+        );
+        assert!(events.iter().any(|ev| matches!(
+            ev,
+            StreamEvent::FinalizeAssistantReply {
+                obsolete_prefix_bytes: 0
+            }
+        )));
 
         let (_b1, b2) = server.join().unwrap();
         let msgs = b2["messages"].as_array().unwrap();
         assert_eq!(msgs[3]["role"], "assistant");
         assert_eq!(msgs[3]["content"], "The answer is ");
         assert_eq!(msgs[4]["role"], "user");
-        assert!(msgs[4]["content"].as_str().unwrap().contains("Continue seamlessly"));
+        assert!(
+            msgs[4]["content"]
+                .as_str()
+                .unwrap()
+                .contains("Continue seamlessly")
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -3448,7 +4426,10 @@ line two
 
         let dir = std::env::temp_dir().join(format!(
             "bw_reply_limit_tool_e2e_{}",
-            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
         ));
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join("note.txt"), "NOTE_CONTENT").unwrap();
@@ -3504,11 +4485,17 @@ line two
         let obsolete = events
             .iter()
             .find_map(|ev| match ev {
-                StreamEvent::FinalizeAssistantReply { obsolete_prefix_bytes } => Some(*obsolete_prefix_bytes),
+                StreamEvent::FinalizeAssistantReply {
+                    obsolete_prefix_bytes,
+                } => Some(*obsolete_prefix_bytes),
                 _ => None,
             })
             .expect("finalization");
-        assert_eq!(obsolete, partial.len(), "the abandoned partial reply is retracted as narration");
+        assert_eq!(
+            obsolete,
+            partial.len(),
+            "the abandoned partial reply is retracted as narration"
+        );
         assert_eq!(&streamed[obsolete..], "The note is present.");
         server.join().unwrap();
         let _ = fs::remove_dir_all(&dir);
@@ -3520,7 +4507,10 @@ line two
 
         let dir = std::env::temp_dir().join(format!(
             "bw_empty_stop_e2e_{}",
-            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
         ));
         fs::create_dir_all(&dir).unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -3554,17 +4544,38 @@ line two
         assert_eq!(metrics.error, None, "{events:?}");
         assert_eq!(metrics.steps, 2);
         assert_eq!(metrics.final_content, "Here is the answer I owed you.");
-        assert!(events.iter().any(|ev| matches!(ev, StreamEvent::ReasoningDelta(d) if d.contains("worked it out"))));
-        assert!(events.iter().any(|ev| matches!(ev, StreamEvent::Status(s) if s.contains("Answer missing"))));
+        assert!(
+            events.iter().any(
+                |ev| matches!(ev, StreamEvent::ReasoningDelta(d) if d.contains("worked it out"))
+            )
+        );
+        assert!(
+            events
+                .iter()
+                .any(|ev| matches!(ev, StreamEvent::Status(s) if s.contains("Answer missing")))
+        );
         assert!(events.iter().any(|ev| matches!(ev, StreamEvent::Done)));
 
         let b2 = server.join().unwrap();
         assert_eq!(b2["reasoning_effort"], "low");
         let msgs = b2["messages"].as_array().unwrap();
         assert_eq!(msgs[3]["role"], "assistant");
-        assert_eq!(msgs[3]["reasoning_content"], "I have worked it out, but I stopped before answering.");
-        assert!(msgs[3]["content"].as_str().unwrap().contains("ended after thinking without producing a final answer"));
-        assert!(msgs[4]["content"].as_str().unwrap().contains("without giving the user an answer"));
+        assert_eq!(
+            msgs[3]["reasoning_content"],
+            "I have worked it out, but I stopped before answering."
+        );
+        assert!(
+            msgs[3]["content"]
+                .as_str()
+                .unwrap()
+                .contains("ended after thinking without producing a final answer")
+        );
+        assert!(
+            msgs[4]["content"]
+                .as_str()
+                .unwrap()
+                .contains("without giving the user an answer")
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -3574,7 +4585,10 @@ line two
 
         let dir = std::env::temp_dir().join(format!(
             "bw_truncated_tool_e2e_{}",
-            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
         ));
         fs::create_dir_all(&dir).unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -3610,7 +4624,10 @@ line two
         assert_eq!(metrics.steps, 2);
         assert_eq!(metrics.tool_calls, 0, "incomplete tool call must not run");
         assert!(metrics.tool_names.is_empty());
-        assert!(!dir.join("should-not-exist.txt").exists(), "truncated write_file was executed");
+        assert!(
+            !dir.join("should-not-exist.txt").exists(),
+            "truncated write_file was executed"
+        );
         assert_eq!(metrics.final_content, "I stopped before writing anything.");
         let streamed: String = events
             .iter()
@@ -3619,25 +4636,42 @@ line two
                 _ => None,
             })
             .collect();
-        assert_eq!(streamed, format!("{narration}\n\nI stopped before writing anything."));
+        assert_eq!(
+            streamed,
+            format!("{narration}\n\nI stopped before writing anything.")
+        );
         let obsolete = events
             .iter()
             .find_map(|ev| match ev {
-                StreamEvent::FinalizeAssistantReply { obsolete_prefix_bytes } => Some(*obsolete_prefix_bytes),
+                StreamEvent::FinalizeAssistantReply {
+                    obsolete_prefix_bytes,
+                } => Some(*obsolete_prefix_bytes),
                 _ => None,
             })
             .unwrap();
         assert_eq!(obsolete, narration.len() + 2);
         assert_eq!(&streamed[obsolete..], "I stopped before writing anything.");
-        assert!(events.iter().any(|ev| matches!(ev, StreamEvent::Status(s) if s.contains("Tool call cut off"))));
+        assert!(
+            events
+                .iter()
+                .any(|ev| matches!(ev, StreamEvent::Status(s) if s.contains("Tool call cut off")))
+        );
 
         let b2 = server.join().unwrap();
         assert_eq!(b2["reasoning_effort"], "low");
         let msgs = b2["messages"].as_array().unwrap();
         assert_eq!(msgs[3]["role"], "assistant");
         assert_eq!(msgs[3]["content"], narration);
-        assert!(msgs[3].get("tool_calls").is_none(), "truncated call leaked back into prompt: {msgs:?}");
-        assert!(msgs[4]["content"].as_str().unwrap().contains("incomplete call was not executed"));
+        assert!(
+            msgs[3].get("tool_calls").is_none(),
+            "truncated call leaked back into prompt: {msgs:?}"
+        );
+        assert!(
+            msgs[4]["content"]
+                .as_str()
+                .unwrap()
+                .contains("incomplete call was not executed")
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -3647,7 +4681,10 @@ line two
 
         let dir = std::env::temp_dir().join(format!(
             "bw_raw_tool_e2e_{}",
-            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
         ));
         fs::create_dir_all(&dir).unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -3661,7 +4698,13 @@ line two
             // Split the marker and XML across small content deltas, as a local
             // model server without native tool-call parsing streams it.
             let mut chunks = Vec::new();
-            for piece in [narration, "\n\n<tool", "_call>\n<function=run", "_command>\n<parameter=command>\necho RAW", "_TOOL_OK\n</parameter>\n</function>\n</tool_call>"] {
+            for piece in [
+                narration,
+                "\n\n<tool",
+                "_call>\n<function=run",
+                "_command>\n<parameter=command>\necho RAW",
+                "_TOOL_OK\n</parameter>\n</function>\n</tool_call>",
+            ] {
                 chunks.push(json!({"choices":[{"index":0,"delta":{"content":piece}}]}));
             }
             chunks.push(json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}));
@@ -3680,12 +4723,20 @@ line two
             (full_raw, b2)
         });
 
-        let req = mock_request(addr, &dir, Some("high"), vec![user_msg("Look at the folder.")]);
+        let req = mock_request(
+            addr,
+            &dir,
+            Some("high"),
+            vec![user_msg("Look at the folder.")],
+        );
         let mut events = Vec::new();
         let metrics = run_turn_with_metrics(req, |ev| events.push(ev));
         assert_eq!(metrics.error, None, "{events:?}");
         assert_eq!(metrics.steps, 2);
-        assert_eq!(metrics.tool_calls, 1, "embedded XML must become a real call");
+        assert_eq!(
+            metrics.tool_calls, 1,
+            "embedded XML must become a real call"
+        );
         assert_eq!(metrics.tool_names, vec!["run_command".to_string()]);
         assert_eq!(metrics.final_content, "Done after the raw tool ran.");
         let streamed: String = events
@@ -3695,27 +4746,52 @@ line two
                 _ => None,
             })
             .collect();
-        assert!(!streamed.contains("<tool_call>") && !streamed.contains("<function="), "control markup leaked to UI: {streamed:?}");
+        assert!(
+            !streamed.contains("<tool_call>") && !streamed.contains("<function="),
+            "control markup leaked to UI: {streamed:?}"
+        );
         let obsolete = events
             .iter()
             .find_map(|ev| match ev {
-                StreamEvent::FinalizeAssistantReply { obsolete_prefix_bytes } => Some(*obsolete_prefix_bytes),
+                StreamEvent::FinalizeAssistantReply {
+                    obsolete_prefix_bytes,
+                } => Some(*obsolete_prefix_bytes),
                 _ => None,
             })
             .unwrap();
         assert_eq!(&streamed[obsolete..], "Done after the raw tool ran.");
-        assert!(events.iter().any(|ev| matches!(ev, StreamEvent::ToolEvent(t) if t.contains("echo RAW_TOOL_OK"))));
+        assert!(
+            events.iter().any(
+                |ev| matches!(ev, StreamEvent::ToolEvent(t) if t.contains("echo RAW_TOOL_OK"))
+            )
+        );
 
         let (full_raw, b2) = server.join().unwrap();
-        assert_eq!(b2["reasoning_effort"], "high", "raw tool execution is normal progress, not recovery");
+        assert_eq!(
+            b2["reasoning_effort"], "high",
+            "raw tool execution is normal progress, not recovery"
+        );
         let msgs = b2["messages"].as_array().unwrap();
         assert_eq!(msgs[3]["role"], "assistant");
-        assert_eq!(msgs[3]["content"], full_raw.as_str(), "raw provider needs its own markup in context");
+        assert_eq!(
+            msgs[3]["content"],
+            full_raw.as_str(),
+            "raw provider needs its own markup in context"
+        );
         assert_eq!(msgs[3]["tool_calls"][0]["function"]["name"], "run_command");
-        let args: Value = serde_json::from_str(msgs[3]["tool_calls"][0]["function"]["arguments"].as_str().unwrap()).unwrap();
+        let args: Value = serde_json::from_str(
+            msgs[3]["tool_calls"][0]["function"]["arguments"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
         assert_eq!(args["command"], "echo RAW_TOOL_OK");
         assert_eq!(msgs[4]["role"], "tool");
-        assert!(msgs[4]["content"].as_str().unwrap().contains("RAW_TOOL_OK"), "{:?}", msgs[4]["content"]);
+        assert!(
+            msgs[4]["content"].as_str().unwrap().contains("RAW_TOOL_OK"),
+            "{:?}",
+            msgs[4]["content"]
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -3725,7 +4801,10 @@ line two
 
         let dir = std::env::temp_dir().join(format!(
             "bw_bad_raw_tool_e2e_{}",
-            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
         ));
         fs::create_dir_all(&dir).unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -3758,7 +4837,10 @@ line two
         assert_eq!(metrics.error, None, "{events:?}");
         assert_eq!(metrics.steps, 2);
         assert_eq!(metrics.tool_calls, 0, "malformed markup must never execute");
-        assert_eq!(metrics.final_content, "I could not form that call, so here is my answer.");
+        assert_eq!(
+            metrics.final_content,
+            "I could not form that call, so here is my answer."
+        );
         let streamed: String = events
             .iter()
             .filter_map(|ev| match ev {
@@ -3766,14 +4848,31 @@ line two
                 _ => None,
             })
             .collect();
-        assert_eq!(streamed, "I could not form that call, so here is my answer.");
-        assert!(events.iter().any(|ev| matches!(ev, StreamEvent::Status(s) if s.contains("Tool call malformed"))));
+        assert_eq!(
+            streamed,
+            "I could not form that call, so here is my answer."
+        );
+        assert!(
+            events.iter().any(
+                |ev| matches!(ev, StreamEvent::Status(s) if s.contains("Tool call malformed"))
+            )
+        );
         let b2 = server.join().unwrap();
         let msgs = b2["messages"].as_array().unwrap();
         assert_eq!(msgs[3]["role"], "assistant");
-        assert!(msgs[3]["content"].as_str().unwrap().contains("malformed and could not be parsed"));
+        assert!(
+            msgs[3]["content"]
+                .as_str()
+                .unwrap()
+                .contains("malformed and could not be parsed")
+        );
         assert!(msgs[3].get("tool_calls").is_none());
-        assert!(msgs[4]["content"].as_str().unwrap().contains("was not executed"));
+        assert!(
+            msgs[4]["content"]
+                .as_str()
+                .unwrap()
+                .contains("was not executed")
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -3783,7 +4882,10 @@ line two
 
         let dir = std::env::temp_dir().join(format!(
             "bw_stream_error_e2e_{}",
-            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
         ));
         fs::create_dir_all(&dir).unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -3793,16 +4895,28 @@ line two
             let (_h1, _b1) = mock_read_http(&mut s1);
             mock_sse_reply(
                 &mut s1,
-                &[json!({"error":{"message":"Upstream overloaded, try again","type":"server_error"}})],
+                &[
+                    json!({"error":{"message":"Upstream overloaded, try again","type":"server_error"}}),
+                ],
             );
         });
 
         let req = mock_request(addr, &dir, Some("high"), vec![user_msg("Hello.")]);
         let mut events = Vec::new();
         let metrics = run_turn_with_metrics(req, |ev| events.push(ev));
-        assert_eq!(metrics.steps, 0, "an explicit provider error must not trigger blind retries");
-        assert_eq!(metrics.error.as_deref(), Some("provider error: Upstream overloaded, try again"));
-        assert!(events.iter().any(|ev| matches!(ev, StreamEvent::Error(e) if e.contains("Upstream overloaded"))));
+        assert_eq!(
+            metrics.steps, 0,
+            "an explicit provider error must not trigger blind retries"
+        );
+        assert_eq!(
+            metrics.error.as_deref(),
+            Some("provider error: Upstream overloaded, try again")
+        );
+        assert!(
+            events
+                .iter()
+                .any(|ev| matches!(ev, StreamEvent::Error(e) if e.contains("Upstream overloaded")))
+        );
         assert!(!events.iter().any(|ev| matches!(ev, StreamEvent::Done)));
         server.join().unwrap();
         let _ = fs::remove_dir_all(&dir);
@@ -3814,7 +4928,10 @@ line two
 
         let dir = std::env::temp_dir().join(format!(
             "bw_backend_diag_error_e2e_{}",
-            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
         ));
         fs::create_dir_all(&dir).unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -3841,9 +4958,19 @@ line two
         let metrics = run_turn_with_metrics(req, |ev| events.push(ev));
         assert_eq!(metrics.steps, 0);
         let error = metrics.error.expect("backend error surfaced");
-        assert!(error.contains("model backend error: write GEN: The pipe is being closed"), "{error}");
-        assert!(error.contains("restart the provider server and try again"), "{error}");
-        assert!(events.iter().any(|ev| matches!(ev, StreamEvent::Error(e) if e == &error)));
+        assert!(
+            error.contains("model backend error: write GEN: The pipe is being closed"),
+            "{error}"
+        );
+        assert!(
+            error.contains("restart the provider server and try again"),
+            "{error}"
+        );
+        assert!(
+            events
+                .iter()
+                .any(|ev| matches!(ev, StreamEvent::Error(e) if e == &error))
+        );
         assert!(!events.iter().any(|ev| matches!(ev, StreamEvent::Done)));
         assert!(!events.iter().any(|ev| matches!(ev, StreamEvent::Status(s) if s.contains("continuing") || s.contains("retrying"))));
         server.join().unwrap();
@@ -3856,7 +4983,10 @@ line two
 
         let dir = std::env::temp_dir().join(format!(
             "bw_blank_once_e2e_{}",
-            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
         ));
         fs::create_dir_all(&dir).unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -3867,7 +4997,10 @@ line two
             for _ in 0..4 {
                 let (mut s, _) = listener.accept().unwrap();
                 let (_h, _b) = mock_read_http(&mut s);
-                mock_sse_reply(&mut s, &[json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]})]);
+                mock_sse_reply(
+                    &mut s,
+                    &[json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]})],
+                );
             }
             let (mut ok, _) = listener.accept().unwrap();
             let (_h, _b) = mock_read_http(&mut ok);
@@ -3895,10 +5028,19 @@ line two
         let mut first_events = Vec::new();
         let first = run_turn_with_metrics(req, |ev| first_events.push(ev));
         assert_eq!(first.error, None, "{first_events:?}");
-        assert_eq!(first.steps, 5, "four empty replies followed by one successful answer");
+        assert_eq!(
+            first.steps, 5,
+            "four empty replies followed by one successful answer"
+        );
         assert_eq!(first.empty_retries, 4);
         assert_eq!(first.final_content, "Recovered after empty replies.");
-        assert_eq!(first_events.iter().filter(|ev| matches!(ev, StreamEvent::Error(_))).count(), 0);
+        assert_eq!(
+            first_events
+                .iter()
+                .filter(|ev| matches!(ev, StreamEvent::Error(_)))
+                .count(),
+            0
+        );
         assert_eq!(
             first_events
                 .iter()
@@ -3906,7 +5048,11 @@ line two
                 .count(),
             4
         );
-        assert!(first_events.iter().any(|ev| matches!(ev, StreamEvent::Done)));
+        assert!(
+            first_events
+                .iter()
+                .any(|ev| matches!(ev, StreamEvent::Done))
+        );
 
         let second_req = mock_request(addr, &dir, Some("xhigh"), vec![user_msg("Second prompt")]);
         let mut second_events = Vec::new();
@@ -3914,7 +5060,11 @@ line two
         assert_eq!(second.error, None, "{second_events:?}");
         assert_eq!(second.steps, 1);
         assert_eq!(second.final_content, "Second prompt works.");
-        assert!(second_events.iter().any(|ev| matches!(ev, StreamEvent::Done)));
+        assert!(
+            second_events
+                .iter()
+                .any(|ev| matches!(ev, StreamEvent::Done))
+        );
         server.join().unwrap();
         let _ = fs::remove_dir_all(&dir);
     }
@@ -3926,7 +5076,10 @@ line two
 
         let dir = std::env::temp_dir().join(format!(
             "bw_http_error_e2e_{}",
-            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
         ));
         fs::create_dir_all(&dir).unwrap();
 
@@ -3964,7 +5117,10 @@ line two
         assert_eq!(metrics.error, None, "{events:?}");
         assert_eq!(metrics.final_content, "Answered after rate limits.");
         assert_eq!(metrics.steps, 1);
-        assert_eq!(metrics.http_retries, 5, "429 is retried until the provider answers");
+        assert_eq!(
+            metrics.http_retries, 5,
+            "429 is retried until the provider answers"
+        );
         assert!(events.iter().any(|ev| matches!(ev, StreamEvent::Done)));
         server.join().unwrap();
 
@@ -3987,9 +5143,15 @@ line two
         let metrics = run_turn_with_metrics(req, |_| {});
         let error = metrics.error.expect("non-transient HTTP error surfaced");
         assert!(error.contains("HTTP 401"), "{error}");
-        assert!(error.contains("Invalid API key for this provider"), "{error}");
+        assert!(
+            error.contains("Invalid API key for this provider"),
+            "{error}"
+        );
         assert_eq!(metrics.steps, 0);
-        assert_eq!(metrics.http_retries, 0, "non-transient errors are not retried");
+        assert_eq!(
+            metrics.http_retries, 0,
+            "non-transient errors are not retried"
+        );
         server.join().unwrap();
 
         // 3) A deliberate provider refusal is terminal, never retried.
@@ -4009,8 +5171,15 @@ line two
             let mut events = Vec::new();
             let metrics = run_turn_with_metrics(req, |ev| events.push(ev));
             assert_eq!(metrics.steps, 1, "{finish}");
-            assert!(metrics.error.as_deref().is_some_and(|e| e.contains(finish)), "{finish}: {:?}", metrics.error);
-            assert!(!events.iter().any(|ev| matches!(ev, StreamEvent::Done)), "{finish}");
+            assert!(
+                metrics.error.as_deref().is_some_and(|e| e.contains(finish)),
+                "{finish}: {:?}",
+                metrics.error
+            );
+            assert!(
+                !events.iter().any(|ev| matches!(ev, StreamEvent::Done)),
+                "{finish}"
+            );
             server.join().unwrap();
         }
         let _ = fs::remove_dir_all(&dir);
@@ -4057,8 +5226,14 @@ line two
             .expect("retry status should be emitted before the long wait");
         let cancelled_at = Instant::now();
         cancel.store(true, Ordering::SeqCst);
-        let (metrics, events) = worker.join().expect("cancelled retry wait should return promptly");
-        assert!(cancelled_at.elapsed() < Duration::from_secs(3), "cancel took {:?}", cancelled_at.elapsed());
+        let (metrics, events) = worker
+            .join()
+            .expect("cancelled retry wait should return promptly");
+        assert!(
+            cancelled_at.elapsed() < Duration::from_secs(3),
+            "cancel took {:?}",
+            cancelled_at.elapsed()
+        );
         assert_eq!(metrics.http_retries, 1);
         assert_eq!(metrics.error, None, "cancellation is not an error");
         assert!(events.iter().any(|ev| matches!(ev, StreamEvent::Done)));
@@ -4066,7 +5241,6 @@ line two
         server.join().unwrap();
         let _ = fs::remove_dir_all(&dir);
     }
-
 
     #[test]
     fn clean_eof_partial_reply_is_resumed_instead_of_accepted_as_final() {
@@ -4092,12 +5266,20 @@ line two
             );
             b2
         });
-        let req = mock_request(addr, &dir, Some("high"), vec![user_msg("What is the answer?")]);
+        let req = mock_request(
+            addr,
+            &dir,
+            Some("high"),
+            vec![user_msg("What is the answer?")],
+        );
         let mut events = Vec::new();
         let metrics = run_turn_with_metrics(req, |ev| events.push(ev));
         assert_eq!(metrics.error, None, "{events:?}");
         assert_eq!(metrics.steps, 2);
-        assert_eq!(metrics.transport_recoveries, 1, "clean EOF without finish is a recoverable interruption");
+        assert_eq!(
+            metrics.transport_recoveries, 1,
+            "clean EOF without finish is a recoverable interruption"
+        );
         assert_eq!(metrics.final_content, "The answer is 42.");
         let content: String = events
             .iter()
@@ -4106,16 +5288,31 @@ line two
                 _ => None,
             })
             .collect();
-        assert_eq!(content, "The answer is 42.", "continuation must join seamlessly");
-        assert!(events.iter().any(|ev| matches!(ev, StreamEvent::Status(s) if s.contains("Stream ended early"))));
+        assert_eq!(
+            content, "The answer is 42.",
+            "continuation must join seamlessly"
+        );
+        assert!(
+            events
+                .iter()
+                .any(|ev| matches!(ev, StreamEvent::Status(s) if s.contains("Stream ended early")))
+        );
         assert!(events.iter().any(|ev| matches!(ev, StreamEvent::Done)));
         let b2 = server.join().unwrap();
         let msgs = b2["messages"].as_array().unwrap();
         assert_eq!(msgs[3]["role"], "assistant");
         assert_eq!(msgs[3]["content"], "The answer is ");
         assert_eq!(msgs[4]["role"], "user");
-        assert!(msgs[4]["content"].as_str().unwrap().contains("interrupted mid-stream"));
-        assert_eq!(b2["reasoning_effort"], "high", "transport recovery keeps the requested reasoning level");
+        assert!(
+            msgs[4]["content"]
+                .as_str()
+                .unwrap()
+                .contains("interrupted mid-stream")
+        );
+        assert_eq!(
+            b2["reasoning_effort"], "high",
+            "transport recovery keeps the requested reasoning level"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -4150,22 +5347,36 @@ line two
             );
             b2
         });
-        let req = mock_request(addr, &dir, Some("high"), vec![user_msg("Create never-created.txt")]);
+        let req = mock_request(
+            addr,
+            &dir,
+            Some("high"),
+            vec![user_msg("Create never-created.txt")],
+        );
         let mut events = Vec::new();
         let metrics = run_turn_with_metrics(req, |ev| events.push(ev));
         assert_eq!(metrics.error, None, "{events:?}");
         assert_eq!(metrics.steps, 2);
-        assert_eq!(metrics.tool_calls, 0, "an interrupted tool call must not execute");
+        assert_eq!(
+            metrics.tool_calls, 0,
+            "an interrupted tool call must not execute"
+        );
         assert!(!dir.join("never-created.txt").exists());
         assert_eq!(metrics.final_content, "Stopped safely.");
         assert_eq!(metrics.transport_recoveries, 1);
         let b2 = server.join().unwrap();
         let msgs = b2["messages"].as_array().unwrap();
         assert_eq!(msgs[3]["role"], "assistant");
-        assert!(msgs[3].get("tool_calls").is_none(), "interrupted call leaked into prompt: {msgs:?}");
+        assert!(
+            msgs[3].get("tool_calls").is_none(),
+            "interrupted call leaked into prompt: {msgs:?}"
+        );
         assert_eq!(msgs[4]["role"], "user");
         let nudge = msgs[4]["content"].as_str().unwrap();
-        assert!(nudge.contains("interrupted before the tool call was complete"), "{nudge}");
+        assert!(
+            nudge.contains("interrupted before the tool call was complete"),
+            "{nudge}"
+        );
         assert!(nudge.contains("not executed"), "{nudge}");
         let _ = fs::remove_dir_all(&dir);
     }
@@ -4180,7 +5391,8 @@ line two
         let server = std::thread::spawn(move || {
             let (mut s1, _) = listener.accept().unwrap();
             let (_h1, _b1) = mock_read_http(&mut s1);
-            let chunk = json!({"choices":[{"index":0,"delta":{"content":"Partial before drop. "}}]});
+            let chunk =
+                json!({"choices":[{"index":0,"delta":{"content":"Partial before drop. "}}]});
             let body = format!("data: {chunk}\n\n");
             // Promise a large body, send only one event, then drop the socket.
             write!(s1, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: 99999\r\nConnection: close\r\n\r\n").unwrap();
@@ -4198,11 +5410,19 @@ line two
             );
             b2
         });
-        let req = mock_request(addr, &dir, Some("high"), vec![user_msg("Tell me both halves.")]);
+        let req = mock_request(
+            addr,
+            &dir,
+            Some("high"),
+            vec![user_msg("Tell me both halves.")],
+        );
         let mut events = Vec::new();
         let metrics = run_turn_with_metrics(req, |ev| events.push(ev));
         assert_eq!(metrics.error, None, "{events:?}");
-        assert_eq!(metrics.final_content, "Partial before drop. Rest after resume.");
+        assert_eq!(
+            metrics.final_content,
+            "Partial before drop. Rest after resume."
+        );
         assert!(metrics.transport_recoveries >= 1);
         let content: String = events
             .iter()
@@ -4246,8 +5466,16 @@ line two
         assert_eq!(metrics.prompt_tokens_total, 500);
         assert_eq!(metrics.cached_tokens_total, 400);
         assert!((metrics.cache_hit_percent().unwrap() - 80.0).abs() < 0.001);
-        assert!(events.iter().any(|ev| matches!(ev, StreamEvent::ReasoningDelta(d) if d == "Brief thought.")));
-        assert!(events.iter().any(|ev| matches!(ev, StreamEvent::ContentDelta(d) if d == "Plain JSON works.")));
+        assert!(
+            events
+                .iter()
+                .any(|ev| matches!(ev, StreamEvent::ReasoningDelta(d) if d == "Brief thought."))
+        );
+        assert!(
+            events
+                .iter()
+                .any(|ev| matches!(ev, StreamEvent::ContentDelta(d) if d == "Plain JSON works."))
+        );
         server.join().unwrap();
         let _ = fs::remove_dir_all(&dir);
     }
@@ -4296,7 +5524,10 @@ line two
         assert_eq!(captured.len(), 4);
         // Attempt 1: preferred max_tokens + stream_options + reasoning_effort.
         assert!(captured[0].get("max_tokens").is_some());
-        assert_eq!(captured[0]["stream_options"], json!({"include_usage": true}));
+        assert_eq!(
+            captured[0]["stream_options"],
+            json!({"include_usage": true})
+        );
         assert_eq!(captured[0]["reasoning_effort"], "high");
         // Attempt 2: switched the token field after the explicit 400.
         assert!(captured[1].get("max_tokens").is_none());
@@ -4304,12 +5535,18 @@ line two
         assert_eq!(captured[1]["reasoning_effort"], "high");
         // Attempt 3: dropped reasoning_effort after it was rejected.
         assert!(captured[2].get("reasoning_effort").is_none());
-        assert_eq!(captured[2]["stream_options"], json!({"include_usage": true}));
+        assert_eq!(
+            captured[2]["stream_options"],
+            json!({"include_usage": true})
+        );
         // Attempt 4: dropped stream_options after it was rejected; the chosen
         // output field remains and the model actually answers.
         assert!(captured[3].get("stream_options").is_none());
         assert!(captured[3].get("max_completion_tokens").is_some());
-        assert_eq!(metrics.http_retries, 0, "parameter adaptation does not count as network retry");
+        assert_eq!(
+            metrics.http_retries, 0,
+            "parameter adaptation does not count as network retry"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -4339,11 +5576,14 @@ line two
             // 3) Retry after compaction now fits and answers.
             let (mut s3, _) = listener.accept().unwrap();
             let (_h3, b3) = mock_read_http(&mut s3);
-            mock_sse_reply(&mut s3, &[
-                json!({"choices":[{"index":0,"delta":{"content":"Recovered from overflow."}}]}),
-                json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}),
-                json!({"choices":[],"usage":{"prompt_tokens":300,"completion_tokens":5,"prompt_tokens_details":{"cached_tokens":260}}}),
-            ]);
+            mock_sse_reply(
+                &mut s3,
+                &[
+                    json!({"choices":[{"index":0,"delta":{"content":"Recovered from overflow."}}]}),
+                    json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}),
+                    json!({"choices":[],"usage":{"prompt_tokens":300,"completion_tokens":5,"prompt_tokens_details":{"cached_tokens":260}}}),
+                ],
+            );
             (b2, b3)
         });
         let history = vec![
@@ -4358,10 +5598,16 @@ line two
                 base_url: format!("http://{addr}/v1"),
                 api_key: Some("mock-key".into()),
                 models: vec![ModelSpec {
-                    id: "mock-small".into(), display_name: None, reasoning_levels: vec![], enabled: true,
-                    modalities: Some(ModelModalities::text_only()), context_window: Some(128_000), max_output_tokens: Some(8192),
+                    id: "mock-small".into(),
+                    display_name: None,
+                    reasoning_levels: vec![],
+                    enabled: true,
+                    modalities: Some(ModelModalities::text_only()),
+                    context_window: Some(128_000),
+                    max_output_tokens: Some(8192),
                 }],
                 lifecycle: None,
+                inline_tools: false,
             },
             modalities: ModelModalities::text_only(),
             model_id: "mock-small".into(),
@@ -4379,7 +5625,10 @@ line two
         assert_eq!(metrics.error, None, "{events:?}");
         assert_eq!(metrics.final_content, "Recovered from overflow.");
         assert_eq!(metrics.compactions, 1);
-        assert_eq!(metrics.steps, 1, "the rejected overflow request did not produce a model step");
+        assert_eq!(
+            metrics.steps, 1,
+            "the rejected overflow request did not produce a model step"
+        );
         let (b2, b3) = server.join().unwrap();
         // Isolated summary call has no tools and a dedicated compacting prompt.
         assert!(b2.get("tools").is_none());
@@ -4387,17 +5636,29 @@ line two
         let sys = b2["messages"][0]["content"].as_str().unwrap();
         assert!(sys.contains("You are the context compactor"));
         let user = b2["messages"][1]["content"].as_str().unwrap();
-        assert!(user.contains("EARLIER_SETUP") || user.contains("EARLIER_ANSWER"), "{user}");
+        assert!(
+            user.contains("EARLIER_SETUP") || user.contains("EARLIER_ANSWER"),
+            "{user}"
+        );
         // The retry keeps the static head and puts the new checkpoint after the
         // runtime snapshot, with the latest user ask verbatim.
         let msgs = b3["messages"].as_array().unwrap();
         assert_eq!(msgs.len(), 4, "{msgs:?}");
         assert_eq!(msgs[0]["role"], "system");
-        assert!(msgs[2]["content"].as_str().unwrap().contains("# OVERFLOW_CHECKPOINT"));
+        assert!(
+            msgs[2]["content"]
+                .as_str()
+                .unwrap()
+                .contains("# OVERFLOW_CHECKPOINT")
+        );
         assert_eq!(msgs[3]["content"], "CURRENT_ASK: continue from there.");
         assert!(!b3.to_string().contains("EARLIER_ANSWER"));
         assert_eq!(metrics.compaction_prompt_tokens, 1500);
-        assert!(events.iter().any(|ev| matches!(ev, StreamEvent::ContextCompacted { .. })));
+        assert!(
+            events
+                .iter()
+                .any(|ev| matches!(ev, StreamEvent::ContextCompacted { .. }))
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -4406,53 +5667,91 @@ line two
         use std::net::TcpListener;
         let dir = make_live_temp_dir("sidecar");
         fs::write(dir.join("note.txt"), "SIDECAR_NOTE").unwrap();
-        let thread_id = format!("bw-sidecar-test-{}", SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos());
+        let thread_id = format!(
+            "bw-sidecar-test-{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let server = std::thread::spawn(move || {
             // Turn 1: tool call then final answer; capture the final-step input.
             let (mut s1, _) = listener.accept().unwrap();
             let (_h1, _b1) = mock_read_http(&mut s1);
-            mock_sse_reply(&mut s1, &[
-                json!({"choices":[{"index":0,"delta":{"reasoning_content":"Need the note."}}]}),
-                json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"read_file","arguments":"{\"path\":\"note.txt\"}"}}]}}]}),
-                json!({"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}),
-                json!({"choices":[],"usage":{"prompt_tokens":1000,"completion_tokens":20,"prompt_tokens_details":{"cached_tokens":0}}}),
-            ]);
+            mock_sse_reply(
+                &mut s1,
+                &[
+                    json!({"choices":[{"index":0,"delta":{"reasoning_content":"Need the note."}}]}),
+                    json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"read_file","arguments":"{\"path\":\"note.txt\"}"}}]}}]}),
+                    json!({"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}),
+                    json!({"choices":[],"usage":{"prompt_tokens":1000,"completion_tokens":20,"prompt_tokens_details":{"cached_tokens":0}}}),
+                ],
+            );
             let (mut s2, _) = listener.accept().unwrap();
             let (_h2, b2) = mock_read_http(&mut s2);
-            mock_sse_reply(&mut s2, &[
-                json!({"choices":[{"index":0,"delta":{"content":"First answer."}}]}),
-                json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}),
-                json!({"choices":[],"usage":{"prompt_tokens":1300,"completion_tokens":5,"prompt_tokens_details":{"cached_tokens":1000}}}),
-            ]);
+            mock_sse_reply(
+                &mut s2,
+                &[
+                    json!({"choices":[{"index":0,"delta":{"content":"First answer."}}]}),
+                    json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}),
+                    json!({"choices":[],"usage":{"prompt_tokens":1300,"completion_tokens":5,"prompt_tokens_details":{"cached_tokens":1000}}}),
+                ],
+            );
             // Turn 2: first request must extend the previous step's exact prefix.
             let (mut s3, _) = listener.accept().unwrap();
             let (_h3, b3) = mock_read_http(&mut s3);
-            mock_sse_reply(&mut s3, &[
-                json!({"choices":[{"index":0,"delta":{"content":"Second answer."}}]}),
-                json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}),
-                json!({"choices":[],"usage":{"prompt_tokens":1500,"completion_tokens":5,"prompt_tokens_details":{"cached_tokens":1300}}}),
-            ]);
+            mock_sse_reply(
+                &mut s3,
+                &[
+                    json!({"choices":[{"index":0,"delta":{"content":"Second answer."}}]}),
+                    json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}),
+                    json!({"choices":[],"usage":{"prompt_tokens":1500,"completion_tokens":5,"prompt_tokens_details":{"cached_tokens":1300}}}),
+                ],
+            );
             (b2, b3)
         });
         let provider = ProviderConfig {
-            display_name: "Mock".into(), base_url: format!("http://{addr}/v1"), api_key: Some("mock-key".into()),
-            models: vec![ModelSpec { id: "mock".into(), display_name: None, reasoning_levels: vec![], enabled: true, modalities: Some(ModelModalities::text_only()), context_window: Some(128_000), max_output_tokens: Some(8192) }],
+            display_name: "Mock".into(),
+            base_url: format!("http://{addr}/v1"),
+            api_key: Some("mock-key".into()),
+            models: vec![ModelSpec {
+                id: "mock".into(),
+                display_name: None,
+                reasoning_levels: vec![],
+                enabled: true,
+                modalities: Some(ModelModalities::text_only()),
+                context_window: Some(128_000),
+                max_output_tokens: Some(8192),
+            }],
             lifecycle: None,
+            inline_tools: false,
         };
         let make_req = |history: Vec<StoredMessage>| RunRequest {
-            thread_id: thread_id.clone(), provider: provider.clone(), modalities: ModelModalities::text_only(),
-            model_id: "mock".into(), reasoning_level: Some("high".into()), project_dir: dir.to_string_lossy().into_owned(),
-            history, skills_dirs: Vec::new(), mcp_manager: Arc::new(McpManager::in_memory(Vec::new())),
-            context_summary: None, context_summary_covers: 0, cancel: Arc::new(AtomicBool::new(false)),
+            thread_id: thread_id.clone(),
+            provider: provider.clone(),
+            modalities: ModelModalities::text_only(),
+            model_id: "mock".into(),
+            reasoning_level: Some("high".into()),
+            project_dir: dir.to_string_lossy().into_owned(),
+            history,
+            skills_dirs: Vec::new(),
+            mcp_manager: Arc::new(McpManager::in_memory(Vec::new())),
+            context_summary: None,
+            context_summary_covers: 0,
+            cancel: Arc::new(AtomicBool::new(false)),
         };
         let m1 = run_turn_with_metrics(make_req(vec![user_msg("First question.")]), |_| {});
         assert_eq!(m1.error, None);
         assert_eq!(m1.final_content, "First answer.");
         assert_eq!(m1.tool_calls, 1);
         let m2 = run_turn_with_metrics(
-            make_req(vec![user_msg("First question."), asst_msg("First answer."), user_msg("Second question.")]),
+            make_req(vec![
+                user_msg("First question."),
+                asst_msg("First answer."),
+                user_msg("Second question."),
+            ]),
             |_| {},
         );
         assert_eq!(m2.error, None, "second turn failed");
@@ -4463,14 +5762,29 @@ line two
         // Previous turn's last request prefix (system, runtime, user, assistant
         // tool call + reasoning, tool result) is preserved byte-for-byte; the
         // finished answer and new user prompt are appended after it.
-        assert!(next.len() > prev.len(), "next turn did not extend prior prefix");
-        assert_eq!(&next[..prev.len()], prev.as_slice(), "cross-turn prompt cache prefix was rewritten");
+        assert!(
+            next.len() > prev.len(),
+            "next turn did not extend prior prefix"
+        );
+        assert_eq!(
+            &next[..prev.len()],
+            prev.as_slice(),
+            "cross-turn prompt cache prefix was rewritten"
+        );
         assert_eq!(next[prev.len()]["role"], "assistant");
         assert_eq!(next[prev.len()]["content"], "First answer.");
         assert_eq!(next[prev.len() + 1]["role"], "user");
         assert_eq!(next[prev.len() + 1]["content"], "Second question.");
-        assert_eq!(next[3]["reasoning_content"], "Need the note.", "reasoning continuity survives the turn boundary");
-        assert!(next[4]["content"].as_str().unwrap().contains("SIDECAR_NOTE"));
+        assert_eq!(
+            next[3]["reasoning_content"], "Need the note.",
+            "reasoning continuity survives the turn boundary"
+        );
+        assert!(
+            next[4]["content"]
+                .as_str()
+                .unwrap()
+                .contains("SIDECAR_NOTE")
+        );
         // The sidecar exists and is cleaned up with the thread test.
         let tdir = crate::config::data_dir().join("threads").join(&thread_id);
         assert!(tdir.join("api_transcript.json").is_file());
@@ -4480,20 +5794,398 @@ line two
 
     #[test]
     fn output_limit_reason_variants_are_recognized() {
-        for reason in ["length", "max_tokens", "max_output_tokens", "token_limit", " LENGTH "] {
+        for reason in [
+            "length",
+            "max_tokens",
+            "max_output_tokens",
+            "token_limit",
+            " LENGTH ",
+        ] {
             assert!(output_limit_reached(Some(reason)), "{reason}");
         }
-        for reason in [None, Some("stop"), Some("tool_calls"), Some("content_filter")] {
+        for reason in [
+            None,
+            Some("stop"),
+            Some("tool_calls"),
+            Some("content_filter"),
+        ] {
             assert!(!output_limit_reached(reason), "{reason:?}");
         }
     }
 
+    #[test]
+    fn basalt_stats_supply_real_finish_reason_and_usage() {
+        let length = parse_sse_chunk(
+            r#"{"basalt_stats":"DONE 8192 282 209.6 16710.2 length 6368 8368 0 3246339 3261760 0 0 0.0 282 0 1825 198.3","choices":[{"delta":{},"finish_reason":"stop","index":0}],"created":1,"id":"chatcmpl-1","model":"Qwen4","object":"chat.completion.chunk"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            length.finish_reason.as_deref(),
+            Some("length"),
+            "stats length overrides flattened stop"
+        );
+        assert_eq!(
+            length.usage,
+            Some(StepUsage {
+                prompt_tokens: Some(282),
+                cached_tokens: None,
+                completion_tokens: Some(8192),
+            })
+        );
+
+        let stopped = parse_sse_chunk(
+            r#"{"basalt_stats":"DONE 269 184 17.2 790.4 stop 195 302 179 119057 120320 0 0 0.0 5 0 74 14.1","choices":[{"delta":{},"finish_reason":"stop","index":0}]}"#,
+        )
+        .unwrap();
+        assert_eq!(stopped.finish_reason.as_deref(), Some("stop"));
+        let stopped_usage = stopped.usage.unwrap();
+        assert_eq!(stopped_usage.completion_tokens, Some(269));
+        assert_eq!(stopped_usage.prompt_tokens, Some(184));
+
+        let unloaded = parse_sse_chunk(
+            r#"{"basalt_stats":"ERR no model loaded","choices":[{"delta":{},"finish_reason":"stop","index":0}]}"#,
+        )
+        .unwrap();
+        assert!(
+            unloaded
+                .stream_error
+                .as_deref()
+                .unwrap()
+                .contains("no model loaded")
+        );
+    }
+
+    #[test]
+    fn qwen4_invoke_markup_registers_as_a_real_tool_call() {
+        let defs = tools::builtin_tools();
+        let actual = "\n\nLet me look at what's in the workspace.\n\n<invoke name=\"run_command\">\n<parameter name=\"command\">Get-ChildItem -Force | Select-Object Mode,Length,Name | Format-Table -AutoSize</parameter>\n</invoke>\n\n\nMode  LastWriteTime Length Name\n----  ------------ ------ ----\n-a--- 12/24/2026 9:47:30 AM 1024 notes.txt\n";
+        let marker = find_raw_tool_marker(actual).expect("invoke marker must be recognized");
+        assert_eq!(&actual[marker..marker + 8], "<invoke ");
+        assert_eq!(embedded_tool_visible_prefix_len(actual), marker);
+        assert_eq!(
+            actual[..marker].trim_end(),
+            "\n\nLet me look at what's in the workspace."
+        );
+
+        let calls = parse_embedded_tool_calls(&actual[marker..], &defs).unwrap();
+        assert_eq!(
+            calls.len(),
+            1,
+            "only the real invoke is a call; hallucinated trailing output is not"
+        );
+        assert_eq!(calls[0].0, "run_command");
+        let args: Value = serde_json::from_str(&calls[0].1).unwrap();
+        assert_eq!(
+            args["command"],
+            "Get-ChildItem -Force | Select-Object Mode,Length,Name | Format-Table -AutoSize"
+        );
+
+        // Multiple invokes, single-quoted attributes and an outer wrapper.
+        let wrapped = r#"<function_calls>
+<invoke name='read_file'>
+<parameter name="path">a.txt</parameter>
+<parameter name='start_line'>3</parameter>
+</invoke>
+<invoke name="write_file"><parameter name="path">b.txt</parameter><parameter name="content">line one
+&lt;tag&gt;
+line three</parameter></invoke>
+</function_calls>"#;
+        let calls = parse_embedded_tool_calls(wrapped, &defs).unwrap();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].0, "read_file");
+        let args: Value = serde_json::from_str(&calls[0].1).unwrap();
+        assert_eq!(args["path"], "a.txt");
+        assert_eq!(
+            args["start_line"], 3,
+            "schema types coerce numeric parameters"
+        );
+        assert_eq!(calls[1].0, "write_file");
+        let args: Value = serde_json::from_str(&calls[1].1).unwrap();
+        assert_eq!(args["content"], "line one\n<tag>\nline three");
+
+        // Some checkpoints wrap the invoke form in the usual tool marker.
+        let inside = "<tool_call><invoke name=\"run_command\"><parameter name=\"command\">echo hi</parameter></invoke></tool_call>";
+        let calls = parse_embedded_tool_calls(inside, &defs).unwrap();
+        assert_eq!(calls[0].0, "run_command");
+        assert_eq!(
+            serde_json::from_str::<Value>(&calls[0].1).unwrap()["command"],
+            "echo hi"
+        );
+
+        // Truncated invoke must be rejected, never executed.
+        assert!(
+            parse_embedded_tool_calls(
+                "<invoke name=\"run_command\"><parameter name=\"command\">echo partial",
+                &defs
+            )
+            .is_err()
+        );
+
+        // Qwen4 also emits the tool name itself as the XML element, with one
+        // child element per parameter. The captured live shape was:
+        //   I'll read that file.\n\n<read_file>\n<path>C:\…\target.txt</path>\n</read_file>
+        let names = tool_tag_names(&defs);
+        let read_tag = "I'll read that file.\n\n<read_file>\n<path>C:\\Users\\barus\\AppData\\Local\\Temp\\target.txt</path>\n</read_file>";
+        let marker =
+            find_raw_tool_marker_for(read_tag, &names).expect("named tool tag must be recognized");
+        assert_eq!(&read_tag[marker..marker + 11], "<read_file>");
+        assert_eq!(
+            embedded_tool_visible_prefix_len_for(read_tag, &names),
+            marker
+        );
+        let calls = parse_embedded_tool_calls(&read_tag[marker..], &defs).unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, "read_file");
+        assert_eq!(
+            serde_json::from_str::<Value>(&calls[0].1).unwrap()["path"],
+            "C:\\Users\\barus\\AppData\\Local\\Temp\\target.txt"
+        );
+
+        let run_tag = "<run_command>\n<command>\nGet-ChildItem &amp; Write-Output \"done\"\n</command>\n<timeout_secs>30</timeout_secs>\n</run_command>\n";
+        let calls = parse_embedded_tool_calls(run_tag, &defs).unwrap();
+        assert_eq!(calls[0].0, "run_command");
+        let args: Value = serde_json::from_str(&calls[0].1).unwrap();
+        assert_eq!(args["command"], "Get-ChildItem & Write-Output \"done\"");
+        assert_eq!(
+            args["timeout_secs"], 30,
+            "schema types coerce named-tag parameters"
+        );
+
+        // Self-closing attribute form, multiple calls, and a wrapper inside <tool_call>.
+        let attrs = "<read_file path=\"a.txt\"/><read_file path='b.txt'/>";
+        assert_eq!(embedded_tool_visible_prefix_len_for(attrs, &names), 0);
+        let calls = parse_embedded_tool_calls(attrs, &defs).unwrap();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(
+            serde_json::from_str::<Value>(&calls[0].1).unwrap()["path"],
+            "a.txt"
+        );
+        assert_eq!(
+            serde_json::from_str::<Value>(&calls[1].1).unwrap()["path"],
+            "b.txt"
+        );
+        let wrapped_tag = "<tool_call><find_files><path>.</path><max_depth>1</max_depth></find_files></tool_call>";
+        let calls = parse_embedded_tool_calls(wrapped_tag, &defs).unwrap();
+        assert_eq!(calls[0].0, "find_files");
+        assert_eq!(
+            serde_json::from_str::<Value>(&calls[0].1).unwrap()["max_depth"],
+            1
+        );
+
+        assert!(parse_embedded_tool_calls("<read_file><path>unterminated.txt", &defs).is_err());
+        // An HTML-ish tag or an unknown element is not a tool call.
+        assert_eq!(
+            find_raw_tool_marker_for("<br>\n<b>bold</b>\n<not_a_tool>x</not_a_tool>", &names),
+            None
+        );
+
+        // Prose mentioning an invocation and fenced examples stay ordinary text.
+        assert_eq!(
+            find_raw_tool_marker("This is an <invocation> example, not a call."),
+            None
+        );
+        let fenced = "Here is the format:\n```xml\n<invoke name=\"run_command\">\n<parameter name=\"command\">dir</parameter>\n</invoke>\n```\nDone.";
+        assert_eq!(find_raw_tool_marker(fenced), None);
+
+        // Streaming one character at a time suppresses markup but keeps narration.
+        let raw = "Checking.\n\n<invoke name=\"run_command\">\n<parameter name=\"command\">echo hi</parameter>\n</invoke>";
+        let mut streamed = String::new();
+        let mut previous = 0usize;
+        for (i, _) in raw
+            .char_indices()
+            .skip(1)
+            .chain(std::iter::once((raw.len(), '\0')))
+        {
+            let prefix = embedded_tool_visible_prefix_len(&raw[..i]);
+            if prefix > previous {
+                streamed.push_str(&raw[previous..prefix]);
+                previous = prefix;
+            }
+        }
+        assert_eq!(streamed, "Checking.\n\n");
+        assert!(!streamed.contains("<invoke") && !streamed.contains("<parameter"));
+        assert_eq!(embedded_tool_visible_prefix_len("x <inv"), 2);
+    }
+
+    #[test]
+    fn runaway_repetition_is_detected_but_normal_text_is_not() {
+        let reasoning_loop = "Hmm.\n\nOK.\n\nWriting.\n\nNow.\n\nOK.\n\nEmit.\n\nLet me write it.\n\nDone.\n\nEmitting.\n\n".repeat(24);
+        assert!(looks_degenerate_repetition(&reasoning_loop));
+        let content_loop = "I will write the tool call now.\n".repeat(80);
+        assert!(looks_degenerate_repetition(&content_loop));
+        let single_line_loop = "again and again ".repeat(200);
+        assert!(looks_degenerate_repetition(&single_line_loop));
+
+        // Ordinary multi-line prose, a bulleted answer, and varied code do not trip it.
+        let prose = (1..=80)
+            .map(|i| format!("Sentence {i} covers a different point about Rust ownership, borrowing, and lifetimes.\n\n"))
+            .collect::<String>();
+        assert!(!looks_degenerate_repetition(&prose));
+        let code = (1..=80)
+            .map(|i| format!("fn handler_{i}(value: u64) -> u64 {{ value + {i} }}\n"))
+            .collect::<String>();
+        assert!(!looks_degenerate_repetition(&code));
+        assert!(!looks_degenerate_repetition("Short answer."));
+        assert!(!looks_degenerate_repetition(""));
+    }
+
+    #[test]
+    fn local_requests_send_top_level_enable_thinking_and_downgrade_turns_it_off() {
+        let dir = std::env::temp_dir();
+        let req = mock_request(
+            "127.0.0.1:9".parse().unwrap(),
+            &dir,
+            Some("high"),
+            vec![user_msg("hi")],
+        );
+        let tuning = RequestTuning {
+            output_field: "max_tokens",
+            output_cap: Some(2048),
+            include_usage: true,
+            prompt_cache_key: false,
+            cache_prompt: true,
+            local_chat_template: true,
+            top_level_enable_thinking: true,
+            omit_reasoning: false,
+            field_switches: 0,
+        };
+        let body = build_main_body(&req, &[], &[], false, &tuning, Some("high"), false, true);
+        assert_eq!(body["enable_thinking"], true);
+        assert_eq!(
+            body.pointer("/chat_template_kwargs/enable_thinking"),
+            Some(&json!(true))
+        );
+        assert_eq!(body["reasoning_effort"], "high");
+        let down = build_main_body(&req, &[], &[], false, &tuning, Some("high"), true, true);
+        assert_eq!(
+            down["enable_thinking"], false,
+            "downgrade truly disables hidden thinking on local servers"
+        );
+        assert_eq!(
+            down.pointer("/chat_template_kwargs/enable_thinking"),
+            Some(&json!(false))
+        );
+        let off = build_main_body(&req, &[], &[], false, &tuning, Some("off"), false, true);
+        assert_eq!(off["enable_thinking"], false);
+        assert!(off.get("reasoning_effort").is_none());
+
+        // Non-local OpenAI-compatible providers keep their previous shape.
+        let mut remote = req;
+        remote.provider.base_url = "https://api.example.com/v1".into();
+        let tuning = RequestTuning {
+            top_level_enable_thinking: false,
+            cache_prompt: false,
+            local_chat_template: false,
+            ..tuning
+        };
+        let remote_body =
+            build_main_body(&remote, &[], &[], false, &tuning, Some("high"), false, true);
+        assert!(remote_body.get("enable_thinking").is_none());
+        assert!(remote_body.get("chat_template_kwargs").is_none());
+        assert_eq!(remote_body["reasoning_effort"], "high");
+    }
+
+    #[test]
+    fn inline_tool_manifest_contains_exact_names_and_schemas() {
+        let defs = tools::builtin_tools();
+        let manifest = inline_tool_manifest(&defs);
+        assert!(manifest.contains("<function=TOOL_NAME>"));
+        assert!(manifest.contains("<parameter=PARAMETER_NAME>"));
+        for def in &defs {
+            let name = def
+                .pointer("/function/name")
+                .and_then(Value::as_str)
+                .unwrap();
+            let line = serde_json::to_string(def.get("function").unwrap()).unwrap();
+            assert!(
+                manifest.contains(&line),
+                "manifest must include exact schema for {name}"
+            );
+        }
+        assert!(
+            manifest.contains("\"required\":[\"command\"]"),
+            "run_command parameter names stay exact"
+        );
+    }
+
+    #[test]
+    fn repetitive_reasoning_is_aborted_early_and_retried_without_thinking() {
+        use std::net::TcpListener;
+        let dir = make_live_temp_dir("loop_recovery");
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let (_h, first) = mock_read_http(&mut s);
+            let looped = "Hmm.\n\nOK.\n\nWriting.\n\nNow.\n\nOK.\n\nEmit.\n\nLet me write it.\n\nDone.\n\nEmitting.\n\n".repeat(24);
+            mock_sse_reply(
+                &mut s,
+                &[
+                    json!({"choices":[{"index":0,"delta":{"reasoning_content": looped}}]}),
+                    json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}),
+                ],
+            );
+            let (mut s2, _) = listener.accept().unwrap();
+            let (_h, second) = mock_read_http(&mut s2);
+            mock_sse_reply(
+                &mut s2,
+                &[
+                    json!({"choices":[{"index":0,"delta":{"content":"Recovered after the loop."}}]}),
+                    json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}),
+                ],
+            );
+            (first, second)
+        });
+        let req = mock_request(addr, &dir, Some("high"), vec![user_msg("Do the task.")]);
+        let mut events = Vec::new();
+        let metrics = run_turn_with_metrics(req, |ev| events.push(ev));
+        let (first, second) = server.join().unwrap();
+        assert_eq!(metrics.error, None, "{events:?}");
+        assert_eq!(
+            metrics.steps, 2,
+            "aborted loop attempt plus the recovered answer"
+        );
+        assert_eq!(metrics.loop_recoveries, 1);
+        assert_eq!(metrics.final_content, "Recovered after the loop.");
+        assert_eq!(first["enable_thinking"], true);
+        assert_eq!(
+            second["enable_thinking"], false,
+            "retry turns hidden thinking off"
+        );
+        assert_eq!(
+            second.pointer("/chat_template_kwargs/enable_thinking"),
+            Some(&json!(false))
+        );
+        assert_eq!(second["reasoning_effort"], "low");
+        let retry_messages = second["messages"].as_array().unwrap();
+        assert!(
+            retry_messages.iter().all(|m| {
+                m.get("reasoning_content")
+                    .and_then(Value::as_str)
+                    .is_none_or(|r| r.len() < 500)
+            }),
+            "the degenerate reasoning loop must not be fed back into the retry"
+        );
+        assert!(retry_messages.iter().any(|m| {
+            m.get("content")
+                .and_then(Value::as_str)
+                .is_some_and(|c| c.contains("repetition loop"))
+        }));
+        assert!(events.iter().any(
+            |ev| matches!(ev, StreamEvent::Status(s) if s.contains("Repetition loop detected"))
+        ));
+        assert!(events.iter().any(|ev| matches!(ev, StreamEvent::Done)));
+        let _ = fs::remove_dir_all(dir);
+    }
 
     #[test]
     #[ignore]
     fn live_search_probe() {
         let report = blackwall_search::probe_live().unwrap();
-        println!("=== LIVE PROVIDER PROBE ===\n{}", serde_json::to_string_pretty(&report).unwrap());
+        println!(
+            "=== LIVE PROVIDER PROBE ===\n{}",
+            serde_json::to_string_pretty(&report).unwrap()
+        );
 
         for (label, prof, fetch_top) in [
             ("balanced", Some("balanced"), 1),
