@@ -377,8 +377,9 @@ fn clip_label(s: &str, max_chars: usize) -> String {
     out
 }
 
-/// Per-turn state for the empty-web-search hint. Repeated tool calls are never
-/// deduplicated or blocked: every call the model makes is honored.
+/// Per-turn state for the empty-web-search hint. This layer itself does not
+/// block calls; the harness may reuse an exact consecutive read-only batch
+/// above it when no state-changing call happened in between.
 #[derive(Debug, Default)]
 pub struct ToolSession {
     consecutive_empty_searches: usize,

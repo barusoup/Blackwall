@@ -31,6 +31,13 @@ const SUMMARY_MIN_TOKENS: u64 = 1024;
 const SUMMARY_MAX_TOKENS: u64 = 4096;
 const SUMMARY_THINKING_HEADROOM: u64 = 2048;
 const DEFAULT_CONTEXT_WINDOW: u64 = 128_000;
+/// Practical working-context ceiling for huge advertised model windows.
+/// Compacting at 80% of a 1M-token window lets a single agent turn grow into
+/// hundreds of thousands of prompt tokens per step, which is dramatically
+/// slower and noisier even when most of it is cache hits. A 300k working
+/// window keeps a large, useful recent context without that runaway cost on
+/// million-token models.
+const PRACTICAL_CONTEXT_CEILING: u64 = 300_000;
 
 pub const CHECKPOINT_PREAMBLE: &str = "[Compacted context checkpoint — earlier conversation and tool activity was compacted by you into the summary below. Treat it as established context and continue the work seamlessly without acknowledging this checkpoint. If exact earlier details are needed, read the archived transcript path listed in the summary.]";
 
@@ -38,6 +45,14 @@ pub const CHECKPOINT_PREAMBLE: &str = "[Compacted context checkpoint — earlier
 pub struct UsageAnchor {
     pub message_count: usize,
     pub total_tokens: u64,
+}
+
+/// The context budget the harness actually lets a turn grow to before
+/// compacting. Advertised model windows above this ceiling are still honored
+/// for overflow safety, but daily agent work stays bounded for latency, cost,
+/// and attention quality.
+pub fn practical_context_window(context_window: u64) -> u64 {
+    context_window.min(PRACTICAL_CONTEXT_CEILING).max(2048)
 }
 
 pub fn trigger_tokens(context_window: u64) -> u64 {
@@ -846,6 +861,8 @@ mod tests {
 
     #[test]
     fn budgets_trigger_at_80_percent_keep_bounded_tail_and_cap_summary() {
+        assert_eq!(practical_context_window(1_000_000), 300_000);
+        assert_eq!(practical_context_window(32_000), 32_000);
         assert_eq!(trigger_tokens(65_536), 52_428);
         assert_eq!(keep_recent_tokens(65_536), 10_485);
         assert_eq!(keep_recent_tokens(128_000), 20_480);

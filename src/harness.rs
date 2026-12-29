@@ -90,6 +90,14 @@ pub struct TurnMetrics {
     pub loop_recoveries: u32,
     /// Times a local provider's model had to be reloaded mid-turn.
     pub model_reloads: u32,
+    /// Automatic completion nudges issued when a model stopped prematurely.
+    pub completion_nudges: u32,
+    /// Identical read-only tool batches skipped after the first result.
+    pub duplicate_readonly_batches: u32,
+    /// Progress warnings issued when a model repeated the same work.
+    pub stagnation_nudges: u32,
+    /// One-shot recovery nudges after a failed tool batch.
+    pub failure_recovery_nudges: u32,
     pub compaction_prompt_tokens: u64,
     pub compaction_cached_tokens: u64,
     pub compaction_completion_tokens: u64,
@@ -904,7 +912,7 @@ fn build_main_body(
         "messages": messages,
         "stream": stream,
     });
-    if !tool_defs.is_empty() {
+    if !tool_defs.is_empty() && !req.provider.inline_tools {
         body["tools"] = Value::Array(tool_defs.to_vec());
     }
     if stream && tuning.include_usage {
@@ -1321,6 +1329,10 @@ fn write_turn_telemetry(
         "http_retries": metrics.http_retries,
         "loop_recoveries": metrics.loop_recoveries,
         "model_reloads": metrics.model_reloads,
+        "completion_nudges": metrics.completion_nudges,
+        "duplicate_readonly_batches": metrics.duplicate_readonly_batches,
+        "stagnation_nudges": metrics.stagnation_nudges,
+        "failure_recovery_nudges": metrics.failure_recovery_nudges,
         "step_usage": metrics.step_usage.iter().map(|(step, u)| json!({
             "step": step,
             "prompt_tokens": u.prompt_tokens,
@@ -2034,6 +2046,494 @@ Available tools (one JSON definition per line):\n",
     out
 }
 
+/// Bounded automatic nudges when a model ends a turn by offering to continue
+/// or leaving its own plan unfinished. This is a completion quality guard,
+/// not a tool-step ceiling: it only fires on explicit premature-stop language.
+const COMPLETION_NUDGE_LIMIT: u32 = 3;
+const STAGNATION_NUDGE_LIMIT: u32 = 3;
+
+fn contains_any(haystack: &str, needles: &[&str]) -> bool {
+    needles.iter().any(|needle| haystack.contains(needle))
+}
+
+fn tail_chars(s: &str, max_chars: usize) -> &str {
+    let mut count = 0usize;
+    for (idx, _) in s.char_indices().rev() {
+        count += 1;
+        if count >= max_chars {
+            return &s[idx..];
+        }
+    }
+    s
+}
+
+fn contains_action_word(s: &str) -> bool {
+    const ACTION_WORDS: &[&str] = &[
+        "add",
+        "apply",
+        "build",
+        "change",
+        "complete",
+        "continue",
+        "create",
+        "edit",
+        "finish",
+        "fix",
+        "go",
+        "implement",
+        "install",
+        "keep",
+        "make",
+        "move",
+        "proceed",
+        "remove",
+        "run",
+        "test",
+        "update",
+        "write",
+    ];
+    s.split(|c: char| !c.is_alphanumeric() && c != '_')
+        .any(|token| ACTION_WORDS.contains(&token))
+}
+
+/// Whether a user prompt is asking for work to be done rather than asking for
+/// a plan, explanation, or a plain factual answer.
+fn user_request_wants_action(prompt: &str) -> bool {
+    let p = prompt.trim().to_ascii_lowercase();
+    if p.is_empty() {
+        return false;
+    }
+    if contains_any(
+        &p,
+        &[
+            "make a plan",
+            "write a plan",
+            "create a plan",
+            "give me a plan",
+            "just a plan",
+            "plan only",
+            "only a plan",
+            "don't implement",
+            "do not implement",
+            "just explain",
+            "only explain",
+        ],
+    ) {
+        return false;
+    }
+    let question_led = [
+        "how ", "what ", "why ", "when ", "where ", "which ", "who ", "is ", "are ", "does ",
+        "do ", "did ",
+    ]
+    .iter()
+    .any(|prefix| p.starts_with(prefix));
+    let request_modal = contains_any(
+        &p,
+        &[
+            "can you",
+            "could you",
+            "would you",
+            "will you",
+            "please ",
+            "let's ",
+            "i need you to",
+            "help me",
+        ],
+    );
+    if question_led && !request_modal {
+        return false;
+    }
+    const ACTION_WORDS: &[&str] = &[
+        "add",
+        "analyze",
+        "apply",
+        "build",
+        "change",
+        "check",
+        "clean",
+        "complete",
+        "configure",
+        "create",
+        "debug",
+        "delete",
+        "deploy",
+        "design",
+        "edit",
+        "ensure",
+        "examine",
+        "execute",
+        "find",
+        "finish",
+        "fix",
+        "generate",
+        "handle",
+        "implement",
+        "improve",
+        "inspect",
+        "install",
+        "investigate",
+        "make",
+        "migrate",
+        "move",
+        "optimize",
+        "polish",
+        "read",
+        "refactor",
+        "release",
+        "remove",
+        "rename",
+        "repair",
+        "replace",
+        "reproduce",
+        "research",
+        "resolve",
+        "run",
+        "set",
+        "setup",
+        "solve",
+        "test",
+        "update",
+        "validate",
+        "verify",
+        "write",
+    ];
+    if p.split(|c: char| !c.is_alphanumeric() && c != '_')
+        .any(|token| ACTION_WORDS.contains(&token))
+    {
+        return true;
+    }
+    // Declarative troubleshooting context is usually an implicit request to act.
+    !p.ends_with('?')
+        && contains_any(
+            &p,
+            &[
+                "problem",
+                "issue",
+                "bug",
+                "error",
+                "broken",
+                "doesn't work",
+                "not working",
+                "failing",
+                "crash",
+                "need help",
+                "we need",
+                "i want",
+                "want to",
+            ],
+        )
+}
+
+/// Do not auto-nudge when the model is genuinely blocked on a user-only secret
+/// or an unauthorized destructive action.
+fn reply_blocked_on_missing_user_input(lower: &str) -> bool {
+    let sensitive = contains_any(
+        lower,
+        &[
+            "api key",
+            "api_key",
+            "access token",
+            "credentials",
+            "credential",
+            "password",
+            "secret key",
+            "private key",
+            "login",
+            "sign in",
+            "authentication",
+        ],
+    );
+    let asking = contains_any(
+        lower,
+        &[
+            "provide",
+            "need",
+            "missing",
+            "don't have",
+            "do not have",
+            "enter",
+            "paste",
+            "share",
+            "give me",
+            "without",
+        ],
+    );
+    if sensitive && asking {
+        return true;
+    }
+    let destructive = contains_any(
+        lower,
+        &[
+            "delete",
+            "overwrite",
+            "destroy",
+            "drop table",
+            "rm -rf",
+            "irreversible",
+        ],
+    );
+    let approval = contains_any(
+        lower,
+        &[
+            "permission",
+            "authorize",
+            "authorization",
+            "approval",
+            "are you sure",
+            "need your confirmation",
+        ],
+    );
+    destructive && approval
+}
+
+fn last_question_fragment(lower: &str) -> &str {
+    let trimmed = lower
+        .trim_end_matches(|c: char| c.is_whitespace() || matches!(c, '.' | '!' | '"' | '\'' | '`'));
+    if !trimmed.ends_with('?') {
+        return "";
+    }
+    let q = trimmed.len() - 1;
+    let before = &trimmed[..q];
+    let start = before
+        .char_indices()
+        .rev()
+        .find(|(_, c)| matches!(c, '.' | '!' | '?' | '\n'))
+        .map(|(i, c)| i + c.len_utf8())
+        .unwrap_or(0);
+    &trimmed[start..=q]
+}
+
+/// Detect a final reply that is clearly a premature stop: it offers to
+/// continue, stops at a plan, leaves its own work unfinished, or asks the user
+/// to choose an ordinary implementation detail before investigating.
+fn premature_completion_reason(
+    user_prompt: &str,
+    reply: &str,
+    tool_calls_in_turn: usize,
+) -> Option<&'static str> {
+    if !user_request_wants_action(user_prompt) {
+        return None;
+    }
+    let lower = reply.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return Some("empty final reply");
+    }
+    if reply_blocked_on_missing_user_input(&lower) {
+        return None;
+    }
+
+    // Explicit "want me to continue?" offers in the closing portion of a reply.
+    let probe = tail_chars(&lower, 500);
+    for phrase in [
+        "would you like me to ",
+        "do you want me to ",
+        "should i ",
+        "shall i ",
+        "want me to ",
+        "let me know if you want me to ",
+        "let me know if you'd like me to ",
+        "let me know if i should ",
+    ] {
+        if let Some(idx) = probe.rfind(phrase) {
+            let tail = &probe[idx + phrase.len()..];
+            let end = tail
+                .find(|c: char| matches!(c, '.' | '?' | '!' | '\n'))
+                .unwrap_or(tail.len());
+            let after = tail[end..]
+                .trim_matches(|c: char| c.is_whitespace() || matches!(c, '.' | '?' | '!' | '\n'));
+            if after.is_empty() && contains_action_word(&tail[..end]) {
+                return Some("asked the user for permission to continue");
+            }
+        }
+    }
+
+    // The model's own reply says work is still outstanding.
+    if contains_any(
+        &lower,
+        &[
+            "here's the plan",
+            "here is the plan",
+            "implementation plan:",
+            "my plan:",
+            "next steps:",
+            "next step:",
+            "remaining work",
+            "remaining tasks",
+            "work remaining",
+            "not yet implemented",
+            "not yet complete",
+            "not complete yet",
+            "haven't implemented",
+            "have not implemented",
+            "haven't finished",
+            "have not finished",
+            "still need to",
+            "still needs to",
+            "still remains",
+            "still remaining",
+            "to complete this, i",
+            "to finish this, i",
+            "to complete the task, i",
+            "to finish the task, i",
+            "i can continue",
+            "i can proceed",
+            "i can go ahead",
+            "i'll continue",
+            "i will continue",
+            "i'll proceed",
+            "i will proceed",
+            "i'll also need",
+            "we still need",
+            "there is still",
+            "next, i will",
+            "next i will",
+            "next, i'll",
+            "next i'll",
+            "next, i can",
+            "then i will",
+            "then i'll",
+            "now i need to",
+            "awaiting your confirmation",
+            "awaiting your approval",
+            "waiting for your confirmation",
+            "waiting for your approval",
+            "once you confirm",
+            "if you confirm",
+            "please confirm and i",
+            "confirm and i'll",
+            "ready for the next step",
+            "ready to proceed",
+            "ready to move on",
+            "say the word",
+            "i'll wait for your",
+            "i will wait for your",
+        ],
+    ) {
+        return Some("left work unfinished in its own reply");
+    }
+
+    // A question that is itself a continuation check.
+    let question = last_question_fragment(&lower);
+    if !question.is_empty()
+        && contains_any(
+            question,
+            &[
+                "continue",
+                "proceed",
+                "go ahead",
+                "keep going",
+                "move on",
+                "next step",
+                "implement",
+                "finish",
+                "apply",
+                "make those changes",
+                "add tests",
+            ],
+        )
+    {
+        return Some("ended with a question offering to continue");
+    }
+
+    // No tools yet: a plan or future-tense promise is not a delivered result.
+    if tool_calls_in_turn == 0 {
+        if contains_any(
+            &lower,
+            &[
+                "let me outline",
+                "i'll start by",
+                "i will start by",
+                "i'm going to",
+                "i am going to",
+                "my approach:",
+                "approach:",
+            ],
+        ) {
+            return Some("described an approach without executing it");
+        }
+        // Clarification-only endings on an actionable task usually mean the
+        // model should inspect the workspace and choose a sensible default.
+        if !question.is_empty()
+            && lower.split_whitespace().count() <= 140
+            && !contains_any(
+                question,
+                &[
+                    "anything else",
+                    "more detail",
+                    "an example",
+                    "like an example",
+                    "what else",
+                ],
+            )
+            && contains_any(
+                question,
+                &[
+                    "clarif",
+                    "what do you mean",
+                    "could you specify",
+                    "can you specify",
+                    "which ",
+                    "what would you like",
+                    "how would you like",
+                    "could you provide",
+                    "can you provide",
+                    "please provide",
+                    "what should i",
+                    "which one",
+                    "what exactly",
+                    "do you want me to",
+                    "should i",
+                ],
+            )
+        {
+            return Some("asked for clarification before investigating");
+        }
+    }
+
+    None
+}
+
+fn completion_nudge(reason: &str, had_tool_work: bool) -> String {
+    let lead = if reason == "asked the user for permission to continue"
+        || reason == "ended with a question offering to continue"
+    {
+        "Do not ask the user whether to proceed; they already requested the work."
+    } else if reason == "presented a plan without executing it"
+        || reason == "described an approach without executing it"
+    {
+        "Execute the work now with tools instead of stopping at a plan or approach."
+    } else {
+        "Continue the task instead of stopping early."
+    };
+    let work = if had_tool_work {
+        "Finish every remaining edit and verification step you can perform with the available tools, then give the final summary."
+    } else {
+        "Start making the changes with tools, complete the task, verify the result, and only then give the final summary."
+    };
+    format!(
+        "{lead} {work} If a minor detail is ambiguous, choose a reasonable default and state it. Ask the user only if a required credential/permission is genuinely unavailable or the next action is an unauthorized irreversible change."
+    )
+}
+
+fn failure_recovery_nudge() -> &'static str {
+    "One or more tool calls in the previous step failed. Before stopping, inspect the exact error and try to recover: fix the path or arguments, use the right tool, or try an alternative approach, then verify the result. Only stop if the blocker is genuinely unrecoverable or needs a user-only credential or permission; in that case explain exactly what is missing. Do not ask the user to perform ordinary work the tools can do."
+}
+fn call_batch_fingerprint(calls: &[PreparedCall]) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for call in calls {
+        for byte in call
+            .name
+            .bytes()
+            .chain(std::iter::once(0xff))
+            .chain(call.args_str.bytes())
+            .chain(std::iter::once(0xfe))
+        {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+    hash
+}
 pub fn run_turn_with_metrics(req: RunRequest, on_event: impl FnMut(StreamEvent)) -> TurnMetrics {
     run_turn_inner(req, on_event)
 }
@@ -2083,8 +2583,9 @@ fn run_turn_inner(req: RunRequest, mut on_event: impl FnMut(StreamEvent)) -> Tur
     }
     let base_tool_count = tool_defs.len();
 
-    let context_window =
+    let advertised_window =
         compaction::resolve_context_window(&req.provider, &req.model_id, is_builtin);
+    let context_window = compaction::practical_context_window(advertised_window);
     let trigger_at = compaction::trigger_tokens(context_window);
     let keep_recent = compaction::keep_recent_tokens(context_window);
     let summary_tokens = compaction::summary_request_tokens(context_window);
@@ -2098,8 +2599,10 @@ fn run_turn_inner(req: RunRequest, mut on_event: impl FnMut(StreamEvent)) -> Tur
     // day, or skill installation, so it is a durable cache prefix.
     let mut system_prompt = build_system_prompt(&[], &req.project_dir);
     if req.provider.inline_tools {
-        // Native tool definitions are still sent for gateways that understand
-        // them; this text manifest is the fallback for wrappers that drop them.
+        // The provider is configured for text-manifest tool calling because
+        // its gateway drops/mangles the native tools array. Put the schemas
+        // in the static prefix once and omit the redundant native array from
+        // every request; the harness still parses the raw calls normally.
         let mut manifest_defs = tool_defs.clone();
         manifest_defs.extend(mcp_manager.tool_definitions());
         system_prompt.push_str(&inline_tool_manifest(&manifest_defs));
@@ -2185,6 +2688,17 @@ fn run_turn_inner(req: RunRequest, mut on_event: impl FnMut(StreamEvent)) -> Tur
     let mut next_compact_retry = 0u64;
     let mut pending_force_compact: Option<String> = None;
     let mut last_lifecycle_attempt: Option<Instant> = None;
+    let last_user_prompt = req
+        .history
+        .iter()
+        .rev()
+        .find(|m| m.role == "user")
+        .map(|m| m.content.clone())
+        .unwrap_or_default();
+    let mut last_tool_batch_fp: Option<u64> = None;
+    let mut tool_batch_repeat_count: u32 = 0;
+    let mut last_readonly_batch_ok = false;
+    let mut last_batch_failures: usize = 0;
 
     on_event(StreamEvent::Status("Thinking…".into()));
 
@@ -2787,6 +3301,51 @@ fn run_turn_inner(req: RunRequest, mut on_event: impl FnMut(StreamEvent)) -> Tur
             && !empty_finish
         {
             let final_reply = format!("{final_content_so_far}{assistant_content}");
+            // A complete-looking reply can still be a premature stop: a plan
+            // without execution, "would you like me to continue?", or a
+            // status that leaves its own steps unfinished. Treat that text as
+            // working narration and continue automatically with a bounded
+            // number of nudges instead of turning the user into a supervisor.
+            let final_lower = final_reply.to_ascii_lowercase();
+            let mut auto_nudge: Option<(String, bool)> = None;
+            if metrics.completion_nudges < COMPLETION_NUDGE_LIMIT
+                && let Some(reason) =
+                    premature_completion_reason(&last_user_prompt, &final_reply, metrics.tool_calls)
+            {
+                auto_nudge = Some((completion_nudge(reason, metrics.tool_calls > 0), false));
+            } else if last_batch_failures > 0
+                && metrics.failure_recovery_nudges == 0
+                && user_request_wants_action(&last_user_prompt)
+                && !reply_blocked_on_missing_user_input(&final_lower)
+            {
+                auto_nudge = Some((failure_recovery_nudge().to_string(), true));
+            }
+            if let Some((nudge, from_tool_failure)) = auto_nudge {
+                if from_tool_failure {
+                    metrics.failure_recovery_nudges += 1;
+                    last_batch_failures = 0;
+                    on_event(StreamEvent::Status(
+                        "Recovering from tool failure automatically…".into(),
+                    ));
+                } else {
+                    metrics.completion_nudges += 1;
+                    on_event(StreamEvent::Status(format!(
+                        "Continuing task automatically ({} of {})…",
+                        metrics.completion_nudges, COMPLETION_NUDGE_LIMIT
+                    )));
+                }
+                emitted_content_before_tool = true;
+                interim_content_bytes = emitted_content_bytes;
+                final_content_so_far.clear();
+                final_leading_separator_bytes = 0;
+                messages.push(json!({ "role": "assistant", "content": final_reply }));
+                messages.push(json!({ "role": "user", "content": nudge }));
+                if sidecar_enabled {
+                    let _ = crate::transcript::save(&req.thread_id, &messages);
+                }
+                step += 1;
+                continue 'turn;
+            }
             metrics.final_content = final_reply.clone();
             let leading_separator = final_leading_separator_bytes
                 + if final_content_so_far.is_empty() {
@@ -3058,15 +3617,63 @@ fn run_turn_inner(req: RunRequest, mut on_event: impl FnMut(StreamEvent)) -> Tur
         }
         messages.push(assistant_msg);
 
-        let outputs = execute_calls(
-            &prepared,
-            &req.project_dir,
-            &req.cancel,
-            &mcp_manager,
-            &skill_manager,
-            &mut session,
-            &mut on_event,
-        );
+        let batch_fp = call_batch_fingerprint(&prepared);
+        let read_only_batch = prepared
+            .iter()
+            .all(|c| !c.name.starts_with("mcp__") && tools::is_read_only_tool(&c.name));
+        let same_batch = last_tool_batch_fp == Some(batch_fp);
+        tool_batch_repeat_count = if same_batch {
+            tool_batch_repeat_count.saturating_add(1)
+        } else {
+            1
+        };
+        last_tool_batch_fp = Some(batch_fp);
+        let duplicate_read_batch = read_only_batch && same_batch && last_readonly_batch_ok;
+        let outputs = if duplicate_read_batch {
+            // Exact repeated read-only calls are guaranteed to have the same
+            // result when no state-changing call happened in between. Reuse
+            // the result already in the transcript instead of paying for the
+            // duplicate execution and sending the same large payload again.
+            metrics.duplicate_readonly_batches += 1;
+            for c in &prepared {
+                on_event(StreamEvent::ToolEvent(format!(
+                    "Reused prior {} result",
+                    c.name
+                )));
+            }
+            prepared
+                .iter()
+                .map(|c| {
+                    (
+                        c.id.clone(),
+                        "[Harness: identical read-only call batch already ran in the immediately previous step; its result is unchanged and is available above. This duplicate was not executed. Reuse the previous result and take the next concrete step; do not repeat it.]".to_string(),
+                        Vec::new(),
+                    )
+                })
+                .collect()
+        } else {
+            let outs = execute_calls(
+                &prepared,
+                &req.project_dir,
+                &req.cancel,
+                &mcp_manager,
+                &skill_manager,
+                &mut session,
+                &mut on_event,
+            );
+            if read_only_batch {
+                last_readonly_batch_ok = outs
+                    .iter()
+                    .all(|(_, out, _)| !out.trim_start().starts_with("error:"));
+            } else {
+                last_readonly_batch_ok = false;
+            }
+            outs
+        };
+        last_batch_failures = outputs
+            .iter()
+            .filter(|(_, output, _)| output.trim_start().starts_with("error:"))
+            .count();
         for (id, output, images) in outputs.into_iter() {
             // Every tool result reaches the model in full. There is no
             // harness-side character budget that drops the middle of a result.
@@ -3104,6 +3711,38 @@ fn run_turn_inner(req: RunRequest, mut on_event: impl FnMut(StreamEvent)) -> Tur
                     "tool_call_id": id,
                     "content": shaped
                 }));
+            }
+        }
+        let repeated_mutating_batch =
+            !read_only_batch && same_batch && tool_batch_repeat_count >= 2;
+        if duplicate_read_batch || repeated_mutating_batch {
+            if read_only_batch && tool_batch_repeat_count > STAGNATION_NUDGE_LIMIT.saturating_add(2)
+            {
+                let msg =
+                    "agent stalled repeating the same read-only tool batch with no new information"
+                        .to_string();
+                metrics.error = Some(msg.clone());
+                on_event(StreamEvent::Error(msg));
+                return metrics;
+            }
+            if metrics.stagnation_nudges < STAGNATION_NUDGE_LIMIT {
+                metrics.stagnation_nudges += 1;
+                downgrade_reasoning = true;
+                let note = if duplicate_read_batch {
+                    format!(
+                        "[Harness progress check: the exact same read-only tool batch has now been requested {} times in a row. Its results are unchanged and are already above. Do not call it again. Take a different concrete action to make progress, or if the task is complete, give the final answer now.]",
+                        tool_batch_repeat_count
+                    )
+                } else {
+                    format!(
+                        "[Harness progress check: the exact same tool batch was repeated {} times in a row. If it failed, inspect the error and change the arguments; if it succeeded, move on to the next step or finish. Do not repeat unchanged calls.]",
+                        tool_batch_repeat_count
+                    )
+                };
+                messages.push(json!({ "role": "user", "content": note }));
+                on_event(StreamEvent::Status(
+                    "Repeated tool batch — redirecting…".into(),
+                ));
             }
         }
         if sidecar_enabled {
@@ -6209,5 +6848,272 @@ line three</parameter></invoke>
                 Err(e) => println!("\n=== SEARCH [{label}] ERR: {e}"),
             }
         }
+    }
+
+    #[test]
+    fn premature_completion_guard_detects_handoff_language_without_false_positives() {
+        let task = "Implement the parser fix and run tests.";
+        assert!(
+            premature_completion_reason(
+                task,
+                "I reviewed the code. Would you like me to implement the fix now?",
+                0,
+            )
+            .is_some()
+        );
+        assert!(
+            premature_completion_reason(
+                task,
+                "Here's the plan:\n1. Update parser.rs\n2. Run tests.",
+                0,
+            )
+            .is_some()
+        );
+        assert!(
+            premature_completion_reason(
+                task,
+                "I've updated the first file. Next, I'll update the second file and run tests.",
+                1,
+            )
+            .is_some()
+        );
+        assert!(
+            premature_completion_reason(
+                task,
+                "I can continue with the tests. Should I proceed?",
+                1,
+            )
+            .is_some()
+        );
+        assert!(
+            premature_completion_reason(
+                task,
+                "Implemented the parser fix in parser.rs and ran the test suite; all tests pass.",
+                2,
+            )
+            .is_none()
+        );
+        assert!(
+            premature_completion_reason(task, "Please provide your API key so I can continue.", 0,)
+                .is_none(),
+            "a genuine user-only credential request must not be nudged"
+        );
+        assert!(
+            premature_completion_reason(
+                "What does parser.rs do?",
+                "It parses the input format. Would you like me to implement changes?",
+                0,
+            )
+            .is_none(),
+            "pure questions should not be forced into implementation"
+        );
+        assert!(
+            premature_completion_reason(
+                task,
+                "Done. Let me know if you'd like an explanation.",
+                2,
+            )
+            .is_none(),
+            "ordinary closing courtesy is not an unfinished-task signal"
+        );
+        assert!(
+            premature_completion_reason(
+                task,
+                "Should I add a helper? I added one and verified it.",
+                2,
+            )
+            .is_none(),
+            "a rhetorical question followed by completed work is not a handoff"
+        );
+    }
+
+    #[test]
+    fn premature_handoff_auto_continues_and_keeps_only_the_final_reply() {
+        use std::net::TcpListener;
+        let dir = make_live_temp_dir("completion_guard");
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut s1, _) = listener.accept().unwrap();
+            let (_h1, _b1) = mock_read_http(&mut s1);
+            mock_sse_reply(
+                &mut s1,
+                &[
+                    json!({"choices":[{"index":0,"delta":{"content":"I reviewed the code. Would you like me to implement the fix now?"}}]}),
+                    json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}),
+                ],
+            );
+            let (mut s2, _) = listener.accept().unwrap();
+            let (_h2, b2) = mock_read_http(&mut s2);
+            mock_sse_reply(
+                &mut s2,
+                &[
+                    json!({"choices":[{"index":0,"delta":{"content":"Implemented the fix and verified it."}}]}),
+                    json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}),
+                ],
+            );
+            b2
+        });
+        let req = mock_request(
+            addr,
+            &dir,
+            Some("high"),
+            vec![user_msg("Implement the parser fix and run tests.")],
+        );
+        let metrics = run_turn_with_metrics(req, |_| {});
+        assert_eq!(metrics.completion_nudges, 1);
+        assert_eq!(
+            metrics.final_content,
+            "Implemented the fix and verified it."
+        );
+        assert_eq!(metrics.steps, 2);
+        let b2 = server.join().unwrap();
+        let msgs = b2["messages"].as_array().unwrap();
+        assert!(msgs.iter().any(|m| {
+            m["role"] == "user"
+                && m["content"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("Do not ask the user whether to proceed")
+        }));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn repeated_readonly_tool_batch_is_reused_instead_of_reexecuted() {
+        use std::net::TcpListener;
+        let dir = make_live_temp_dir("readonly_dedupe");
+        fs::write(dir.join("note.txt"), "DEDUPE_NOTE").unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut s, _) = listener.accept().unwrap();
+                let (_h, _b) = mock_read_http(&mut s);
+                mock_sse_reply(
+                    &mut s,
+                    &[
+                        json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_r","type":"function","function":{"name":"read_file","arguments":"{\"path\":\"note.txt\"}"}}]}}]}),
+                        json!({"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}),
+                    ],
+                );
+            }
+            let (mut s3, _) = listener.accept().unwrap();
+            let (_h3, b3) = mock_read_http(&mut s3);
+            mock_sse_reply(
+                &mut s3,
+                &[
+                    json!({"choices":[{"index":0,"delta":{"content":"Done after reading note.txt."}}]}),
+                    json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}),
+                ],
+            );
+            b3
+        });
+        let req = mock_request(
+            addr,
+            &dir,
+            Some("high"),
+            vec![user_msg("Read note.txt and report what it says.")],
+        );
+        let metrics = run_turn_with_metrics(req, |_| {});
+        assert_eq!(metrics.duplicate_readonly_batches, 1);
+        assert_eq!(metrics.final_content, "Done after reading note.txt.");
+        assert_eq!(metrics.steps, 3);
+        let b3 = server.join().unwrap();
+        let rendered = b3.to_string();
+        assert!(
+            rendered.contains("DEDUPE_NOTE"),
+            "first result must reach the model"
+        );
+        assert!(
+            rendered.contains("identical read-only call batch already ran"),
+            "the duplicate call should be replaced with a compact reuse note: {rendered}"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn inline_tool_providers_do_not_resend_the_native_tools_array() {
+        let dir = make_live_temp_dir("inline_body");
+        let mut req = mock_request(
+            "127.0.0.1:1".parse().unwrap(),
+            &dir,
+            Some("high"),
+            vec![user_msg("Read note.txt.")],
+        );
+        req.provider.inline_tools = true;
+        let tuning = RequestTuning {
+            output_field: "max_tokens",
+            output_cap: Some(2048),
+            include_usage: true,
+            prompt_cache_key: false,
+            cache_prompt: false,
+            local_chat_template: false,
+            top_level_enable_thinking: false,
+            omit_reasoning: false,
+            field_switches: 0,
+        };
+        let tools =
+            vec![json!({"type":"function","function":{"name":"read_file","parameters":{}}})];
+        let body = build_main_body(&req, &[], &tools, false, &tuning, None, false, true);
+        assert!(
+            body.get("tools").is_none(),
+            "inline manifest already carries schemas; resending native tools duplicates tokens"
+        );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn failed_tool_batch_gets_one_recovery_nudge_before_giving_up() {
+        use std::net::TcpListener;
+        let dir = make_live_temp_dir("failure_nudge");
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut s1, _) = listener.accept().unwrap();
+            let (_h1, _b1) = mock_read_http(&mut s1);
+            mock_sse_reply(
+                &mut s1,
+                &[
+                    json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_missing","type":"function","function":{"name":"read_file","arguments":"{\"path\":\"missing.txt\"}"}}]}}]}),
+                    json!({"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}),
+                ],
+            );
+            let (mut s2, _) = listener.accept().unwrap();
+            let (_h2, _b2) = mock_read_http(&mut s2);
+            mock_sse_reply(
+                &mut s2,
+                &[
+                    json!({"choices":[{"index":0,"delta":{"content":"I couldn't read missing.txt."}}]}),
+                    json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}),
+                ],
+            );
+            let (mut s3, _) = listener.accept().unwrap();
+            let (_h3, b3) = mock_read_http(&mut s3);
+            mock_sse_reply(
+                &mut s3,
+                &[
+                    json!({"choices":[{"index":0,"delta":{"content":"Checked the workspace; missing.txt does not exist and note.txt is the available text file."}}]}),
+                    json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}),
+                ],
+            );
+            b3
+        });
+        let req = mock_request(
+            addr,
+            &dir,
+            Some("high"),
+            vec![user_msg("Read missing.txt and summarize it.")],
+        );
+        let metrics = run_turn_with_metrics(req, |_| {});
+        assert_eq!(metrics.failure_recovery_nudges, 1);
+        assert_eq!(metrics.completion_nudges, 0);
+        assert_eq!(metrics.steps, 3);
+        assert!(metrics.final_content.contains("Checked the workspace"));
+        let b3 = server.join().unwrap();
+        let rendered = b3.to_string();
+        assert!(rendered.contains("One or more tool calls in the previous step failed"));
+        assert!(rendered.contains("inspect the exact error"));
+        let _ = fs::remove_dir_all(&dir);
     }
 }
