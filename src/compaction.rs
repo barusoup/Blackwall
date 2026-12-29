@@ -590,6 +590,12 @@ pub fn request_checkpoint(call: CheckpointCall<'_>) -> Result<CheckpointOutcome,
             if let Some(kwargs) = kwargs {
                 kwargs.insert("enable_thinking".into(), json!(false));
             }
+            // Qwen4's template rejects enable_thinking=false alongside a
+            // non-off reasoning_effort. The warm body carries the main call's
+            // effort; switch it off with the thinking switch.
+            if call.model_id == crate::builtin::PACK_OF_PUPS_MODEL_ID {
+                b["reasoning_effort"] = json!("off");
+            }
         } else if let Some(effort) = b.get("reasoning_effort").and_then(Value::as_str) {
             if !effort.eq_ignore_ascii_case("off") {
                 b["reasoning_effort"] = json!("low");
@@ -609,6 +615,9 @@ pub fn request_checkpoint(call: CheckpointCall<'_>) -> Result<CheckpointOutcome,
         });
         if call.is_builtin || call.local_chat_template {
             b["chat_template_kwargs"] = json!({ "enable_thinking": false });
+        }
+        if call.model_id == crate::builtin::PACK_OF_PUPS_MODEL_ID {
+            b["reasoning_effort"] = json!("off");
         }
         if call.is_builtin {
             b["cache_prompt"] = json!(true);
@@ -822,7 +831,9 @@ pub fn resolve_context_window(provider: &ProviderConfig, model_id: &str, is_buil
         return n;
     }
     if is_builtin {
-        return crate::builtin::BUILTIN_CTX as u64;
+        return crate::builtin::BuiltinModel::from_id(model_id)
+            .map(|m| m.context_tokens() as u64)
+            .unwrap_or(crate::builtin::BUILTIN_CTX as u64);
     }
     let key = format!("{}::{}", provider.base_url.trim_end_matches('/'), model_id);
     if let Some(n) = context_window_cache()

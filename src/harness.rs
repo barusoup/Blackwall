@@ -935,7 +935,17 @@ fn build_main_body(
                 if tuning.top_level_enable_thinking {
                     body["enable_thinking"] = json!(think);
                 }
-                if !is_builtin && !level.eq_ignore_ascii_case("off") {
+                // Pack of Pups' Qwen4 chat template exposes distinct off/low/
+                // high/xhigh reasoning efforts. Keep enable_thinking and
+                // reasoning_effort consistent: a downgrade turns thinking off,
+                // not "on with low effort", which the template rejects.
+                if is_builtin && req.model_id == builtin::PACK_OF_PUPS_MODEL_ID {
+                    body["reasoning_effort"] = json!(if downgrade_reasoning {
+                        "off"
+                    } else {
+                        level
+                    });
+                } else if !is_builtin && !level.eq_ignore_ascii_case("off") {
                     body["reasoning_effort"] =
                         json!(if downgrade_reasoning { "low" } else { level });
                 }
@@ -2550,7 +2560,7 @@ fn run_turn_inner(req: RunRequest, mut on_event: impl FnMut(StreamEvent)) -> Tur
     let is_builtin = req.provider.display_name == builtin::BUILTIN_PROVIDER_NAME;
 
     if is_builtin {
-        if let Err(e) = builtin::ensure_downloaded_and_running(&req.cancel, |msg| {
+        if let Err(e) = builtin::ensure_downloaded_and_running(&req.model_id, &req.cancel, |msg| {
             on_event(StreamEvent::Status(msg));
         }) {
             if e == "cancelled" || e == "download cancelled" {
@@ -6707,6 +6717,55 @@ line three</parameter></invoke>
         let off = build_main_body(&req, &[], &[], false, &tuning, Some("off"), false, true);
         assert_eq!(off["enable_thinking"], false);
         assert!(off.get("reasoning_effort").is_none());
+
+        // Pack of Pups exposes distinct reasoning efforts in its Qwen4
+        // template; keep the thinking switch and effort mutually consistent.
+        let mut pack_req = mock_request(
+            "127.0.0.1:9".parse().unwrap(),
+            &dir,
+            Some("xhigh"),
+            vec![user_msg("hi")],
+        );
+        pack_req.model_id = builtin::PACK_OF_PUPS_MODEL_ID.to_string();
+        let pack = build_main_body(
+            &pack_req,
+            &[],
+            &[],
+            true,
+            &tuning,
+            Some("xhigh"),
+            false,
+            true,
+        );
+        assert_eq!(pack["enable_thinking"], true);
+        assert_eq!(pack["reasoning_effort"], "xhigh");
+        let pack_off = build_main_body(
+            &pack_req,
+            &[],
+            &[],
+            true,
+            &tuning,
+            Some("off"),
+            false,
+            true,
+        );
+        assert_eq!(pack_off["enable_thinking"], false);
+        assert_eq!(pack_off["reasoning_effort"], "off");
+        let pack_down = build_main_body(
+            &pack_req,
+            &[],
+            &[],
+            true,
+            &tuning,
+            Some("high"),
+            true,
+            true,
+        );
+        assert_eq!(pack_down["enable_thinking"], false);
+        assert_eq!(
+            pack_down["reasoning_effort"], "off",
+            "downgrade must not pair thinking off with a non-off effort"
+        );
 
         // Non-local OpenAI-compatible providers keep their previous shape.
         let mut remote = req;

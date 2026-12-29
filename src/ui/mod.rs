@@ -228,7 +228,79 @@ fn lerp_color(a: Color, b: Color, t: f32) -> Color {
 
 #[inline]
 fn with_alpha(c: Color, a: f32) -> Color {
-    Color::rgba(c.r, c.g, c.b, (a.clamp(0.0, 1.0) * 255.0).round() as u8)
+    // Scale the existing alpha instead of replacing it. Seamless text fields
+    // use fully transparent fills, and nested fades compose (e.g. a color
+    // already at modal opacity then multiplied by a row alpha). Replacing
+    // alpha turned TRANSPARENT black into an opaque black rectangle.
+    let base = f32::from(c.a) / 255.0;
+    Color::rgba(
+        c.r,
+        c.g,
+        c.b,
+        (base * a.clamp(0.0, 1.0) * 255.0).round() as u8,
+    )
+}
+
+/// Resolve a thread's saved provider/model/reasoning selection to live config
+/// indices. Missing or stale saved values fall back to the app defaults (or
+/// the first available entry) without mutating the thread or config.
+fn resolve_thread_selection(
+    config: &AppConfig,
+    provider_name: Option<&str>,
+    model_id: Option<&str>,
+    reasoning_level: Option<&str>,
+) -> (usize, usize, usize) {
+    let default_provider = config
+        .default_provider
+        .as_deref()
+        .and_then(|name| {
+            config
+                .providers
+                .iter()
+                .position(|p| p.display_name == name)
+        })
+        .unwrap_or(0);
+    let provider_idx = provider_name
+        .and_then(|name| {
+            config
+                .providers
+                .iter()
+                .position(|p| p.display_name == name)
+        })
+        .unwrap_or(default_provider);
+    let Some(provider) = config.providers.get(provider_idx) else {
+        return (0, 0, 0);
+    };
+    let default_model = config
+        .default_model
+        .as_deref()
+        .and_then(|id| provider.models.iter().position(|m| m.id == id))
+        .unwrap_or(0);
+    let model_idx = model_id
+        .and_then(|id| provider.models.iter().position(|m| m.id == id))
+        .unwrap_or(default_model);
+    let Some(model) = provider.models.get(model_idx) else {
+        return (provider_idx, 0, 0);
+    };
+    let default_reasoning = config
+        .default_reasoning_level
+        .as_deref()
+        .and_then(|level| {
+            model
+                .reasoning_levels
+                .iter()
+                .position(|l| l.eq_ignore_ascii_case(level))
+        })
+        .unwrap_or(0);
+    let reasoning_idx = reasoning_level
+        .and_then(|level| {
+            model
+                .reasoning_levels
+                .iter()
+                .position(|l| l.eq_ignore_ascii_case(level))
+        })
+        .unwrap_or(default_reasoning);
+    (provider_idx, model_idx, reasoning_idx)
 }
 
 /// Advance one modal/popup fade toward its visible target. Reversing mid-fade
@@ -388,6 +460,9 @@ pub struct BlackwallApp {
     selected_provider: usize,
     selected_model: usize,
     selected_reasoning: usize,
+    /// Set when a selector change updates the active thread; the store is
+    /// written once at the end of the frame instead of on every drag tick.
+    thread_selection_dirty: bool,
     model_menu_open: bool,
     model_menu_t: f32,
     model_menu_tab: usize,
@@ -469,7 +544,7 @@ impl BlackwallApp {
         // same reconcile path immediately.
         let mcp_manager = Arc::new(crate::mcp::McpManager::new(config.mcp_servers.clone()));
         mcp_manager.spawn_config_watcher();
-        Self {
+        let mut app = Self {
             config,
             store,
             brands: None,
@@ -533,6 +608,7 @@ impl BlackwallApp {
             selected_provider,
             selected_model,
             selected_reasoning,
+            thread_selection_dirty: false,
             model_menu_open: false,
             model_menu_t: 0.0,
             model_menu_tab: selected_provider,
@@ -560,7 +636,11 @@ impl BlackwallApp {
             model_search_provider: None,
             settings_note: String::new(),
             window_maximized: false,
-        }
+        };
+        // The active thread owns its model/provider/reasoning selection. Fall
+        // back to config defaults only for threads that have not chosen yet.
+        app.sync_selectors_from_active_thread();
+        app
     }
 
     fn anim_hover(&mut self, key: &str, hovered: bool, _dt: f32, animating: &mut bool) -> f32 {
@@ -660,6 +740,59 @@ impl BlackwallApp {
             return None;
         }
         Some(levels[self.selected_reasoning.min(levels.len() - 1)].clone())
+    }
+
+    /// Mirror the active thread's saved selection back into the composer
+    /// selectors. Called on startup, thread switches, and after deletions.
+    fn sync_selectors_from_active_thread(&mut self) {
+        let (provider_name, model_id, reasoning_level) = self
+            .store
+            .active_thread()
+            .map(|t| {
+                (
+                    t.provider_name.clone(),
+                    t.model_id.clone(),
+                    t.reasoning_level.clone(),
+                )
+            })
+            .unwrap_or((None, None, None));
+        let (provider_idx, model_idx, reasoning_idx) = resolve_thread_selection(
+            &self.config,
+            provider_name.as_deref(),
+            model_id.as_deref(),
+            reasoning_level.as_deref(),
+        );
+        self.selected_provider = provider_idx;
+        self.selected_model = model_idx;
+        self.selected_reasoning = reasoning_idx;
+        self.model_menu_tab = provider_idx;
+        self.model_menu_provider_scroll = 0.0;
+        self.model_menu_model_scroll = 0.0;
+        self.model_menu_open = false;
+        self.reasoning_menu_open = false;
+        self.reasoning_dragging = false;
+        self.reasoning_slider_t = reasoning_idx as f32;
+        self.smooth_reas_w = 0.0;
+    }
+
+    /// Write the current provider/model/reasoning selectors onto the active
+    /// thread. This is what makes changing a model affect only one thread.
+    fn persist_thread_selection(&mut self) {
+        let provider_name = self
+            .current_provider()
+            .map(|p| p.display_name.clone());
+        let model_id = self.current_model().map(|m| m.id.clone());
+        let reasoning_level = self.current_reasoning_label();
+        if let Some(t) = self.store.active_thread_mut()
+            && (t.provider_name != provider_name
+                || t.model_id != model_id
+                || t.reasoning_level != reasoning_level)
+        {
+            t.provider_name = provider_name;
+            t.model_id = model_id;
+            t.reasoning_level = reasoning_level;
+            self.thread_selection_dirty = true;
+        }
     }
 
     fn format_reasoning_display(raw: &str) -> &'static str {
@@ -1822,6 +1955,9 @@ impl BlackwallApp {
             self.composer_anchor = self.composer_cursor;
             self.composer_text = h.composer_text;
         }
+        // The handoff carries the active thread's live selection; make sure
+        // its persisted record is updated before the auto-continue reads it.
+        self.persist_thread_selection();
 
         // Auto-continue an interrupted streaming thread.
         let (Some(rpid), Some(rtid)) = (&h.resume_project_id, &h.resume_thread_id) else {
@@ -1991,6 +2127,336 @@ impl BlackwallApp {
         st
     }
 
+    fn builtin_action_button(
+        &mut self,
+        ui: &mut Ui,
+        rect: Rect,
+        key: &str,
+        label: &str,
+        primary: bool,
+        dt: f32,
+        opacity: f32,
+        animating: &mut bool,
+        pointer_cursor: &mut bool,
+    ) -> bool {
+        let o = opacity.clamp(0.0, 1.0);
+        let hit = hit_rect(ui, rect);
+        if hit.hovered {
+            *pointer_cursor = true;
+        }
+        let hov = self.anim_hover(key, hit.hovered, dt, animating);
+        let (bg, fg) = if primary {
+            (
+                with_alpha(
+                    lerp_color(
+                        Color::rgba(242, 242, 242, 255),
+                        Color::rgba(218, 218, 218, 255),
+                        hov,
+                    ),
+                    o,
+                ),
+                with_alpha(Color::rgba(10, 10, 10, 255), o),
+            )
+        } else {
+            (
+                with_alpha(
+                    lerp_color(
+                        Color::rgba(46, 46, 46, 255),
+                        Color::rgba(62, 62, 62, 255),
+                        hov,
+                    ),
+                    o,
+                ),
+                with_alpha(FG_TEXT, o),
+            )
+        };
+        ui.draw_list_mut().round_rect(rect, 7.0, bg);
+        ui.layout_root(
+            rect,
+            Style::row()
+                .fill()
+                .align(Align::Center)
+                .justify(Justify::Center),
+            |ui| {
+                ui.add(Text::new(label).role(TypeRole::Body).color(fg));
+            },
+        );
+        hit.clicked
+    }
+
+    /// One downloadable built-in model row. Returns true when the app config
+    /// changed (for example after removing model weights).
+    #[allow(clippy::too_many_arguments)]
+    fn draw_builtin_model_card(
+        &mut self,
+        ui: &mut Ui,
+        model: crate::builtin::BuiltinModel,
+        rect: Rect,
+        dt: f32,
+        opacity: f32,
+        animating: &mut bool,
+        pointer_cursor: &mut bool,
+    ) -> bool {
+        let o = opacity.clamp(0.0, 1.0);
+        let status = crate::builtin::status_for(model);
+        let ctx_k = model.context_tokens() / 1024;
+        {
+            let dl = ui.draw_list_mut();
+            dl.round_rect(rect, 10.0, with_alpha(Color::rgba(32, 32, 32, 255), o));
+            if let Some(b) = self.brands.as_ref() {
+                let icon = Rect::new(rect.x + 12.0, rect.y, 22.0, rect.h);
+                match model {
+                    crate::builtin::BuiltinModel::Nemotron => {
+                        b.draw(
+                            dl,
+                            ModelBrand::Nvidia,
+                            icon,
+                            with_alpha(FG_TEXT, o),
+                        );
+                    }
+                    crate::builtin::BuiltinModel::PackOfPups => {
+                        b.draw_ui(dl, &b.blackwall, icon, 20.0, with_alpha(FG_TEXT, o));
+                    }
+                }
+            }
+        }
+        let name_w = (rect.w - 48.0 - 124.0).max(60.0);
+        ui.draw_list_mut()
+            .push_clip(Rect::new(rect.x + 36.0, rect.y + 5.0, name_w, rect.h - 8.0));
+        ui.layout_root(
+            Rect::new(rect.x + 38.0, rect.y + 6.0, name_w, 24.0),
+            Style::row().fill().align(Align::Center),
+            |ui| {
+                ui.add(
+                    Text::new(model.display_name())
+                        .role(TypeRole::Body)
+                        .color(with_alpha(FG_TEXT, o)),
+                );
+            },
+        );
+        let (caption, caption_err) = match &status {
+            crate::builtin::BuiltinStatus::Error(err) => (
+                err.chars().take(96).collect::<String>(),
+                true,
+            ),
+            crate::builtin::BuiltinStatus::Downloading {
+                done_bytes,
+                total_bytes,
+            } => (
+                if *total_bytes > 0 {
+                    format!(
+                        "{:.0} / {:.0} MB",
+                        *done_bytes as f64 / (1024.0 * 1024.0),
+                        *total_bytes as f64 / (1024.0 * 1024.0)
+                    )
+                } else {
+                    "Downloading…".to_string()
+                },
+                false,
+            ),
+            crate::builtin::BuiltinStatus::Starting => ("Loading model…".to_string(), false),
+            crate::builtin::BuiltinStatus::Running => {
+                (format!("Running · {ctx_k}K context"), false)
+            }
+            crate::builtin::BuiltinStatus::Ready => {
+                (format!("Ready · {ctx_k}K context"), false)
+            }
+            crate::builtin::BuiltinStatus::NotInstalled => (
+                format!(
+                    "Not downloaded · up to {ctx_k}K context{}",
+                    if model == crate::builtin::BuiltinModel::PackOfPups {
+                        " · device-aware"
+                    } else {
+                        ""
+                    }
+                ),
+                false,
+            ),
+        };
+        ui.layout_root(
+            Rect::new(rect.x + 38.0, rect.y + 29.0, name_w, 18.0),
+            Style::row().fill().align(Align::Center),
+            |ui| {
+                ui.add(
+                    Text::new(&caption)
+                        .role(TypeRole::Caption)
+                        .color(with_alpha(
+                            if caption_err { COLOR_ERR_TEXT } else { FG_MUTED },
+                            o,
+                        )),
+                );
+            },
+        );
+        ui.draw_list_mut().pop_clip();
+
+        let mut changed = false;
+        let has_trash = model.is_downloaded()
+            && !matches!(
+                status,
+                crate::builtin::BuiltinStatus::Downloading { .. }
+                    | crate::builtin::BuiltinStatus::Starting
+                    | crate::builtin::BuiltinStatus::NotInstalled
+            );
+        let del_r = Rect::new(rect.x + rect.w - 38.0, rect.y + 13.0, 26.0, 32.0);
+        let action_w = 84.0;
+        let action_x = rect.x + rect.w - 12.0 - action_w - if has_trash { 30.0 } else { 0.0 };
+        let action_r = Rect::new(action_x, rect.y + 13.0, action_w, 32.0);
+
+        match &status {
+            crate::builtin::BuiltinStatus::NotInstalled => {
+                if self.builtin_action_button(
+                    ui,
+                    action_r,
+                    &format!("builtin_dl_{}", model.id()),
+                    "Download",
+                    true,
+                    dt,
+                    o,
+                    animating,
+                    pointer_cursor,
+                ) {
+                    crate::builtin::start_download(model);
+                    *animating = true;
+                }
+            }
+            crate::builtin::BuiltinStatus::Downloading {
+                done_bytes,
+                total_bytes,
+            } => {
+                let frac = if *total_bytes > 0 {
+                    (*done_bytes as f32 / *total_bytes as f32).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let bar_r = Rect::new(
+                    rect.x + 38.0,
+                    rect.y + rect.h - 6.0,
+                    (rect.w - 86.0).max(40.0),
+                    4.0,
+                );
+                let dl = ui.draw_list_mut();
+                dl.round_rect(bar_r, 2.0, with_alpha(Color::rgba(50, 50, 50, 255), o));
+                if frac > 0.0 {
+                    dl.round_rect(
+                        Rect::new(bar_r.x, bar_r.y, (bar_r.w * frac).max(2.0), bar_r.h),
+                        2.0,
+                        with_alpha(ACCENT_WHITE, o),
+                    );
+                }
+                let cancel_r = del_r;
+                let hit = hit_rect(ui, cancel_r);
+                if hit.hovered {
+                    *pointer_cursor = true;
+                }
+                let cancel_hov =
+                    self.anim_hover(&format!("builtin_cancel_{}", model.id()), hit.hovered, dt, animating);
+                ui.icon_fit(
+                    cancel_r,
+                    Icon::Close,
+                    13,
+                    with_alpha(lerp_color(FG_MUTED, FG_TEXT, cancel_hov), o),
+                    IconFit::Grid,
+                );
+                if hit.clicked {
+                    crate::builtin::cancel_download_for(model);
+                    *animating = true;
+                }
+            }
+            crate::builtin::BuiltinStatus::Starting => {
+                ui.layout_root(
+                    action_r,
+                    Style::row()
+                        .fill()
+                        .align(Align::Center)
+                        .justify(Justify::End),
+                    |ui| {
+                        ui.add(
+                            Text::new("Loading…")
+                                .role(TypeRole::Caption)
+                                .color(with_alpha(FG_DIM, o)),
+                        );
+                    },
+                );
+            }
+            crate::builtin::BuiltinStatus::Ready => {
+                if self.builtin_action_button(
+                    ui,
+                    action_r,
+                    &format!("builtin_load_{}", model.id()),
+                    "Load",
+                    false,
+                    dt,
+                    o,
+                    animating,
+                    pointer_cursor,
+                ) {
+                    std::thread::spawn(move || {
+                        let _ = crate::builtin::ensure_running(model);
+                    });
+                    *animating = true;
+                }
+            }
+            crate::builtin::BuiltinStatus::Running => {
+                if self.builtin_action_button(
+                    ui,
+                    action_r,
+                    &format!("builtin_unload_{}", model.id()),
+                    "Unload",
+                    false,
+                    dt,
+                    o,
+                    animating,
+                    pointer_cursor,
+                ) {
+                    crate::builtin::stop();
+                    *animating = true;
+                }
+            }
+            crate::builtin::BuiltinStatus::Error(_) => {
+                if self.builtin_action_button(
+                    ui,
+                    action_r,
+                    &format!("builtin_retry_{}", model.id()),
+                    "Retry",
+                    false,
+                    dt,
+                    o,
+                    animating,
+                    pointer_cursor,
+                ) {
+                    crate::builtin::start_download(model);
+                    *animating = true;
+                }
+            }
+        }
+
+        if has_trash {
+            let hit = hit_rect(ui, del_r);
+            if hit.hovered {
+                *pointer_cursor = true;
+            }
+            let hov =
+                self.anim_hover(&format!("builtin_del_{}", model.id()), hit.hovered, dt, animating);
+            if let Some(b) = self.brands.as_ref() {
+                b.draw_ui(
+                    ui.draw_list_mut(),
+                    &b.trash,
+                    del_r,
+                    14.0,
+                    with_alpha(lerp_color(FG_MUTED, COLOR_ERR_TEXT, hov), o),
+                );
+            }
+            if hit.clicked && crate::builtin::remove_model_files(model).is_ok() {
+                let _ = crate::builtin::sync_provider(&mut self.config);
+                self.sync_selectors_from_active_thread();
+                self.persist_thread_selection();
+                self.save_config();
+                changed = true;
+                *animating = true;
+            }
+        }
+        changed
+    }
     /// Save settings while preserving any MCP servers the agent added or
     /// changed live in the background registry.
     fn save_config(&mut self) {
@@ -2134,19 +2600,24 @@ impl UiApp for BlackwallApp {
         let modal_x = (screen.x + (screen.w - modal_w) * 0.5).round();
         let modal_y = (screen.y + (screen.h - modal_h) * 0.5).round();
         let modal_rect = Rect::new(modal_x, modal_y, modal_w, modal_h);
-        // Auto-register the built-in Blackwall provider once Nemotron 3.5 Bolt E2B + engine are downloaded.
-        let builtin_st = crate::builtin::current_status();
-        if matches!(
-            builtin_st,
-            crate::builtin::BuiltinStatus::Downloading { .. }
-                | crate::builtin::BuiltinStatus::Starting
-        ) {
+        // Auto-register the built-in Blackwall provider with every installed
+        // local model, and keep frames coming while any download/start runs.
+        let builtin_busy = crate::builtin::BuiltinModel::ALL.into_iter().any(|model| {
+            matches!(
+                crate::builtin::status_for(model),
+                crate::builtin::BuiltinStatus::Downloading { .. }
+                    | crate::builtin::BuiltinStatus::Starting
+            )
+        });
+        if builtin_busy {
             animating = true;
         } else if self.builtin_dl_frac > 0.0 {
             self.builtin_dl_frac = 0.0;
         }
         if crate::builtin::sync_provider(&mut self.config) {
             self.save_config();
+            self.sync_selectors_from_active_thread();
+            self.persist_thread_selection();
         }
 
         // Drain auto-detected provider models from background /models fetch
@@ -2431,6 +2902,9 @@ impl UiApp for BlackwallApp {
                     self.thr_appear.insert(tid, Instant::now());
                     animating = true;
                 }
+                // The automatically created first thread starts with the
+                // app's current pick, then owns it independently.
+                self.persist_thread_selection();
                 let _ = self.store.save();
             }
             cur_y += 30.0;
@@ -2930,6 +3404,10 @@ impl UiApp for BlackwallApp {
                     self.thr_appear.insert(new_tid, Instant::now());
                     animating = true;
                 }
+                // Initialize the new thread from the currently visible pick,
+                // instead of leaving it coupled to every other thread's later
+                // selector changes.
+                self.persist_thread_selection();
                 self.show_settings = false;
                 let _ = self.store.save();
             }
@@ -2941,6 +3419,7 @@ impl UiApp for BlackwallApp {
                 let cleared = self.store.clear_unread(&pid, &tid);
                 self.store.active_project_id = Some(pid);
                 self.store.active_thread_id = Some(tid);
+                self.sync_selectors_from_active_thread();
                 self.show_settings = false;
                 if cleared {
                     let _ = self.store.save();
@@ -5034,12 +5513,25 @@ impl UiApp for BlackwallApp {
                                 );
                             }
                             if self.model_menu_open && hit.clicked {
+                                // Preserve the same named reasoning level when
+                                // switching models in this thread; only fall
+                                // back to clamping when the new model lacks it.
+                                let previous_level = self
+                                    .available_reasoning_levels()
+                                    .get(self.selected_reasoning)
+                                    .cloned();
                                 self.selected_provider = pi;
                                 self.selected_model = mi;
                                 let levels = self.available_reasoning_levels();
-                                if !levels.is_empty() && self.selected_reasoning >= levels.len() {
-                                    self.selected_reasoning = levels.len() - 1;
-                                }
+                                let fallback = self
+                                    .selected_reasoning
+                                    .min(levels.len().saturating_sub(1));
+                                self.selected_reasoning = previous_level
+                                    .and_then(|level| {
+                                        levels.iter().position(|l| l.eq_ignore_ascii_case(&level))
+                                    })
+                                    .unwrap_or(fallback);
+                                self.persist_thread_selection();
                                 self.model_menu_open = false;
                             }
                             iy += 34.0;
@@ -5099,7 +5591,9 @@ impl UiApp for BlackwallApp {
                         let rel = ((inp.mouse.0 - (track_x + pad + thumb_sz * 0.5)) / usable_w)
                             .clamp(0.0, 1.0);
                         let snapped = (rel * max_idx).round() as usize;
-                        self.selected_reasoning = snapped.min(count - 1);
+                        let snapped = snapped.min(count - 1);
+                        self.selected_reasoning = snapped;
+                        self.persist_thread_selection();
                     }
 
                     // Smoothly glide thumb & accent color to the selected stop
@@ -5318,13 +5812,12 @@ impl UiApp for BlackwallApp {
                 let rgba_a = |r: u8, g: u8, b: u8, a: u8| {
                     Color::rgba(r, g, b, (a as f32 * st_e).round() as u8)
                 };
-                let fade_a = |c: Color, a: f32| with_alpha(c, a * st_e);
+                // The row colours already carry the modal opacity; fade_a only applies row hover alpha.
+                let fade_a = |c: Color, a: f32| with_alpha(c, a);
                 let fg_text = with_alpha(crate::ui::FG_TEXT, st_e);
                 let fg_dim = with_alpha(crate::ui::FG_DIM, st_e);
                 let fg_muted = with_alpha(crate::ui::FG_MUTED, st_e);
                 let bg_hover = with_alpha(crate::ui::BG_HOVER, st_e);
-                let accent_white = with_alpha(crate::ui::ACCENT_WHITE, st_e);
-                let accent_ink = with_alpha(crate::ui::ACCENT_INK, st_e);
 
                 let color_err_text = with_alpha(crate::ui::COLOR_ERR_TEXT, st_e);
                 let pad = 20.0;
@@ -5596,7 +6089,7 @@ impl UiApp for BlackwallApp {
                                         &b.blackwall,
                                         Rect::new(det_rect.x - 2.0, hdr_y, 28.0, 28.0),
                                         28.0,
-                                        fade_a(Color::WHITE, 1.0),
+                                        with_alpha(Color::WHITE, st_e),
                                     );
                                 }
                             }
@@ -5607,7 +6100,7 @@ impl UiApp for BlackwallApp {
                                     ui.add(
                                         Text::new("Blackwall")
                                             .role(TypeRole::Heading)
-                                            .color(fg_text),
+                                            .color(with_alpha(FG_TEXT, st_e)),
                                     );
                                 },
                             );
@@ -5621,7 +6114,7 @@ impl UiApp for BlackwallApp {
                                         &b.cpu,
                                         Rect::new(det_rect.x, my, 14.0, 20.0),
                                         13.0,
-                                        fg_muted,
+                                        with_alpha(FG_MUTED, st_e),
                                     );
                                 }
                             }
@@ -5630,395 +6123,28 @@ impl UiApp for BlackwallApp {
                                 Style::row().fill().align(Align::Center),
                                 |ui| {
                                     ui.add(
-                                        Text::new("Models").role(TypeRole::Caption).color(fg_muted),
+                                        Text::new("Models")
+                                            .role(TypeRole::Caption)
+                                            .color(with_alpha(FG_MUTED, st_e)),
                                     );
                                 },
                             );
                             my += 26.0;
 
-                            let bi_h = 52.0;
-                            let bi_rect = Rect::new(det_rect.x, my, det_rect.w, bi_h);
-                            {
-                                let dl = ui.draw_list_mut();
-                                dl.round_rect(bi_rect, 10.0, rgba_a(32, 32, 32, 255));
-                                if let Some(b) = self.brands.as_ref() {
-                                    b.draw(
-                                        dl,
-                                        crate::ui::icons::ModelBrand::Nvidia,
-                                        Rect::new(bi_rect.x + 14.0, bi_rect.y, 18.0, bi_h),
-                                        fg_text,
-                                    );
+                            for model in crate::builtin::BuiltinModel::ALL {
+                                let card = Rect::new(det_rect.x, my, det_rect.w, 52.0);
+                                if self.draw_builtin_model_card(
+                                    ui,
+                                    model,
+                                    card,
+                                    dt,
+                                    st_e,
+                                    &mut animating,
+                                    &mut pointer_cursor,
+                                ) {
+                                    self.save_config();
                                 }
-                            }
-                            ui.layout_root(
-                                Rect::new(bi_rect.x + 38.0, bi_rect.y, bi_rect.w - 154.0, bi_h),
-                                Style::row().fill().align(Align::Center),
-                                |ui| {
-                                    ui.add(
-                                        Text::new("Nemotron 3.5 Bolt E2B")
-                                            .role(TypeRole::Body)
-                                            .color(fg_text),
-                                    );
-                                },
-                            );
-                            match &builtin_st {
-                                crate::builtin::BuiltinStatus::NotInstalled => {
-                                    let btn_r = Rect::new(
-                                        bi_rect.x + bi_rect.w - 102.0,
-                                        bi_rect.y + 11.0,
-                                        88.0,
-                                        30.0,
-                                    );
-                                    let bh = hit_rect(ui, btn_r);
-                                    if bh.hovered {
-                                        pointer_cursor = true;
-                                    }
-                                    let hv =
-                                        self.anim_hover("bi_dl", bh.hovered, dt, &mut animating);
-                                    {
-                                        let dl = ui.draw_list_mut();
-                                        dl.round_rect(
-                                            btn_r,
-                                            7.0,
-                                            lerp_color(
-                                                accent_white,
-                                                rgba_a(218, 218, 218, 255),
-                                                hv,
-                                            ),
-                                        );
-                                    }
-                                    ui.layout_root(
-                                        btn_r,
-                                        Style::row()
-                                            .fill()
-                                            .align(Align::Center)
-                                            .justify(Justify::Center),
-                                        |ui| {
-                                            ui.add(
-                                                Text::new("Download")
-                                                    .role(TypeRole::Body)
-                                                    .color(accent_ink),
-                                            );
-                                        },
-                                    );
-                                    if bh.clicked {
-                                        crate::builtin::start_download();
-                                        animating = true;
-                                    }
-                                }
-                                crate::builtin::BuiltinStatus::Downloading {
-                                    done_bytes,
-                                    total_bytes,
-                                } => {
-                                    let pct_txt = if *total_bytes > 0 {
-                                        format!(
-                                            "{:.0} / {:.0} MB",
-                                            *done_bytes as f64 / (1024.0 * 1024.0),
-                                            *total_bytes as f64 / (1024.0 * 1024.0)
-                                        )
-                                    } else {
-                                        String::new()
-                                    };
-                                    let bar_r = Rect::new(
-                                        bi_rect.x + 14.0,
-                                        bi_rect.y + bi_h - 6.0,
-                                        bi_rect.w - 28.0,
-                                        3.0,
-                                    );
-                                    {
-                                        let dl = ui.draw_list_mut();
-                                        dl.round_rect(bar_r, 1.5, rgba_a(50, 50, 50, 255));
-                                        dl.push_clip(bar_r);
-                                        if *total_bytes > 0 {
-                                            let target = (*done_bytes as f32 / *total_bytes as f32)
-                                                .clamp(0.0, 1.0);
-                                            if target < self.builtin_dl_frac - 0.15 {
-                                                // New download stage started — reset cleanly from 0
-                                                self.builtin_dl_frac = 0.0;
-                                            }
-                                            let alpha = 1.0 - (-8.5 * dt.max(0.001)).exp();
-                                            self.builtin_dl_frac +=
-                                                (target - self.builtin_dl_frac) * alpha;
-                                            let fill_w = (bar_r.w
-                                                * self.builtin_dl_frac.clamp(0.0, 1.0))
-                                            .max(if target > 0.0 { 4.0 } else { 0.0 });
-                                            if fill_w > 0.5 {
-                                                dl.round_rect(
-                                                    Rect::new(bar_r.x, bar_r.y, fill_w, bar_r.h),
-                                                    1.5,
-                                                    accent_white,
-                                                );
-                                            }
-                                        } else {
-                                            // Indeterminate clean gliding bar (e.g. resolving / extracting)
-                                            let seg_w = (bar_r.w * 0.24).max(32.0);
-                                            let cycle = (self.pulse_phase
-                                                / (std::f32::consts::TAU * 0.7))
-                                                .rem_euclid(1.0);
-                                            let eased = icons::ease_in_out_cubic(cycle);
-                                            let sx = bar_r.x - seg_w + (bar_r.w + seg_w) * eased;
-                                            dl.round_rect(
-                                                Rect::new(sx, bar_r.y, seg_w, bar_r.h),
-                                                1.5,
-                                                accent_white,
-                                            );
-                                        }
-                                        dl.pop_clip();
-                                    }
-                                    animating = true;
-                                    let cancel_r = Rect::new(
-                                        bi_rect.x + bi_rect.w - 36.0,
-                                        bi_rect.y + 11.0,
-                                        24.0,
-                                        26.0,
-                                    );
-                                    let ch = hit_rect(ui, cancel_r);
-                                    if ch.hovered {
-                                        pointer_cursor = true;
-                                    }
-                                    let cv = self.anim_hover(
-                                        "bi_cancel",
-                                        ch.hovered,
-                                        dt,
-                                        &mut animating,
-                                    );
-                                    ui.layout_root(
-                                        Rect::new(
-                                            bi_rect.x + 14.0,
-                                            bi_rect.y + 10.0,
-                                            bi_rect.w - 56.0,
-                                            28.0,
-                                        ),
-                                        Style::row()
-                                            .fill()
-                                            .align(Align::Center)
-                                            .justify(Justify::End),
-                                        |ui| {
-                                            ui.add(
-                                                Text::new(&pct_txt)
-                                                    .role(TypeRole::Caption)
-                                                    .color(fg_dim),
-                                            );
-                                        },
-                                    );
-                                    ui.icon_fit(
-                                        cancel_r,
-                                        Icon::Close,
-                                        13,
-                                        lerp_color(fg_muted, fg_text, cv),
-                                        IconFit::Grid,
-                                    );
-                                    if ch.clicked {
-                                        crate::builtin::cancel_download();
-                                        self.builtin_dl_frac = 0.0;
-                                    }
-                                }
-                                crate::builtin::BuiltinStatus::Starting => {
-                                    ui.layout_root(
-                                        Rect::new(
-                                            bi_rect.x + bi_rect.w - 96.0,
-                                            bi_rect.y + 11.0,
-                                            82.0,
-                                            30.0,
-                                        ),
-                                        Style::row()
-                                            .fill()
-                                            .align(Align::Center)
-                                            .justify(Justify::End),
-                                        |ui| {
-                                            ui.add(
-                                                Text::new("Loading…")
-                                                    .role(TypeRole::Caption)
-                                                    .color(fg_dim),
-                                            );
-                                        },
-                                    );
-                                }
-                                crate::builtin::BuiltinStatus::Ready
-                                | crate::builtin::BuiltinStatus::Running => {
-                                    let is_run = matches!(
-                                        builtin_st,
-                                        crate::builtin::BuiltinStatus::Running
-                                    );
-                                    let btn_r = Rect::new(
-                                        bi_rect.x + bi_rect.w - 112.0,
-                                        bi_rect.y + 11.0,
-                                        68.0,
-                                        30.0,
-                                    );
-                                    let del_r = Rect::new(
-                                        bi_rect.x + bi_rect.w - 38.0,
-                                        bi_rect.y + 11.0,
-                                        26.0,
-                                        30.0,
-                                    );
-                                    let bh = hit_rect(ui, btn_r);
-                                    let dh = hit_rect(ui, del_r);
-                                    if bh.hovered || dh.hovered {
-                                        pointer_cursor = true;
-                                    }
-                                    let hv =
-                                        self.anim_hover("bi_run", bh.hovered, dt, &mut animating);
-                                    let dv =
-                                        self.anim_hover("bi_del", dh.hovered, dt, &mut animating);
-                                    {
-                                        let dl = ui.draw_list_mut();
-                                        dl.round_rect(
-                                            btn_r,
-                                            7.0,
-                                            lerp_color(
-                                                rgba_a(46, 46, 46, 255),
-                                                rgba_a(62, 62, 62, 255),
-                                                hv,
-                                            ),
-                                        );
-                                        if let Some(b) = self.brands.as_ref() {
-                                            b.draw_ui(
-                                                dl,
-                                                &b.trash,
-                                                del_r,
-                                                14.0,
-                                                lerp_color(fg_muted, color_err_text, dv),
-                                            );
-                                        }
-                                    }
-                                    ui.layout_root(
-                                        btn_r,
-                                        Style::row()
-                                            .fill()
-                                            .align(Align::Center)
-                                            .justify(Justify::Center),
-                                        |ui| {
-                                            ui.add(
-                                                Text::new(if is_run { "Unload" } else { "Load" })
-                                                    .role(TypeRole::Body)
-                                                    .color(fg_text),
-                                            );
-                                        },
-                                    );
-                                    if bh.clicked {
-                                        if is_run {
-                                            crate::builtin::stop();
-                                        } else {
-                                            std::thread::spawn(|| {
-                                                let _ = crate::builtin::ensure_running();
-                                            });
-                                            animating = true;
-                                        }
-                                    } else if dh.clicked {
-                                        if crate::builtin::remove_files().is_ok() {
-                                            self.config.providers.retain(|p| {
-                                                p.display_name
-                                                    != crate::builtin::BUILTIN_PROVIDER_NAME
-                                            });
-                                            if self.selected_provider >= self.config.providers.len()
-                                            {
-                                                self.selected_provider = 0;
-                                                self.selected_model = 0;
-                                            }
-                                            self.save_config();
-                                        }
-                                        animating = true;
-                                    }
-                                }
-                                crate::builtin::BuiltinStatus::Error(err) => {
-                                    let has_files = crate::builtin::is_model_downloaded();
-                                    let btn_r = Rect::new(
-                                        bi_rect.x + bi_rect.w
-                                            - if has_files { 112.0 } else { 84.0 },
-                                        bi_rect.y + 11.0,
-                                        if has_files { 68.0 } else { 70.0 },
-                                        30.0,
-                                    );
-                                    let del_r = Rect::new(
-                                        bi_rect.x + bi_rect.w - 38.0,
-                                        bi_rect.y + 11.0,
-                                        26.0,
-                                        30.0,
-                                    );
-                                    let bh = hit_rect(ui, btn_r);
-                                    let dh = has_files.then(|| hit_rect(ui, del_r));
-                                    if bh.hovered || dh.as_ref().is_some_and(|d| d.hovered) {
-                                        pointer_cursor = true;
-                                    }
-                                    let hv =
-                                        self.anim_hover("bi_retry", bh.hovered, dt, &mut animating);
-                                    let dv = self.anim_hover(
-                                        "bi_err_del",
-                                        dh.as_ref().is_some_and(|d| d.hovered),
-                                        dt,
-                                        &mut animating,
-                                    );
-                                    {
-                                        let dl = ui.draw_list_mut();
-                                        dl.round_rect(
-                                            btn_r,
-                                            7.0,
-                                            lerp_color(
-                                                rgba_a(46, 46, 46, 255),
-                                                rgba_a(62, 62, 62, 255),
-                                                hv,
-                                            ),
-                                        );
-                                        if has_files && let Some(b) = self.brands.as_ref() {
-                                            b.draw_ui(
-                                                dl,
-                                                &b.trash,
-                                                del_r,
-                                                14.0,
-                                                lerp_color(fg_muted, color_err_text, dv),
-                                            );
-                                        }
-                                    }
-                                    ui.layout_root(
-                                        btn_r,
-                                        Style::row()
-                                            .fill()
-                                            .align(Align::Center)
-                                            .justify(Justify::Center),
-                                        |ui| {
-                                            ui.add(
-                                                Text::new("Retry")
-                                                    .role(TypeRole::Body)
-                                                    .color(fg_text),
-                                            );
-                                        },
-                                    );
-                                    ui.layout_root(
-                                        Rect::new(
-                                            bi_rect.x + 14.0,
-                                            bi_rect.y + bi_h + 6.0,
-                                            bi_rect.w - 28.0,
-                                            20.0,
-                                        ),
-                                        Style::row().fill().align(Align::Center),
-                                        |ui| {
-                                            ui.add(
-                                                Text::new(err)
-                                                    .role(TypeRole::Caption)
-                                                    .color(color_err_text),
-                                            );
-                                        },
-                                    );
-                                    if bh.clicked {
-                                        crate::builtin::start_download();
-                                        animating = true;
-                                    } else if dh.is_some_and(|d| d.clicked) {
-                                        if crate::builtin::remove_files().is_ok() {
-                                            self.config.providers.retain(|p| {
-                                                p.display_name
-                                                    != crate::builtin::BUILTIN_PROVIDER_NAME
-                                            });
-                                            if self.selected_provider >= self.config.providers.len()
-                                            {
-                                                self.selected_provider = 0;
-                                                self.selected_model = 0;
-                                            }
-                                            self.save_config();
-                                        }
-                                        animating = true;
-                                    }
-                                }
+                                my += 58.0;
                             }
                         } else if let Some(sel) = self.settings_prov_sel.filter(|&i| {
                             self.config
@@ -6469,9 +6595,6 @@ impl UiApp for BlackwallApp {
                             }
                             if do_remove {
                                 self.config.providers.remove(sel);
-                                if self.selected_provider >= self.config.providers.len() {
-                                    self.selected_provider = 0;
-                                }
                                 self.settings_prov_sel = self
                                     .config
                                     .providers
@@ -6482,6 +6605,8 @@ impl UiApp for BlackwallApp {
                                     })
                                     .map(|(i, _)| i);
                                 self.save_config();
+                                self.sync_selectors_from_active_thread();
+                                self.persist_thread_selection();
                             }
                         } else {
                             ui.layout_root(
@@ -7005,6 +7130,7 @@ impl UiApp for BlackwallApp {
                             animating = true;
                         }
                     }
+                    self.sync_selectors_from_active_thread();
                     let _ = self.store.save();
                 }
             } else if cancel_hit.clicked || dismiss_cd {
@@ -7368,6 +7494,11 @@ impl UiApp for BlackwallApp {
             self.preview_player = None;
         }
 
+        if self.thread_selection_dirty {
+            self.thread_selection_dirty = false;
+            let _ = self.store.save();
+        }
+
         if animating {
             cx.request_animation_frame();
         }
@@ -7377,9 +7508,87 @@ impl UiApp for BlackwallApp {
 #[cfg(test)]
 mod tests {
     use super::{
-        TextPoint, activity_tail_preview, advance_fade, modal_layer_active,
-        pane_typing_should_focus_composer, selection_text_between, split_retracted_reply,
+        TextPoint, TRANSPARENT, activity_tail_preview, advance_fade, modal_layer_active,
+        pane_typing_should_focus_composer, resolve_thread_selection, selection_text_between,
+        split_retracted_reply, with_alpha,
     };
+    use crate::config::{AppConfig, ProviderConfig};
+    use dream::ui::Color;
+
+    #[test]
+    fn alpha_scaling_keeps_transparent_fields_transparent_and_composes_fades() {
+        let clear = with_alpha(TRANSPARENT, 1.0);
+        assert_eq!((clear.r, clear.g, clear.b, clear.a), (0, 0, 0, 0));
+        let half = with_alpha(Color::rgba(10, 20, 30, 128), 0.5);
+        assert_eq!(half.a, 64);
+        assert_eq!(with_alpha(Color::rgba(10, 20, 30, 255), 0.5).a, 128);
+        let nested = with_alpha(with_alpha(Color::rgba(237, 237, 237, 255), 0.5), 0.5);
+        assert_eq!(nested.a, 64);
+    }
+
+    #[test]
+    fn thread_selection_resolves_provider_model_and_reasoning_independently() {
+        fn model(id: &str, levels: &[&str]) -> crate::config::ModelSpec {
+            crate::config::ModelSpec {
+                id: id.into(),
+                display_name: None,
+                reasoning_levels: levels.iter().map(|l| (*l).into()).collect(),
+                enabled: true,
+                modalities: None,
+                context_window: None,
+                max_output_tokens: None,
+            }
+        }
+        fn provider(name: &str, models: Vec<crate::config::ModelSpec>) -> ProviderConfig {
+            ProviderConfig {
+                display_name: name.into(),
+                base_url: "http://127.0.0.1:1/v1".into(),
+                api_key: None,
+                models,
+                lifecycle: None,
+                inline_tools: false,
+            }
+        }
+        let config = AppConfig {
+            providers: vec![
+                provider(
+                    "Alpha",
+                    vec![
+                        model("a1", &["off", "high"]),
+                        model("a2", &["off", "low", "high", "xhigh"]),
+                    ],
+                ),
+                provider("Beta", vec![model("b1", &["off", "low"])]),
+            ],
+            default_provider: Some("Beta".into()),
+            default_model: Some("b1".into()),
+            default_reasoning_level: Some("low".into()),
+            ..AppConfig::default()
+        };
+        assert_eq!(
+            resolve_thread_selection(&config, Some("Alpha"), Some("a2"), Some("xhigh")),
+            (0, 1, 3)
+        );
+        assert_eq!(
+            resolve_thread_selection(&config, Some("Beta"), Some("b1"), Some("low")),
+            (1, 0, 1)
+        );
+        // Unsaved/legacy threads use defaults, not whichever thread was last viewed.
+        assert_eq!(
+            resolve_thread_selection(&config, None, None, None),
+            (1, 0, 1)
+        );
+        // Stale references fall back cleanly instead of panicking.
+        assert_eq!(
+            resolve_thread_selection(
+                &config,
+                Some("Removed provider"),
+                Some("missing-model"),
+                Some("made-up")
+            ),
+            (1, 0, 1)
+        );
+    }
 
     #[test]
     fn retracts_only_pre_final_narration_and_step_separator() {
