@@ -5,7 +5,7 @@ use crate::config::{AppConfig, ModelModalities, ModelSpec, ProviderConfig};
 use crate::harness::{self, RunRequest, StreamEvent};
 use crate::lifecycle;
 use crate::media;
-use crate::store::{Store, StoredMessage};
+use crate::store::{CHAT_PROJECT_ID, SidebarTab, Store, StoredMessage};
 use dream::ui::app::{AppContext, UiApp};
 use dream::ui::font::FontId;
 use dream::ui::icons::Icon;
@@ -392,6 +392,8 @@ pub struct BlackwallApp {
     sidebar_open: bool,
     sidebar_t: f32,
     sidebar_anim: Option<(Instant, f32, f32)>,
+    /// Carousel position for the sidebar tab selector: 0.0 = Work, 1.0 = Chat.
+    sidebar_tab_t: f32,
     show_settings: bool,
     settings_t: f32,
     settings_tab: usize,
@@ -544,6 +546,7 @@ impl BlackwallApp {
         // same reconcile path immediately.
         let mcp_manager = Arc::new(crate::mcp::McpManager::new(config.mcp_servers.clone()));
         mcp_manager.spawn_config_watcher();
+        let initial_tab_t = if store.is_chat_mode() { 1.0 } else { 0.0 };
         let mut app = Self {
             config,
             store,
@@ -552,6 +555,7 @@ impl BlackwallApp {
             sidebar_open: true,
             sidebar_t: 1.0,
             sidebar_anim: None,
+            sidebar_tab_t: initial_tab_t,
             show_settings: false,
             settings_t: 0.0,
             settings_tab: 1,
@@ -806,8 +810,8 @@ impl BlackwallApp {
     }
 
     fn active_turn(&self) -> Option<&TurnState> {
-        let pid = self.store.active_project_id.as_deref()?;
-        let tid = self.store.active_thread_id.as_deref()?;
+        let pid = self.store.active_scope_id()?;
+        let tid = self.store.active_item_id()?;
         self.turns
             .values()
             .find(|t| !t.finished && t.project_id == pid && t.thread_id == tid)
@@ -851,8 +855,8 @@ impl BlackwallApp {
             };
             let pid = turn.project_id.clone();
             let tid = turn.thread_id.clone();
-            let is_active = self.store.active_project_id.as_deref() == Some(pid.as_str())
-                && self.store.active_thread_id.as_deref() == Some(tid.as_str());
+            let is_active = self.store.active_scope_id() == Some(pid.as_str())
+                && self.store.active_item_id() == Some(tid.as_str());
             let mut new_chars = 0usize;
             match event {
                 StreamEvent::Status(msg) => {
@@ -928,8 +932,8 @@ impl BlackwallApp {
                     if is_active {
                         self.status_text.clear();
                     }
-                    let viewing = self.store.active_project_id.as_deref() == Some(pid.as_str())
-                        && self.store.active_thread_id.as_deref() == Some(tid.as_str());
+                    let viewing = self.store.active_scope_id() == Some(pid.as_str())
+                        && self.store.active_item_id() == Some(tid.as_str());
                     self.store.mark_thread_finished(&pid, &tid, viewing);
                     dirty = true;
                 }
@@ -941,8 +945,8 @@ impl BlackwallApp {
                     if is_active {
                         self.status_text.clear();
                     }
-                    let viewing = self.store.active_project_id.as_deref() == Some(pid.as_str())
-                        && self.store.active_thread_id.as_deref() == Some(tid.as_str());
+                    let viewing = self.store.active_scope_id() == Some(pid.as_str())
+                        && self.store.active_item_id() == Some(tid.as_str());
                     self.store.mark_thread_finished(&pid, &tid, viewing);
                     dirty = true;
                 }
@@ -1097,6 +1101,20 @@ impl BlackwallApp {
         true
     }
 
+    fn chunk_x_at(ui: &mut Ui, chunk: &markdown::SelectableChunk, local_byte: usize) -> f32 {
+        let b = floor_text_boundary(&chunk.text, local_byte);
+        if b == 0 {
+            chunk.x
+        } else if b >= chunk.text.len() {
+            chunk.x + chunk.w
+        } else {
+            chunk.x
+                + ui.measure(&chunk.text[..b], chunk.font, chunk.px)
+                    .0
+                    .clamp(0.0, chunk.w)
+        }
+    }
+
     fn selection_point_in_line(
         ui: &mut Ui,
         lines: &[markdown::SelectableLine],
@@ -1112,11 +1130,11 @@ impl BlackwallApp {
             for (i, _) in chunk.text.char_indices().skip(1) {
                 bounds.push(i);
             }
-            if chunk.text.len() > 0 {
+            if !chunk.text.is_empty() {
                 bounds.push(chunk.text.len());
             }
             for b in bounds {
-                let cx = chunk.x + ui.measure(&chunk.text[..b], chunk.font, chunk.px).0;
+                let cx = Self::chunk_x_at(ui, chunk, b);
                 let dist = (x - cx).abs();
                 if dist < best_dist - 0.01 {
                     best_dist = dist;
@@ -1134,7 +1152,13 @@ impl BlackwallApp {
         lines
             .iter()
             .enumerate()
-            .filter(|(_, l)| y >= l.y && y <= l.y + l.h && x >= l.x - 2.0 && x <= l.x + l.w + 2.0)
+            .filter(|(_, l)| {
+                !l.chunks.is_empty()
+                    && y >= l.y
+                    && y <= l.y + l.h
+                    && x >= l.x - 6.0
+                    && x <= l.x + l.w + 6.0
+            })
             .min_by(|(_, a), (_, b)| {
                 let da = (x - (a.x + a.w * 0.5)).abs();
                 let db = (x - (b.x + b.w * 0.5)).abs();
@@ -1292,29 +1316,27 @@ impl BlackwallApp {
             // padding and style changes instead of leaving broken blue slabs.
             let mut sx = line.x;
             let mut ex = line.x + line.w;
-            let mut found_start = false;
-            let mut found_end = false;
-            for chunk in &line.chunks {
-                let cs = chunk.byte_start;
-                let ce = cs + chunk.text.len();
-                if !found_start && from < ce && to > cs {
-                    let local_from = from.saturating_sub(cs).min(chunk.text.len());
-                    sx = chunk.x
-                        + ui.measure(&chunk.text[..local_from], chunk.font, chunk.px)
-                            .0;
-                    found_start = true;
-                }
-                if found_start && to > cs && from < ce {
-                    let local_to = to.saturating_sub(cs).min(chunk.text.len());
-                    ex = chunk.x + ui.measure(&chunk.text[..local_to], chunk.font, chunk.px).0;
-                    found_end = true;
-                    if to <= ce {
-                        break;
+            if from > 0 || to < line.text.len() {
+                let mut found_start = false;
+                let mut found_end = false;
+                for chunk in &line.chunks {
+                    let cs = chunk.byte_start;
+                    let ce = cs + chunk.text.len();
+                    if !found_start && from < ce && to > cs {
+                        sx = Self::chunk_x_at(ui, chunk, from.saturating_sub(cs));
+                        found_start = true;
+                    }
+                    if found_start && to > cs && from < ce {
+                        ex = Self::chunk_x_at(ui, chunk, to.saturating_sub(cs));
+                        found_end = true;
+                        if to <= ce {
+                            break;
+                        }
                     }
                 }
-            }
-            if !found_end {
-                ex = sx.max(ex);
+                if !found_end {
+                    ex = sx.max(ex);
+                }
             }
             if ex > sx + 0.05 {
                 rects.push(Rect::new(
@@ -1709,20 +1731,28 @@ impl BlackwallApp {
                 return;
             };
 
-        if self.store.active_thread().is_none()
-            && let Some(pid) = self.store.active_project_id.clone()
-        {
+        if self.store.active_thread().is_none() {
             let title: String = text.chars().take(36).collect();
-            let title = if title.is_empty() {
-                "New thread".into()
-            } else {
-                title
-            };
-            if let Some(new_tid) = self.store.create_thread(&pid, title) {
-                self.thr_appear.insert(new_tid, Instant::now());
+            if self.store.is_chat_mode() {
+                let title = if title.is_empty() {
+                    "New chat".into()
+                } else {
+                    title
+                };
+                let new_cid = self.store.create_chat(title);
+                self.thr_appear.insert(new_cid, Instant::now());
+            } else if let Some(pid) = self.store.active_project_id.clone() {
+                let title = if title.is_empty() {
+                    "New thread".into()
+                } else {
+                    title
+                };
+                if let Some(new_tid) = self.store.create_thread(&pid, title) {
+                    self.thr_appear.insert(new_tid, Instant::now());
+                }
             }
         }
-        let active_tid = self.store.active_thread_id.clone().unwrap_or_default();
+        let active_tid = self.store.active_item_id().unwrap_or_default().to_string();
         // Attachments live as copies inside this thread's storage from now
         // on, so deleting/moving the user's original file cannot matter.
         let attached: Vec<String> = std::mem::take(&mut self.attachments)
@@ -1738,8 +1768,11 @@ impl BlackwallApp {
             })
             .collect();
         let mut user_anim_key: Option<String> = None;
+        let is_chat = self.store.is_chat_mode();
         if let Some(t) = self.store.active_thread_mut() {
-            if t.messages.is_empty() && t.title == "New thread" {
+            if t.messages.is_empty()
+                && ((is_chat && t.title == "New chat") || (!is_chat && t.title == "New thread"))
+            {
                 let title: String = text.chars().take(36).collect();
                 if !title.is_empty() {
                     t.title = title;
@@ -1765,7 +1798,7 @@ impl BlackwallApp {
                 tool_events: Vec::new(),
             });
         }
-        let active_pid = self.store.active_project_id.clone().unwrap_or_default();
+        let active_pid = self.store.active_scope_id().unwrap_or_default().to_string();
         let _ = self.store.clear_unread(&active_pid, &active_tid);
         if let Some(k) = user_anim_key {
             self.msg_appear.insert(k, Instant::now());
@@ -1828,8 +1861,8 @@ impl BlackwallApp {
         reasoning_level: Option<String>,
         modalities: ModelModalities,
     ) {
-        let project_id = self.store.active_project_id.clone().unwrap_or_default();
-        let thread_id = self.store.active_thread_id.clone().unwrap_or_default();
+        let project_id = self.store.active_scope_id().unwrap_or_default().to_string();
+        let thread_id = self.store.active_item_id().unwrap_or_default().to_string();
         let (history, context_summary, context_summary_covers) =
             Self::thread_context(self.store.active_thread());
         let project_dir = self.store.active_project_path();
@@ -2854,11 +2887,131 @@ impl UiApp for BlackwallApp {
             // Clip all sidebar drawing strictly inside `sb_rect` during open/close slide
             ui.draw_list_mut().push_clip(sb_rect);
 
+            // ---------- 2a. Work / Chat segmented selector ----------
+            let tab_target = if self.store.is_chat_mode() {
+                1.0
+            } else {
+                0.0
+            };
+            let tab_diff = tab_target - self.sidebar_tab_t;
+            if tab_diff.abs() > 0.002 {
+                self.sidebar_tab_t += tab_diff * (1.0 - (-dt * 16.0).exp());
+                animating = true;
+            } else {
+                self.sidebar_tab_t = tab_target;
+            }
+            let pill_h = 30.0;
+            let pill_rect = Rect::new(slide_x + pad_x, cur_y, inner_w, pill_h);
+            let tab_w = (inner_w - 4.0) * 0.5;
+            let work_tab_rect = Rect::new(pill_rect.x + 2.0, pill_rect.y + 2.0, tab_w, pill_h - 4.0);
+            let chat_tab_rect =
+                Rect::new(pill_rect.x + 2.0 + tab_w, pill_rect.y + 2.0, tab_w, pill_h - 4.0);
+            let work_tab_hit = hit_rect(ui, work_tab_rect);
+            let chat_tab_hit = hit_rect(ui, chat_tab_rect);
+            if (work_tab_hit.hovered || chat_tab_hit.hovered) && sb_w > 40.0 {
+                pointer_cursor = true;
+            }
+            let work_hov =
+                self.anim_hover("sb_tab_work", work_tab_hit.hovered, dt, &mut animating);
+            let chat_hov =
+                self.anim_hover("sb_tab_chat", chat_tab_hit.hovered, dt, &mut animating);
+            let thumb_x = pill_rect.x + 2.0 + tab_w * self.sidebar_tab_t;
+            {
+                let dl = ui.draw_list_mut();
+                dl.round_rect(pill_rect, 8.0, Color::rgba(24, 24, 24, 255));
+                dl.round_rect(
+                    Rect::new(thumb_x, pill_rect.y + 2.0, tab_w, pill_h - 4.0),
+                    6.0,
+                    Color::rgba(42, 42, 42, 255),
+                );
+            }
+            let work_fg = lerp_color(
+                lerp_color(FG_MUTED, FG_DIM, work_hov),
+                FG_TEXT,
+                1.0 - self.sidebar_tab_t,
+            );
+            let chat_fg = lerp_color(
+                lerp_color(FG_MUTED, FG_DIM, chat_hov),
+                FG_TEXT,
+                self.sidebar_tab_t,
+            );
+            ui.layout_root(
+                work_tab_rect,
+                Style::row()
+                    .fill()
+                    .justify(Justify::Center)
+                    .align(Align::Center),
+                |ui| {
+                    ui.add(Text::new("Work").role(TypeRole::Caption).color(work_fg));
+                },
+            );
+            ui.layout_root(
+                chat_tab_rect,
+                Style::row()
+                    .fill()
+                    .justify(Justify::Center)
+                    .align(Align::Center),
+                |ui| {
+                    ui.add(Text::new("Chat").role(TypeRole::Caption).color(chat_fg));
+                },
+            );
+            if work_tab_hit.clicked && sb_w > 40.0 && self.store.active_tab != SidebarTab::Work {
+                self.store.active_tab = SidebarTab::Work;
+                self.sync_selectors_from_active_thread();
+                self.show_settings = false;
+                animating = true;
+                let _ = self.store.save();
+            } else if chat_tab_hit.clicked
+                && sb_w > 40.0
+                && self.store.active_tab != SidebarTab::Chat
+            {
+                self.store.active_tab = SidebarTab::Chat;
+                self.store.ensure_has_chat();
+                self.sync_selectors_from_active_thread();
+                self.show_settings = false;
+                animating = true;
+                let _ = self.store.save();
+            }
+            cur_y += pill_h + 10.0;
+
+            let bottom_limit = screen.y + screen.h - 56.0;
+            let carousel_top = cur_y;
+            let carousel_rect = Rect::new(
+                slide_x,
+                carousel_top,
+                SIDEBAR_WIDTH,
+                (bottom_limit - carousel_top).max(0.0),
+            );
+            let work_visible = self.sidebar_tab_t < 0.999;
+            let chat_visible = self.sidebar_tab_t > 0.001;
+            let work_interactive = self.sidebar_tab_t < 0.3 && sb_w > 40.0;
+            let chat_interactive = self.sidebar_tab_t > 0.7 && sb_w > 40.0;
+            let work_slide_x = slide_x - SIDEBAR_WIDTH * self.sidebar_tab_t;
+            let chat_slide_x = slide_x + SIDEBAR_WIDTH * (1.0 - self.sidebar_tab_t);
+            let mut add_chat = false;
+
+            ui.draw_list_mut().push_clip(carousel_rect);
+            if work_visible {
+                let slide_x = work_slide_x;
+                let mut cur_y = carousel_top;
+                let right_clicked_pos = if work_interactive {
+                    right_clicked_pos
+                } else {
+                    None
+                };
+
             // Projects header row
             let proj_hdr_rect = Rect::new(slide_x + pad_x, cur_y, inner_w, 26.0);
             let add_proj_rect =
                 Rect::new(proj_hdr_rect.x + inner_w - 25.0, cur_y + 2.0, 22.0, 22.0);
-            let add_proj_hit = hit_rect(ui, add_proj_rect);
+            let add_proj_hit = if work_interactive {
+                hit_rect(ui, add_proj_rect)
+            } else {
+                HitState {
+                    hovered: false,
+                    clicked: false,
+                }
+            };
             if add_proj_hit.hovered && sb_w > 40.0 {
                 pointer_cursor = true;
             }
@@ -2944,7 +3097,7 @@ impl UiApp for BlackwallApp {
                 })
                 .collect();
 
-            let bottom_limit = screen.y + screen.h - 56.0;
+            let bottom_limit = bottom_limit;
             for (pid, pname, expanded, p_pinned, has_empty_new, threads) in projects_snap {
                 if cur_y + 30.0 > bottom_limit {
                     break;
@@ -3332,6 +3485,233 @@ impl UiApp for BlackwallApp {
                     cur_y += anim_h;
                 }
             }
+            } // end work_visible carousel panel
+
+            // ---------- 2b. Standalone Chat carousel panel ----------
+            if chat_visible {
+                let c_slide_x = chat_slide_x;
+                let mut cy = carousel_top;
+                let c_right_click = if chat_interactive {
+                    right_clicked_pos
+                } else {
+                    None
+                };
+                let has_empty_chat = self
+                    .store
+                    .chats
+                    .iter()
+                    .any(|t| t.messages.is_empty() && t.title == "New chat");
+                let chat_hdr_rect = Rect::new(c_slide_x + pad_x, cy, inner_w, 26.0);
+                let add_chat_rect =
+                    Rect::new(chat_hdr_rect.x + inner_w - 25.0, cy + 2.0, 22.0, 22.0);
+                let add_chat_hit = if chat_interactive && !has_empty_chat {
+                    hit_rect(ui, add_chat_rect)
+                } else {
+                    HitState {
+                        hovered: false,
+                        clicked: false,
+                    }
+                };
+                if add_chat_hit.hovered {
+                    pointer_cursor = true;
+                }
+                let add_chat_hov =
+                    self.anim_hover("sb_add_chat", add_chat_hit.hovered, dt, &mut animating);
+                {
+                    let dl = ui.draw_list_mut();
+                    if add_chat_hov > 0.005 {
+                        dl.round_rect(add_chat_rect, 5.0, with_alpha(BG_HOVER, add_chat_hov));
+                    }
+                }
+                ui.icon_fit(
+                    add_chat_rect,
+                    Icon::Plus,
+                    14,
+                    if has_empty_chat {
+                        Color::rgba(72, 72, 72, 255)
+                    } else {
+                        lerp_color(FG_MUTED, FG_TEXT, add_chat_hov)
+                    },
+                    IconFit::Grid,
+                );
+                ui.layout_root(
+                    Rect::new(chat_hdr_rect.x + 4.0, cy, inner_w - 30.0, 26.0),
+                    Style::row().fill().align(Align::Center),
+                    |ui| {
+                        ui.add(
+                            Text::new("Chats")
+                                .role(TypeRole::Caption)
+                                .color(FG_MUTED),
+                        );
+                    },
+                );
+                if add_chat_hit.clicked {
+                    add_chat = true;
+                }
+                cy += 30.0;
+
+                let chats_snap: Vec<(String, String, bool, bool, bool)> = self
+                    .store
+                    .chats
+                    .iter()
+                    .map(|t| {
+                        let active = self.store.active_chat_id.as_deref() == Some(&t.id);
+                        (
+                            t.id.clone(),
+                            t.title.clone(),
+                            active,
+                            t.pinned,
+                            t.unread_finished,
+                        )
+                    })
+                    .collect();
+
+                for (cid, ctitle, is_active, c_pinned, c_unread) in chats_snap {
+                    if cy + 28.0 > bottom_limit {
+                        break;
+                    }
+                    let appear_e = if let Some(&t0) = self.thr_appear.get(&cid) {
+                        let raw =
+                            (now.duration_since(t0).as_secs_f32() / 0.20).clamp(0.0, 1.0);
+                        if raw < 1.0 {
+                            animating = true;
+                        }
+                        1.0 - (1.0 - raw).powi(3)
+                    } else {
+                        1.0
+                    };
+                    let entry = self.thr_y_anim.entry(cid.clone()).or_insert(cy);
+                    let diff = cy - *entry;
+                    let draw_cy = if diff.abs() > 0.3 {
+                        *entry += diff * (1.0 - (-dt * 18.0).exp());
+                        animating = true;
+                        *entry
+                    } else {
+                        *entry = cy;
+                        cy
+                    };
+                    let row_y = draw_cy + (1.0 - appear_e) * 4.0;
+                    let c_rect = Rect::new(c_slide_x + pad_x, row_y, inner_w, 28.0);
+                    let c_hit = if chat_interactive {
+                        hit_rect(ui, c_rect)
+                    } else {
+                        HitState {
+                            hovered: false,
+                            clicked: false,
+                        }
+                    };
+                    let c_hov =
+                        self.anim_hover(&format!("chat_{cid}"), c_hit.hovered, dt, &mut animating);
+                    if c_hit.hovered {
+                        pointer_cursor = true;
+                    }
+                    if chat_interactive
+                        && let Some(rm) = c_right_click
+                        && rm.0 >= c_rect.x
+                        && rm.0 <= c_rect.x + c_rect.w
+                        && rm.1 >= c_rect.y
+                        && rm.1 <= c_rect.y + c_rect.h
+                    {
+                        open_ctx = Some(ContextMenu {
+                            pos: rm,
+                            target: ContextTarget::Thread {
+                                pid: CHAT_PROJECT_ID.to_string(),
+                                tid: cid.clone(),
+                                title: ctitle.clone(),
+                                pinned: c_pinned,
+                            },
+                        });
+                    }
+                    let is_streaming_here = self.is_thread_streaming(CHAT_PROJECT_ID, &cid);
+                    {
+                        let dl = ui.draw_list_mut();
+                        let bg = if is_active {
+                            lerp_color(BG_ACTIVE_ROW, BG_HOVER, c_hov)
+                        } else {
+                            with_alpha(Color::rgba(28, 28, 28, 255), c_hov)
+                        };
+                        if is_active || c_hov > 0.005 {
+                            dl.round_rect(c_rect, 7.0, with_alpha(bg, appear_e));
+                        }
+                        if c_unread {
+                            dl.circle(
+                                (c_rect.x + c_rect.w - 10.0, row_y + 14.0),
+                                2.6,
+                                with_alpha(Color::rgba(255, 255, 255, 255), appear_e),
+                                12,
+                            );
+                        }
+                        if c_pinned && let Some(b) = self.brands.as_ref() {
+                            b.draw_ui(
+                                dl,
+                                &b.pin_filled,
+                                Rect::new(c_rect.x + 8.0, row_y, 14.0, 28.0),
+                                12.5,
+                                with_alpha(Color::rgba(74, 222, 128, 255), appear_e),
+                            );
+                        }
+                    }
+                    let text_left = if c_pinned { 26.0 } else { 14.0 };
+                    let label_w =
+                        (c_rect.w - text_left - 8.0 - if c_unread { 14.0 } else { 0.0 }).max(20.0);
+                    let label_r = Rect::new(c_rect.x + text_left, c_rect.y, label_w, c_rect.h);
+                    let base_label_color = if c_unread {
+                        Color::rgba(255, 255, 255, 255)
+                    } else if is_active {
+                        FG_TEXT
+                    } else {
+                        lerp_color(FG_DIM, FG_TEXT, c_hov)
+                    };
+                    ui.draw_list_mut().push_clip(label_r);
+                    if is_streaming_here {
+                        let body_st = ui.type_style(TypeRole::Body);
+                        ui.label(
+                            label_r,
+                            &ctitle,
+                            body_st.color(with_alpha(FG_MUTED, appear_e)).vcenter(true),
+                        );
+                        let sweep_p = (self.pulse_phase * 0.28).rem_euclid(1.4) - 0.2;
+                        let band_w = 46.0;
+                        let band_x = label_r.x + sweep_p * (label_r.w + band_w) - band_w * 0.5;
+                        let shimmer_clip = Rect::new(
+                            band_x.max(label_r.x),
+                            label_r.y,
+                            ((band_x + band_w).min(label_r.x + label_r.w) - band_x.max(label_r.x))
+                                .max(0.0),
+                            label_r.h,
+                        );
+                        if shimmer_clip.w > 1.0 {
+                            ui.draw_list_mut().push_clip(shimmer_clip);
+                            ui.label(
+                                label_r,
+                                &ctitle,
+                                body_st.color(with_alpha(FG_TEXT, appear_e)).vcenter(true),
+                            );
+                            ui.draw_list_mut().pop_clip();
+                        }
+                        animating = true;
+                    } else {
+                        ui.layout_root(
+                            label_r,
+                            Style::row().fill().align(Align::Center),
+                            |ui| {
+                                ui.add(
+                                    Text::new(&ctitle)
+                                        .role(TypeRole::Body)
+                                        .color(with_alpha(base_label_color, appear_e)),
+                                );
+                            },
+                        );
+                    }
+                    ui.draw_list_mut().pop_clip();
+                    if c_hit.clicked {
+                        select_thread = Some((CHAT_PROJECT_ID.to_string(), cid));
+                    }
+                    cy += 30.0 * appear_e;
+                }
+            } // end chat_visible carousel panel
+            ui.draw_list_mut().pop_clip();
+
             self.thr_appear
                 .retain(|_, t0| now.duration_since(*t0).as_secs_f32() < 0.25);
             self.thr_exiting
@@ -3411,14 +3791,30 @@ impl UiApp for BlackwallApp {
                 self.show_settings = false;
                 let _ = self.store.save();
             }
+            if add_chat {
+                let before: HashSet<String> =
+                    self.store.chats.iter().map(|c| c.id.clone()).collect();
+                let new_cid = self.store.create_chat("New chat".into());
+                if !before.contains(&new_cid) {
+                    self.thr_appear.insert(new_cid, Instant::now());
+                    animating = true;
+                }
+                self.persist_thread_selection();
+                self.show_settings = false;
+                let _ = self.store.save();
+            }
             if let Some(cm) = open_ctx {
                 self.context_menu = Some(cm);
                 animating = true;
             }
             if let Some((pid, tid)) = select_thread {
                 let cleared = self.store.clear_unread(&pid, &tid);
-                self.store.active_project_id = Some(pid);
-                self.store.active_thread_id = Some(tid);
+                if pid == CHAT_PROJECT_ID {
+                    self.store.active_chat_id = Some(tid);
+                } else {
+                    self.store.active_project_id = Some(pid);
+                    self.store.active_thread_id = Some(tid);
+                }
                 self.sync_selectors_from_active_thread();
                 self.show_settings = false;
                 if cleared {
@@ -3503,7 +3899,7 @@ impl UiApp for BlackwallApp {
                 || modal_layer_active(self.context_menu.is_some(), self.context_menu_t)
                 || self.model_menu_open
                 || self.reasoning_menu_open;
-            let active_tid_opt = self.store.active_thread_id.clone();
+            let active_tid_opt = self.store.active_item_id().map(|s| s.to_string());
             let thread_changed = active_tid_opt != self.chat_scroll_thread;
             if thread_changed {
                 self.chat_scroll_thread = active_tid_opt;
@@ -3664,13 +4060,21 @@ impl UiApp for BlackwallApp {
                     .active_thread()
                     .map(|t| t.title.clone())
                     .unwrap_or_default();
-                let p_name = self
-                    .store
-                    .active_project_id
-                    .as_deref()
-                    .and_then(|pid| self.store.projects.iter().find(|p| p.id == pid))
-                    .map(|p| p.name.clone())
-                    .unwrap_or(thread_title);
+                let is_chat_mode = self.store.is_chat_mode();
+                let p_name = if is_chat_mode {
+                    if thread_title.is_empty() {
+                        "New chat".to_string()
+                    } else {
+                        thread_title
+                    }
+                } else {
+                    self.store
+                        .active_project_id
+                        .as_deref()
+                        .and_then(|pid| self.store.projects.iter().find(|p| p.id == pid))
+                        .map(|p| p.name.clone())
+                        .unwrap_or(thread_title)
+                };
                 let total = self
                     .store
                     .active_thread()
@@ -3687,13 +4091,23 @@ impl UiApp for BlackwallApp {
                     let visible_h = (composer_y - main_rect.y).max(80.0);
                     let row_y = (main_rect.y + visible_h * 0.5 - row_h * 0.5).round();
                     let empty_c = Color::rgba(116, 116, 116, 255);
-                    ui.icon_fit(
-                        Rect::new(row_x, row_y, icon_sz, row_h),
-                        Icon::Folder,
-                        32,
-                        empty_c,
-                        IconFit::Grid,
-                    );
+                    if is_chat_mode {
+                        let dl = ui.draw_list_mut();
+                        icons::draw_chat_bubble(
+                            dl,
+                            (row_x + icon_sz * 0.5, row_y + row_h * 0.5),
+                            28.0,
+                            empty_c,
+                        );
+                    } else {
+                        ui.icon_fit(
+                            Rect::new(row_x, row_y, icon_sz, row_h),
+                            Icon::Folder,
+                            32,
+                            empty_c,
+                            IconFit::Grid,
+                        );
+                    }
                     ui.label(
                         Rect::new(row_x + icon_sz + gap, row_y, tw + 4.0, row_h),
                         &p_name,
@@ -3778,29 +4192,36 @@ impl UiApp for BlackwallApp {
                         let line_adv = ui
                             .wrapped_line_advance(body_st.font, body_st.size, body_st.line_height)
                             .max(1.0);
-                        let (mw, mh) = ui.measure_wrapped(
-                            text,
-                            body_st.font,
-                            body_st.size,
-                            max_inner_w,
-                            body_st.line_height,
-                        );
-                        let inner_w = mw.ceil().max(1.0);
-                        let lines = (mh / line_adv).round().max(1.0);
-                        let optical_h = (lines - 1.0) * line_adv + body_st.size;
-                        let bw = (inner_w + pad_x * 2.0).round();
-                        let bh = (optical_h + pad_y * 2.0).round();
-                        let br = Rect::new((col_x + col_w - bw).round(), my + y_off, bw, bh);
-                        selectable_lines.extend(markdown::plain_text_lines(
+                        let mut user_lines = markdown::plain_text_lines(
                             ui,
                             text,
                             body_st.font,
                             body_st.size,
                             body_st.line_height,
-                            inner_w,
-                            br.x + pad_x,
-                            br.y + (bh - mh) * 0.5,
-                        ));
+                            max_inner_w,
+                            0.0,
+                            0.0,
+                        );
+                        let inner_w = user_lines
+                            .iter()
+                            .map(|l| l.w)
+                            .fold(1.0f32, f32::max)
+                            .ceil();
+                        let line_count = user_lines.len().max(1) as f32;
+                        let mh = line_count * line_adv;
+                        let optical_h = (line_count - 1.0) * line_adv + body_st.size;
+                        let bw = (inner_w + pad_x * 2.0).round();
+                        let bh = (optical_h + pad_y * 2.0).round();
+                        let br = Rect::new((col_x + col_w - bw).round(), my + y_off, bw, bh);
+                        let ox = br.x + pad_x;
+                        let oy = br.y + (bh - mh) * 0.5;
+                        for line in &mut user_lines {
+                            line.x += ox;
+                            line.y += oy;
+                            for c in &mut line.chunks {
+                                c.x += ox;
+                            }
+                        }
                         if br.y + br.h >= msg_rect.y - 24.0
                             && br.y <= msg_rect.y + msg_rect.h + 24.0
                         {
@@ -3808,12 +4229,16 @@ impl UiApp for BlackwallApp {
                                 let dl = ui.draw_list_mut();
                                 dl.round_rect(br, 12.0, with_alpha(BG_USER_MSG, a_e));
                             }
-                            ui.label_wrapped(
-                                Rect::new(br.x + pad_x, br.y, inner_w + 1.0, br.h),
-                                text,
-                                body_st.color(with_alpha(FG_TEXT, a_e)).vcenter(true),
+                            markdown::draw_selectable_lines(
+                                ui,
+                                &user_lines,
+                                FG_TEXT,
+                                a_e,
+                                msg_rect.y - 24.0,
+                                msg_rect.y + msg_rect.h + 24.0,
                             );
                         }
+                        selectable_lines.extend(user_lines);
                         my += bh + 14.0;
                     } else if m.role == "error" {
                         let err_r = Rect::new(col_x, my, col_w, 24.0);
@@ -4647,7 +5072,7 @@ impl UiApp for BlackwallApp {
                     self.main_pane_focused,
                     modal_open,
                     typing,
-                    self.store.active_thread_id.is_some(),
+                    self.store.active_item_id().is_some(),
                 ) {
                     self.composer_focused = true;
                     self.composer_cursor = self.composer_text.len();
@@ -7097,14 +7522,22 @@ impl UiApp for BlackwallApp {
                                     turn.cancel.store(true, Ordering::SeqCst);
                                 }
                             }
-                            let pinned = self
-                                .store
-                                .projects
-                                .iter()
-                                .find(|p| p.id == pid)
-                                .and_then(|p| p.threads.iter().find(|t| t.id == tid))
-                                .map(|t| t.pinned)
-                                .unwrap_or(false);
+                            let pinned = if pid == CHAT_PROJECT_ID {
+                                self.store
+                                    .chats
+                                    .iter()
+                                    .find(|t| t.id == tid)
+                                    .map(|t| t.pinned)
+                                    .unwrap_or(false)
+                            } else {
+                                self.store
+                                    .projects
+                                    .iter()
+                                    .find(|p| p.id == pid)
+                                    .and_then(|p| p.threads.iter().find(|t| t.id == tid))
+                                    .map(|t| t.pinned)
+                                    .unwrap_or(false)
+                            };
                             if let Some(y) = self.thr_y_anim.remove(&tid) {
                                 self.thr_exiting.push(ExitingThread {
                                     pid: pid.clone(),

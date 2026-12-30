@@ -33,6 +33,46 @@ pub fn draw_chevron(dl: &mut DrawList, center: (f32, f32), size: f32, color: Col
     dl.circle(c, cap_r, color, 8);
 }
 
+/// Crisp vector chat bubble outline centered inside `rect`.
+pub fn draw_chat_bubble(dl: &mut DrawList, center: (f32, f32), size: f32, color: Color) {
+    let sw = (size * 0.085).clamp(1.2, 2.1);
+    let w = size * 0.80;
+    let h = size * 0.62;
+    let x0 = center.0 - w * 0.5;
+    let y0 = center.1 - h * 0.54;
+    let x1 = x0 + w;
+    let y1 = y0 + h;
+    let r = (size * 0.14).max(2.0);
+    // Top, right, left edges with rounded corner dots
+    dl.line((x0 + r, y0), (x1 - r, y0), sw, color);
+    dl.line((x1, y0 + r), (x1, y1 - r), sw, color);
+    dl.line((x0, y0 + r), (x0, y1 - r), sw, color);
+    // Bottom edge with small speech tail on the lower left
+    let tx0 = x0 + w * 0.22;
+    let tx1 = x0 + w * 0.42;
+    let tip = (x0 + w * 0.18, y1 + size * 0.16);
+    dl.line((x0 + r, y1), (tx0, y1), sw, color);
+    dl.line((tx0, y1), tip, sw, color);
+    dl.line(tip, (tx1, y1), sw, color);
+    dl.line((tx1, y1), (x1 - r, y1), sw, color);
+    // Smooth corner curves approximated with short segments
+    let segs = 4;
+    for &(cx, cy, a0) in &[
+        (x0 + r, y0 + r, std::f32::consts::PI),
+        (x1 - r, y0 + r, -std::f32::consts::FRAC_PI_2),
+        (x1 - r, y1 - r, 0.0),
+        (x0 + r, y1 - r, std::f32::consts::FRAC_PI_2),
+    ] {
+        let mut prev = (cx + a0.cos() * r, cy + a0.sin() * r);
+        for i in 1..=segs {
+            let a = a0 + (i as f32 / segs as f32) * std::f32::consts::FRAC_PI_2;
+            let cur = (cx + a.cos() * r, cy + a.sin() * r);
+            dl.line(prev, cur, sw, color);
+            prev = cur;
+        }
+    }
+}
+
 pub fn draw_spinner(dl: &mut DrawList, center: (f32, f32), radius: f32, color: Color, phase: f32) {
     const SPOKES: usize = 8;
     let r_in = radius * 0.48;

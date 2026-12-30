@@ -3,14 +3,32 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+/// Virtual project id used to route independent chat threads (which do not
+/// belong to any user project) through the same turn/streaming machinery.
+pub const CHAT_PROJECT_ID: &str = "__blackwall_chats__";
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum SidebarTab {
+    #[default]
+    Work,
+    Chat,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct Store {
+    #[serde(default)]
+    pub active_tab: SidebarTab,
     #[serde(default)]
     pub projects: Vec<Project>,
     #[serde(default)]
     pub active_project_id: Option<String>,
     #[serde(default)]
     pub active_thread_id: Option<String>,
+    #[serde(default)]
+    pub chats: Vec<Thread>,
+    #[serde(default)]
+    pub active_chat_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -125,6 +143,23 @@ impl Store {
         }
     }
 
+    /// Always keep at least one standalone chat ready so switching to the Chat
+    /// tab never lands on an empty state that requires clicking "+".
+    pub fn ensure_has_chat(&mut self) {
+        if self.chats.is_empty() {
+            let chat = Self::empty_thread("New chat");
+            let cid = chat.id.clone();
+            self.chats.push(chat);
+            self.active_chat_id = Some(cid);
+        } else if self
+            .active_chat_id
+            .as_deref()
+            .is_none_or(|cid| !self.chats.iter().any(|c| c.id == cid))
+        {
+            self.active_chat_id = self.chats.first().map(|c| c.id.clone());
+        }
+    }
+
     pub fn load() -> Self {
         let p = data_dir().join("store.json");
         if let Ok(text) = fs::read_to_string(&p)
@@ -146,9 +181,12 @@ impl Store {
                     .and_then(|pid| s.projects.iter().find(|p| p.id == pid))
                     .and_then(|p| p.threads.first().map(|t| t.id.clone()));
             }
+            s.ensure_has_chat();
             return s;
         }
-        Store::default()
+        let mut s = Store::default();
+        s.ensure_has_chat();
+        s
     }
 
     pub fn save(&self) -> Result<(), String> {
@@ -263,7 +301,77 @@ impl Store {
         }
     }
 
+    pub fn create_chat(&mut self, title: String) -> String {
+        // Reuse an existing empty "New chat" instead of stacking duplicates.
+        if title == "New chat"
+            && let Some(existing) = self
+                .chats
+                .iter()
+                .find(|t| t.messages.is_empty() && t.title == "New chat")
+        {
+            let eid = existing.id.clone();
+            self.active_chat_id = Some(eid.clone());
+            return eid;
+        }
+        let cid = make_id("chat");
+        let mut chat = Self::empty_thread(title);
+        chat.id = cid.clone();
+        self.chats.insert(0, chat);
+        self.sort_chats();
+        self.active_chat_id = Some(cid.clone());
+        cid
+    }
+
+    pub fn sort_chats(&mut self) {
+        self.chats.sort_by(|a, b| {
+            b.pinned
+                .cmp(&a.pinned)
+                .then_with(|| b.unread_finished.cmp(&a.unread_finished))
+                .then_with(|| b.finished_at.cmp(&a.finished_at))
+                .then_with(|| b.created_at.cmp(&a.created_at))
+        });
+    }
+
+    pub fn toggle_pin_chat(&mut self, chat_id: &str) {
+        if let Some(t) = self.chats.iter_mut().find(|t| t.id == chat_id) {
+            t.pinned = !t.pinned;
+        }
+        self.sort_chats();
+    }
+
+    pub fn delete_chat(&mut self, chat_id: &str) {
+        crate::media::delete_thread_storage(chat_id);
+        self.chats.retain(|t| t.id != chat_id);
+        self.ensure_has_chat();
+    }
+
+    pub fn is_chat_mode(&self) -> bool {
+        self.active_tab == SidebarTab::Chat
+    }
+
+    /// Active scope id: `CHAT_PROJECT_ID` in Chat mode, or the selected work project id.
+    pub fn active_scope_id(&self) -> Option<&str> {
+        if self.is_chat_mode() {
+            Some(CHAT_PROJECT_ID)
+        } else {
+            self.active_project_id.as_deref()
+        }
+    }
+
+    /// Active thread/chat id for the currently selected sidebar tab.
+    pub fn active_item_id(&self) -> Option<&str> {
+        if self.is_chat_mode() {
+            self.active_chat_id.as_deref()
+        } else {
+            self.active_thread_id.as_deref()
+        }
+    }
+
     pub fn toggle_pin_thread(&mut self, project_id: &str, thread_id: &str) {
+        if project_id == CHAT_PROJECT_ID {
+            self.toggle_pin_chat(thread_id);
+            return;
+        }
         if let Some(p) = self.projects.iter_mut().find(|p| p.id == project_id)
             && let Some(t) = p.threads.iter_mut().find(|t| t.id == thread_id)
         {
@@ -273,6 +381,10 @@ impl Store {
     }
 
     pub fn delete_thread(&mut self, project_id: &str, thread_id: &str) {
+        if project_id == CHAT_PROJECT_ID {
+            self.delete_chat(thread_id);
+            return;
+        }
         crate::media::delete_thread_storage(thread_id);
         if let Some(p) = self.projects.iter_mut().find(|p| p.id == project_id) {
             p.threads.retain(|t| t.id != thread_id);
@@ -296,6 +408,16 @@ impl Store {
     }
 
     pub fn mark_thread_finished(&mut self, project_id: &str, thread_id: &str, is_viewing: bool) {
+        if project_id == CHAT_PROJECT_ID {
+            if let Some(t) = self.chats.iter_mut().find(|t| t.id == thread_id) {
+                t.finished_at = now_unix();
+                if !is_viewing {
+                    t.unread_finished = true;
+                }
+            }
+            self.sort_chats();
+            return;
+        }
         if let Some(p) = self.projects.iter_mut().find(|p| p.id == project_id)
             && let Some(t) = p.threads.iter_mut().find(|t| t.id == thread_id)
         {
@@ -308,6 +430,15 @@ impl Store {
     }
 
     pub fn clear_unread(&mut self, project_id: &str, thread_id: &str) -> bool {
+        if project_id == CHAT_PROJECT_ID {
+            if let Some(t) = self.chats.iter_mut().find(|t| t.id == thread_id)
+                && t.unread_finished
+            {
+                t.unread_finished = false;
+                return true;
+            }
+            return false;
+        }
         if let Some(p) = self.projects.iter_mut().find(|p| p.id == project_id)
             && let Some(t) = p.threads.iter_mut().find(|t| t.id == thread_id)
             && t.unread_finished
@@ -325,12 +456,7 @@ impl Store {
         summary: String,
         covers: usize,
     ) -> bool {
-        let Some(thread) = self
-            .projects
-            .iter_mut()
-            .find(|p| p.id == project_id)
-            .and_then(|p| p.threads.iter_mut().find(|t| t.id == thread_id))
-        else {
+        let Some(thread) = self.thread_mut(project_id, thread_id) else {
             return false;
         };
         thread.context_summary = Some(summary);
@@ -339,17 +465,28 @@ impl Store {
     }
 
     pub fn active_thread_mut(&mut self) -> Option<&mut Thread> {
+        if self.is_chat_mode() {
+            let cid = self.active_chat_id.clone()?;
+            return self.chats.iter_mut().find(|t| t.id == cid);
+        }
         let pid = self.active_project_id.clone()?;
         let tid = self.active_thread_id.clone()?;
         self.thread_mut(&pid, &tid)
     }
 
     pub fn thread_mut(&mut self, project_id: &str, thread_id: &str) -> Option<&mut Thread> {
+        if project_id == CHAT_PROJECT_ID {
+            return self.chats.iter_mut().find(|t| t.id == thread_id);
+        }
         let p = self.projects.iter_mut().find(|p| p.id == project_id)?;
         p.threads.iter_mut().find(|t| t.id == thread_id)
     }
 
     pub fn active_thread(&self) -> Option<&Thread> {
+        if self.is_chat_mode() {
+            let cid = self.active_chat_id.as_deref()?;
+            return self.chats.iter().find(|t| t.id == cid);
+        }
         let pid = self.active_project_id.as_deref()?;
         let tid = self.active_thread_id.as_deref()?;
         let p = self.projects.iter().find(|p| p.id == pid)?;
@@ -357,6 +494,11 @@ impl Store {
     }
 
     pub fn active_project_path(&self) -> String {
+        if self.is_chat_mode() {
+            let dir = data_dir().join("chats");
+            let _ = fs::create_dir_all(&dir);
+            return dir.to_string_lossy().into_owned();
+        }
         if let Some(pid) = self.active_project_id.as_deref()
             && let Some(p) = self.projects.iter().find(|p| p.id == pid)
         {
@@ -422,6 +564,7 @@ mod tests {
     #[test]
     fn thread_mut_targets_only_the_originating_project_and_thread() {
         let mut store = Store {
+            active_tab: SidebarTab::Work,
             projects: vec![
                 Project {
                     id: "p1".into(),
@@ -442,6 +585,8 @@ mod tests {
             ],
             active_project_id: Some("p1".into()),
             active_thread_id: Some("t2".into()),
+            chats: Vec::new(),
+            active_chat_id: None,
         };
         store
             .thread_mut("p1", "t1")
@@ -466,5 +611,46 @@ mod tests {
         // A deleted/stale origin is a harmless no-op rather than a redirect to
         // whichever thread happens to be active now.
         assert!(store.thread_mut("p1", "deleted").is_none());
+    }
+
+    #[test]
+    fn chats_are_stored_independently_from_projects() {
+        let mut store = Store::default();
+        store.ensure_has_chat();
+        assert_eq!(store.chats.len(), 1);
+        assert_eq!(store.chats[0].title, "New chat");
+        let cid = store.active_chat_id.clone().unwrap();
+
+        // Calling create_chat("New chat") reuses the empty one.
+        assert_eq!(store.create_chat("New chat".into()), cid);
+        assert_eq!(store.chats.len(), 1);
+
+        // Switching tabs preserves both work and chat selections.
+        let pid = store.create_project("WorkProj".into(), ".".into());
+        let tid = store.active_thread_id.clone().unwrap();
+        store.active_tab = SidebarTab::Chat;
+        assert_eq!(store.active_scope_id(), Some(CHAT_PROJECT_ID));
+        assert_eq!(store.active_item_id(), Some(cid.as_str()));
+        store.active_tab = SidebarTab::Work;
+        assert_eq!(store.active_scope_id(), Some(pid.as_str()));
+        assert_eq!(store.active_item_id(), Some(tid.as_str()));
+
+        // Routing through CHAT_PROJECT_ID touches only the target chat.
+        store
+            .thread_mut(CHAT_PROJECT_ID, &cid)
+            .unwrap()
+            .messages
+            .push(StoredMessage {
+                role: "user".into(),
+                content: "quick question".into(),
+                reasoning: String::new(),
+                attachments: Vec::new(),
+                tool_events: Vec::new(),
+            });
+        assert!(store.projects[0].threads[0].messages.is_empty());
+        assert_eq!(store.chats[0].messages.len(), 1);
+        store.delete_chat(&cid);
+        assert_eq!(store.chats.len(), 1);
+        assert_ne!(store.chats[0].id, cid);
     }
 }

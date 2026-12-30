@@ -871,8 +871,10 @@ fn draw_checkbox(dl: &mut DrawList, r: Rect, checked: bool, fg: Color, fg_muted:
     }
 }
 
-/// Lay out plain wrapped text and return selectable line geometry matching the
-/// UI's other wrapped labels. Drawing stays with the caller.
+/// Lay out plain wrapped text and return selectable line geometry. Callers
+/// should paint these same lines with [`draw_selectable_lines`] so rendered
+/// glyphs, hit-testing, highlight rectangles, and clipboard copies share one
+/// exact layout.
 #[allow(clippy::too_many_arguments)]
 pub fn plain_text_lines(
     ui: &mut Ui,
@@ -884,8 +886,15 @@ pub fn plain_text_lines(
     origin_x: f32,
     origin_y: f32,
 ) -> Vec<SelectableLine> {
+    // Expand tabs consistently so code blocks keep predictable indentation
+    // across layout, selection, and drawing.
+    let expanded = if text.contains('\t') {
+        expand_tabs(text, 4)
+    } else {
+        text.to_string()
+    };
     let spans = vec![Span {
-        text: text.to_string(),
+        text: expanded,
         bold: false,
         italic: false,
         code: false,
@@ -894,7 +903,7 @@ pub fn plain_text_lines(
     }];
     let lines = layout_spans_impl(ui, &spans, width, font, font, font, px, false, true);
     let lh = ui.wrapped_line_advance(font, px, line_height).max(1.0);
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(lines.len());
     for (li, line) in lines.iter().enumerate() {
         let ly = origin_y + li as f32 * lh;
         let mut line_text = String::new();
@@ -920,9 +929,68 @@ pub fn plain_text_lines(
                 text: line_text,
                 chunks,
             });
+        } else {
+            // Preserve blank lines so multi-line code copies keep line breaks.
+            out.push(SelectableLine {
+                x: origin_x,
+                y: ly,
+                w: 0.0,
+                h: lh,
+                text: String::new(),
+                chunks: Vec::new(),
+            });
         }
     }
     out
+}
+
+fn expand_tabs(text: &str, tab_width: usize) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut col = 0usize;
+    for ch in text.chars() {
+        if ch == '\n' {
+            out.push('\n');
+            col = 0;
+        } else if ch == '\t' {
+            let spaces = tab_width - (col % tab_width);
+            for _ in 0..spaces {
+                out.push(' ');
+            }
+            col += spaces;
+        } else {
+            out.push(ch);
+            col += 1;
+        }
+    }
+    out
+}
+
+/// Draw pre-laid-out [`SelectableLine`]s at their exact recorded coordinates.
+pub fn draw_selectable_lines(
+    ui: &mut Ui,
+    lines: &[SelectableLine],
+    fg: Color,
+    alpha: f32,
+    clip_top: f32,
+    clip_bottom: f32,
+) {
+    let color = with_alpha(fg, alpha);
+    for line in lines {
+        if line.y + line.h < clip_top || line.y > clip_bottom {
+            continue;
+        }
+        for c in &line.chunks {
+            if c.text.is_empty() {
+                continue;
+            }
+            let st = LabelStyle::new(c.font)
+                .size(c.px)
+                .line_height(1.0)
+                .color(color)
+                .vcenter(true);
+            ui.label(Rect::new(c.x, line.y, c.w + 4.0, line.h), &c.text, st);
+        }
+    }
 }
 
 /// Renders assistant Markdown directly into `(col_x, start_y)` with width `col_w`,
@@ -1143,24 +1211,23 @@ fn render_markdown_impl(
                 let hdr_h = if has_lang { 24.0 } else { 0.0 };
                 let inner_w = (col_w - pad * 2.0).max(80.0);
                 let mono_st = ui.type_style(TypeRole::Mono);
-                let text_h = ui
-                    .measure_wrapped(code, mono_st.font, mono_st.size, inner_w, mono_st.line_height)
-                    .1
-                    .ceil();
+                let content_y = y + hdr_h + pad;
+                let code_lines = plain_text_lines(
+                    ui,
+                    code,
+                    mono_st.font,
+                    mono_st.size,
+                    mono_st.line_height,
+                    inner_w,
+                    col_x + pad,
+                    content_y,
+                );
+                let line_adv = ui
+                    .wrapped_line_advance(mono_st.font, mono_st.size, mono_st.line_height)
+                    .max(1.0);
+                let text_h = (code_lines.len().max(1) as f32 * line_adv).ceil();
                 let bh = (hdr_h + text_h + pad * 2.0).max(38.0);
                 let br = Rect::new(col_x, y, col_w, bh);
-                if let Some(sink) = collect.as_deref_mut() {
-                    sink.extend(plain_text_lines(
-                        ui,
-                        code,
-                        mono_st.font,
-                        mono_st.size,
-                        mono_st.line_height,
-                        inner_w,
-                        col_x + pad,
-                        y + hdr_h + pad,
-                    ));
-                }
                 if br.y + br.h >= clip_top && br.y <= clip_bottom {
                     {
                         let dl = ui.draw_list_mut();
@@ -1173,12 +1240,10 @@ fn render_markdown_impl(
                             cap_st.color(muted).vcenter(true),
                         );
                     }
-                    let content_y = y + hdr_h + pad;
-                    ui.label_wrapped(
-                        Rect::new(col_x + pad, content_y, inner_w + 1.0, text_h + 2.0),
-                        code,
-                        mono_st.color(fg).vcenter(false),
-                    );
+                    draw_selectable_lines(ui, &code_lines, fg, 1.0, clip_top, clip_bottom);
+                }
+                if let Some(sink) = collect.as_deref_mut() {
+                    sink.extend(code_lines);
                 }
                 y += bh + 12.0;
             }
