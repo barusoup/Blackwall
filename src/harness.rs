@@ -940,6 +940,19 @@ fn clamp_cache_key(thread_id: &str) -> String {
     thread_id.chars().take(64).collect::<String>()
 }
 
+/// Command Code's provider requires a stable per-conversation session header.
+/// Use the durable thread id (falling back to a single default for title or
+/// isolated auxiliary requests) so retries, compaction, and turns in the same
+/// conversation share one session.
+pub(crate) fn commandcode_session_id(base_url: &str, thread_id: &str) -> Option<String> {
+    if !base_url.to_ascii_lowercase().contains("commandcode") {
+        return None;
+    }
+    let raw = thread_id.trim();
+    let value = if raw.is_empty() { "blackwall-default" } else { raw };
+    Some(value.chars().take(128).collect())
+}
+
 /// Build the main streaming request body. Compaction's warm-prefix path calls
 /// this with the exact same messages/tools/tuning and appends only its
 /// instruction, so the provider can reuse the cached prefix.
@@ -2428,6 +2441,8 @@ fn run_turn_inner(req: RunRequest, mut on_event: impl FnMut(StreamEvent)) -> Tur
                 // reasoning tokens here. Providers that reject "off" are
                 // adapted below by dropping the field.
                 let summary_effort = "off";
+                let checkpoint_session =
+                    commandcode_session_id(&req.provider.base_url, &req.thread_id);
                 let summary_res = {
                     // Warm-prefix summarization is only worth it for small
                     // contexts. Above 64k it replays hundreds of thousands of
@@ -2467,6 +2482,7 @@ fn run_turn_inner(req: RunRequest, mut on_event: impl FnMut(StreamEvent)) -> Tur
                             previous_summary: context_summary.as_deref(),
                             transcript: &bounded,
                             budget_tokens: summary_tokens,
+                            session_id: checkpoint_session.as_deref(),
                             cancel: &req.cancel,
                         })
                     };
@@ -2484,6 +2500,7 @@ fn run_turn_inner(req: RunRequest, mut on_event: impl FnMut(StreamEvent)) -> Tur
                             previous_summary: context_summary.as_deref(),
                             transcript: "",
                             budget_tokens: summary_tokens,
+                            session_id: checkpoint_session.as_deref(),
                             cancel: &req.cancel,
                         }) {
                             Ok(out) => Ok(out),
@@ -2658,6 +2675,11 @@ fn run_turn_inner(req: RunRequest, mut on_event: impl FnMut(StreamEvent)) -> Tur
                 && !key.trim().is_empty()
             {
                 http = http.set("Authorization", &format!("Bearer {}", key.trim()));
+            }
+            if let Some(session) =
+                commandcode_session_id(&req.provider.base_url, &req.thread_id)
+            {
+                http = http.set("CommandCode-Session-Id", &session);
             }
             match http.send_json(body.clone()) {
                 Ok(r) => break r,
@@ -3537,6 +3559,23 @@ mod tests {
             context_summary_covers: 0,
             cancel: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    #[test]
+    fn commandcode_session_header_is_stable_per_thread() {
+        assert_eq!(
+            commandcode_session_id("https://api.commandcode.ai/provider/v1", "chat-abc").as_deref(),
+            Some("chat-abc")
+        );
+        assert_eq!(
+            commandcode_session_id("https://api.commandcode.ai/provider/v1", "  ").as_deref(),
+            Some("blackwall-default")
+        );
+        assert_eq!(
+            commandcode_session_id("http://127.0.0.1:8080/v1", "chat-abc"),
+            None,
+            "unrelated OpenAI-compatible providers must not receive the header"
+        );
     }
 
     #[test]

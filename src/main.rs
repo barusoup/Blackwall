@@ -39,6 +39,11 @@ fn blackwall_theme() -> Theme {
 }
 
 fn main() -> Result<(), RunError> {
+    // Lightweight diagnostic entry point that exits before touching user data,
+    // shortcuts, or the updater. Useful for installers and support checks.
+    if std::env::args().any(|arg| arg == "--version") {
+        return Ok(());
+    }
     #[cfg(windows)]
     if let Some(code) = updater::run_apply_helper_if_requested() {
         std::process::exit(code);

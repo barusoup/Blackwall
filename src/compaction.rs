@@ -678,6 +678,9 @@ pub struct CheckpointCall<'a> {
     pub previous_summary: Option<&'a str>,
     pub transcript: &'a str,
     pub budget_tokens: u64,
+    /// Stable provider conversation session header value when required
+    /// (Command Code); `None` for providers that do not need one.
+    pub session_id: Option<&'a str>,
     pub cancel: &'a AtomicBool,
 }
 
@@ -807,6 +810,11 @@ pub fn request_checkpoint(call: CheckpointCall<'_>) -> Result<CheckpointOutcome,
                 && !key.trim().is_empty()
             {
                 http = http.set("Authorization", &format!("Bearer {}", key.trim()));
+            }
+            if let Some(session) = call.session_id.map(str::trim).filter(|s| !s.is_empty())
+                && call.endpoint.to_ascii_lowercase().contains("commandcode")
+            {
+                http = http.set("CommandCode-Session-Id", session);
             }
             let resp = match http.send_json(body.clone()) {
                 Ok(r) => r,
@@ -1192,6 +1200,7 @@ mod tests {
             previous_summary: Some("Previous checkpoint: SECRET_OLD_FACT_42"),
             transcript: "### User\nRefactor the parser at src/parser.rs\n### Tool result (c1)\nall 17 tests passed",
             budget_tokens: 2048,
+            session_id: None,
             cancel: &cancel,
         })
         .unwrap();
@@ -1310,6 +1319,7 @@ mod tests {
             previous_summary: None,
             transcript: "",
             budget_tokens: 4096,
+            session_id: None,
             cancel: &cancel,
         };
         let first = request_checkpoint(make_call()).unwrap_err();

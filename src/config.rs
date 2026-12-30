@@ -509,6 +509,7 @@ pub fn infer_modalities(model_id: &str, display_name: Option<&str>) -> ModelModa
         || has("idefics")
         || has("fuyu")
         || has("blip")
+        || has("muse-ember")
         || has("grok-4")
         || has("grok-3")
         || has("vision")
@@ -655,6 +656,10 @@ mod tests {
         assert_eq!(v, ModelModalities::text_only());
         let v = infer_modalities("nvidia/nemotron-3.5-bolt-e2b", None);
         assert_eq!(v, ModelModalities::text_only());
+        // Meta Muse Ember accepts native image input even though its provider
+        // does not advertise modalities. Verified against the live model.
+        let v = infer_modalities("meta/muse-ember-1.1", Some("Muse Ember 1.1"));
+        assert!(v.image && !v.video);
         let v = infer_modalities("openai/whisper-1", None);
         assert!(v.audio && !v.text);
     }

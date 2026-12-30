@@ -157,19 +157,19 @@ pub fn mime_for(path: &Path) -> &'static str {
 pub fn block_reason(kind: MediaKind, modalities: &ModelModalities, file_name: &str) -> Option<String> {
     match kind {
         MediaKind::Image if !modalities.image => Some(format!(
-            "\u{201c}{file_name}\u{201d} is an image, but the selected model ({}) can't view images. Pick a vision-capable model to attach it.",
+            "\u{201c}{file_name}\u{201d} is an image, but the selected model ({}) can't view images. Pick or enable a vision-capable model in Settings, then attach it.",
             modalities.label()
         )),
         MediaKind::Gif if !modalities.supports_animated() => Some(format!(
-            "\u{201c}{file_name}\u{201d} is an animated GIF, but the selected model ({}) can't view images or video. Pick a model with image or video input to attach it.",
+            "\u{201c}{file_name}\u{201d} is an animated GIF, but the selected model ({}) can't view images or video. Pick or enable a model with image or video input in Settings, then attach it.",
             modalities.label()
         )),
         MediaKind::Video if !modalities.supports_animated() => Some(format!(
-            "\u{201c}{file_name}\u{201d} is a video, but the selected model ({}) can't view images or video. Pick a model with image or video input to attach it.",
+            "\u{201c}{file_name}\u{201d} is a video, but the selected model ({}) can't view images or video. Pick or enable a model with image or video input in Settings, then attach it.",
             modalities.label()
         )),
         MediaKind::Audio if !modalities.audio => Some(format!(
-            "\u{201c}{file_name}\u{201d} is audio, but the selected model ({}) can't take audio input. Pick an audio-capable model to attach it.",
+            "\u{201c}{file_name}\u{201d} is audio, but the selected model ({}) can't take audio input. Pick or enable an audio-capable model in Settings, then attach it.",
             modalities.label()
         )),
         _ => None,

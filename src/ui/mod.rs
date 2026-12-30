@@ -876,6 +876,46 @@ impl BlackwallApp {
         }
     }
 
+    /// Whether `model` can consume every file kind the user picked.
+    fn model_accepts_kinds(model: &ModelSpec, kinds: &[media::MediaKind]) -> bool {
+        let modalities = model.effective_modalities();
+        kinds
+            .iter()
+            .all(|kind| media::block_reason(*kind, &modalities, "file").is_none())
+    }
+
+    /// For Chat uploads, find an enabled model that can read the selected
+    /// files when the current model cannot. Providers often omit modality
+    /// metadata (notably local servers and Command Code), so this uses the
+    /// same name-based capability inference as the model selector. The
+    /// current provider is preferred, then configured providers in order.
+    fn choose_attachment_model(
+        config: &AppConfig,
+        current_provider: usize,
+        kinds: &[media::MediaKind],
+    ) -> Option<(usize, usize)> {
+        let mut order: Vec<usize> = Vec::with_capacity(config.providers.len());
+        if current_provider < config.providers.len() {
+            order.push(current_provider);
+        }
+        order.extend((0..config.providers.len()).filter(|idx| *idx != current_provider));
+        for provider_idx in order {
+            let Some(provider) = config.providers.get(provider_idx) else {
+                continue;
+            };
+            for (model_idx, model) in provider.models.iter().enumerate() {
+                if model.enabled && Self::model_accepts_kinds(model, kinds) {
+                    return Some((provider_idx, model_idx));
+                }
+            }
+        }
+        None
+    }
+
+    fn find_chat_attachment_model(&self, kinds: &[media::MediaKind]) -> Option<(usize, usize)> {
+        Self::choose_attachment_model(&self.config, self.selected_provider, kinds)
+    }
+
     fn attachment_block_reason(&self, path: &str) -> Option<String> {
         let p = std::path::Path::new(path);
         let kind = media::classify(p);
@@ -4926,169 +4966,24 @@ impl UiApp for BlackwallApp {
                     .unwrap_or(0);
                 if total == 0 {
                     let visible_h = (composer_y - main_rect.y).max(80.0);
+                    let h_st = ui.type_style(TypeRole::Title).size(22.0);
+                    let tw = ui.measure(&p_name, h_st.font, h_st.size).0.ceil();
+                    let icon_sz = 34.0;
+                    let gap = 10.0;
+                    let row_h = 36.0;
+                    let row_w = icon_sz + gap + tw;
+                    let row_x = (msg_rect.x + (msg_rect.w - row_w) * 0.5).round();
+                    let row_y = (main_rect.y + visible_h * 0.5 - row_h * 0.5).round();
+                    let empty_c = Color::rgba(116, 116, 116, 255);
                     if is_chat_mode {
-                        // Chat-specific welcoming empty state: a soft badge,
-                        // a plain-language heading/subtitle, and suggestion
-                        // chips that fill the composer (never auto-send).
-                        let heading = "What can I help you with?";
-                        let subtitle = "Ask anything, create something, or let me handle it on your computer. I'll remember what matters.";
-                        let suggestions = ["Make an image", "Brainstorm with me", "Plan something"];
-                        let h_st = ui.type_style(TypeRole::Title).size(24.0);
-                        let sub_st = ui.type_style(TypeRole::Body).size(14.0);
-                        let chip_st = ui.type_style(TypeRole::Caption).size(13.0);
-                        let (head_w, head_h) = ui.measure(heading, h_st.font, h_st.size);
-                        let head_w = head_w.ceil();
-                        let head_h = head_h.ceil().max(h_st.size);
-                        let sub_w = (col_w - 48.0).clamp(240.0, 460.0);
-                        let (_, sub_h) = ui.measure_wrapped(
-                            subtitle,
-                            sub_st.font,
-                            sub_st.size,
-                            sub_w,
-                            sub_st.line_height,
+                        let dl = ui.draw_list_mut();
+                        icons::draw_chat_bubble(
+                            dl,
+                            (row_x + icon_sz * 0.5, row_y + row_h * 0.5),
+                            28.0,
+                            empty_c,
                         );
-                        let sub_h = sub_h.ceil();
-                        let chip_pad_x = 15.0;
-                        let chip_h = 34.0;
-                        let chip_gap = 8.0;
-                        let chip_row_gap = 8.0;
-                        let chip_ws: Vec<f32> = suggestions
-                            .iter()
-                            .map(|s| {
-                                ui.measure(s, chip_st.font, chip_st.size).0.ceil()
-                                    + chip_pad_x * 2.0
-                            })
-                            .collect();
-                        let max_chip_w = (col_w - 32.0).clamp(240.0, 460.0);
-                        // Flow chips into centered rows that fit the column.
-                        let mut rows: Vec<Vec<usize>> = Vec::new();
-                        let mut cur: Vec<usize> = Vec::new();
-                        let mut cur_w = 0.0f32;
-                        for (i, cw) in chip_ws.iter().enumerate() {
-                            let add = if cur.is_empty() { *cw } else { *cw + chip_gap };
-                            if !cur.is_empty() && cur_w + add > max_chip_w {
-                                rows.push(std::mem::take(&mut cur));
-                                cur_w = *cw;
-                                cur.push(i);
-                            } else {
-                                cur_w += add;
-                                cur.push(i);
-                            }
-                        }
-                        if !cur.is_empty() {
-                            rows.push(cur);
-                        }
-                        let chips_h = rows.len() as f32 * chip_h
-                            + rows.len().saturating_sub(1) as f32 * chip_row_gap;
-                        let badge_sz = 44.0;
-                        let block_h = badge_sz + 16.0 + head_h + 10.0 + sub_h + 24.0 + chips_h;
-                        let block_top = (main_rect.y + (visible_h - block_h) * 0.5)
-                            .max(main_rect.y + 16.0)
-                            .round();
-                        let center_x = msg_rect.x + msg_rect.w * 0.5;
-                        {
-                            let dl = ui.draw_list_mut();
-                            let bc = (center_x, block_top + badge_sz * 0.5);
-                            dl.circle(bc, badge_sz * 0.5, Color::rgba(26, 26, 26, 255), 40);
-                            dl.round_ring(
-                                Rect::new(
-                                    bc.0 - badge_sz * 0.5,
-                                    bc.1 - badge_sz * 0.5,
-                                    badge_sz,
-                                    badge_sz,
-                                ),
-                                badge_sz * 0.5,
-                                1.0,
-                                BORDER_SUBTLE,
-                            );
-                            icons::draw_chat_bubble(dl, bc, 25.0, Color::rgba(196, 196, 196, 255));
-                        }
-                        let mut ly = block_top + badge_sz + 16.0;
-                        let head_x = (center_x - head_w * 0.5).round();
-                        ui.label(
-                            Rect::new(head_x, ly, head_w + 4.0, head_h),
-                            heading,
-                            h_st.color(FG_TEXT).vcenter(true),
-                        );
-                        ly += head_h + 10.0;
-                        let sub_x = (center_x - sub_w * 0.5).round();
-                        ui.label_wrapped(
-                            Rect::new(sub_x, ly, sub_w, sub_h + 1.0),
-                            subtitle,
-                            sub_st
-                                .color(Color::rgba(150, 150, 150, 255))
-                                .align(dream::ui::font::Align::Center)
-                                .vcenter(false),
-                        );
-                        ly += sub_h + 24.0;
-                        for row in &rows {
-                            let row_w = row.iter().map(|i| chip_ws[*i]).sum::<f32>()
-                                + chip_gap * row.len().saturating_sub(1) as f32;
-                            let mut cx = (center_x - row_w * 0.5).round();
-                            for &i in row {
-                                let r = Rect::new(cx, ly, chip_ws[i], chip_h);
-                                let mut hit = hit_rect(ui, r);
-                                if modal_blocking {
-                                    hit.hovered = false;
-                                    hit.clicked = false;
-                                }
-                                if hit.hovered {
-                                    pointer_cursor = true;
-                                }
-                                let hov = self.anim_hover(
-                                    &format!("chat_sugg_{i}"),
-                                    hit.hovered,
-                                    dt,
-                                    &mut animating,
-                                );
-                                let fill = lerp_color(
-                                    Color::rgba(25, 25, 25, 255),
-                                    Color::rgba(36, 36, 36, 255),
-                                    hov,
-                                );
-                                let ring =
-                                    lerp_color(BORDER_SUBTLE, Color::rgba(84, 84, 84, 255), hov);
-                                {
-                                    let dl = ui.draw_list_mut();
-                                    dl.round_rect(r, chip_h * 0.5, fill);
-                                    dl.round_ring(r, chip_h * 0.5, 1.0, ring);
-                                }
-                                ui.label(
-                                    Rect::new(r.x + chip_pad_x, r.y, r.w - chip_pad_x * 2.0, r.h),
-                                    suggestions[i],
-                                    chip_st
-                                        .color(lerp_color(
-                                            Color::rgba(188, 188, 188, 255),
-                                            FG_TEXT,
-                                            hov,
-                                        ))
-                                        .vcenter(true)
-                                        .align(dream::ui::font::Align::Center),
-                                );
-                                if hit.clicked {
-                                    self.composer_text = suggestions[i].to_string();
-                                    self.composer_cursor = self.composer_text.len();
-                                    self.composer_anchor = self.composer_cursor;
-                                    self.composer_focused = true;
-                                    self.main_pane_focused = false;
-                                    self.composer_selecting = false;
-                                    self.composer_desired_x = None;
-                                    animating = true;
-                                }
-                                cx += chip_ws[i] + chip_gap;
-                            }
-                            ly += chip_h + chip_row_gap;
-                        }
                     } else {
-                        let h_st = ui.type_style(TypeRole::Title).size(22.0);
-                        let tw = ui.measure(&p_name, h_st.font, h_st.size).0.ceil();
-                        let icon_sz = 34.0;
-                        let gap = 10.0;
-                        let row_h = 36.0;
-                        let row_w = icon_sz + gap + tw;
-                        let row_x = (msg_rect.x + (msg_rect.w - row_w) * 0.5).round();
-                        let row_y = (main_rect.y + visible_h * 0.5 - row_h * 0.5).round();
-                        let empty_c = Color::rgba(116, 116, 116, 255);
                         ui.icon_fit(
                             Rect::new(row_x, row_y, icon_sz, row_h),
                             Icon::Folder,
@@ -5096,12 +4991,12 @@ impl UiApp for BlackwallApp {
                             empty_c,
                             IconFit::Grid,
                         );
-                        ui.label(
-                            Rect::new(row_x + icon_sz + gap, row_y, tw + 4.0, row_h),
-                            &p_name,
-                            h_st.color(empty_c).vcenter(true),
-                        );
                     }
+                    ui.label(
+                        Rect::new(row_x + icon_sz + gap, row_y, tw + 4.0, row_h),
+                        &p_name,
+                        h_st.color(empty_c).vcenter(true),
+                    );
                 }
                 // Move the active thread's messages out for the duration of
                 // the frame instead of deep-cloning every string on every
@@ -5458,15 +5353,7 @@ impl UiApp for BlackwallApp {
                         if show_working {
                             let expanded = self.expanded_working.contains(&mi);
                             let is_working = is_last && streaming && m.content.is_empty();
-                            // Chat reads like a conversation ("Handled"); Work
-                            // keeps its established "Worked" label.
-                            let label = if is_working {
-                                "Working…"
-                            } else if is_chat_mode {
-                                "Handled"
-                            } else {
-                                "Worked"
-                            };
+                            let label = if is_working { "Working…" } else { "Worked" };
                             let body_px = ui.theme().tokens.type_style(TypeRole::Body).size;
                             let lbl_w = ui.measure(label, FontId(0), body_px).0.ceil();
                             let hdr_w = 26.0 + lbl_w + 26.0;
@@ -6385,14 +6272,9 @@ impl UiApp for BlackwallApp {
                 );
             }
             if self.composer_text.is_empty() {
-                let placeholder = if self.store.is_chat_mode() {
-                    "Ask anything or tell me what to make…"
-                } else {
-                    "Type here"
-                };
                 ui.label(
                     input_rect,
-                    placeholder,
+                    "Type here",
                     body_st_composer.color(FG_MUTED).vcenter(false),
                 );
             } else {
@@ -6668,21 +6550,71 @@ impl UiApp for BlackwallApp {
                 self.model_menu_open = false;
                 self.reasoning_menu_open = false;
                 if let Some(files) = rfd::FileDialog::new().pick_files() {
-                    let modalities = self.current_modalities();
-                    let active_tid = self.store.active_thread_id.clone();
-                    for f in files {
+                    let active_tid = self.store.active_item_id().map(str::to_string);
+                    let picked: Vec<(std::path::PathBuf, media::MediaKind, String)> = files
+                        .into_iter()
+                        .filter(|p| p.is_file())
+                        .map(|p| {
+                            let name = p
+                                .file_name()
+                                .map(|n| n.to_string_lossy().into_owned())
+                                .unwrap_or_else(|| p.to_string_lossy().into_owned());
+                            let kind = media::classify(&p);
+                            (p, kind, name)
+                        })
+                        .collect();
+                    let mut modalities = self.current_modalities();
+                    // Chat should stay usable for images even when the
+                    // default local model is text-only: if the selected model
+                    // cannot read the picked files but another enabled model
+                    // can, switch this Chat to that model before attaching.
+                    let kinds: Vec<media::MediaKind> =
+                        picked.iter().map(|(_, kind, _)| *kind).collect();
+                    if self.store.is_chat_mode()
+                        && !kinds.is_empty()
+                        && !kinds.iter().all(|kind| {
+                            media::block_reason(*kind, &modalities, "file").is_none()
+                        })
+                        && let Some((provider_idx, model_idx)) =
+                            self.find_chat_attachment_model(&kinds)
+                    {
+                        let label = self
+                            .config
+                            .providers
+                            .get(provider_idx)
+                            .and_then(|p| p.models.get(model_idx))
+                            .map(|m| m.display_name.clone().unwrap_or_else(|| m.id.clone()))
+                            .unwrap_or_else(|| "a vision model".into());
+                        let previous_level = self
+                            .available_reasoning_levels()
+                            .get(self.selected_reasoning)
+                            .cloned();
+                        self.selected_provider = provider_idx;
+                        self.selected_model = model_idx;
+                        let levels = self.available_reasoning_levels();
+                        let fallback =
+                            self.selected_reasoning.min(levels.len().saturating_sub(1));
+                        self.selected_reasoning = previous_level
+                            .and_then(|level| {
+                                levels
+                                    .iter()
+                                    .position(|l| l.eq_ignore_ascii_case(&level))
+                            })
+                            .unwrap_or(fallback);
+                        self.persist_thread_selection();
+                        self.model_menu_open = false;
+                        self.reasoning_menu_open = false;
+                        self.status_text =
+                            format!("Switched to {label} so it can read your attachment.");
+                        modalities = self.current_modalities();
+                    }
+                    for (f, kind, name) in picked {
                         let picked = f.to_string_lossy().into_owned();
                         let p = std::path::Path::new(&picked);
-                        if !p.is_file() || self.attachments.contains(&picked) {
+                        if self.attachments.contains(&picked) {
                             continue;
                         }
-                        let name = p
-                            .file_name()
-                            .map(|n| n.to_string_lossy().into_owned())
-                            .unwrap_or_else(|| picked.clone());
-                        if let Some(reason) =
-                            media::block_reason(media::classify(p), &modalities, &name)
-                        {
+                        if let Some(reason) = media::block_reason(kind, &modalities, &name) {
                             self.status_text = reason;
                             continue;
                         }
@@ -9031,7 +8963,7 @@ impl UiApp for BlackwallApp {
 #[cfg(test)]
 mod tests {
     use super::{
-        InlineKind, TRANSPARENT, TextPoint, activity_tail_preview, advance_fade,
+        BlackwallApp, InlineKind, TRANSPARENT, TextPoint, activity_tail_preview, advance_fade,
         assistant_inline_items, format_inline_file_size, inline_file_tile_label, inline_image_fit,
         inline_kind, inline_meta_line, modal_layer_active, pane_typing_should_focus_composer,
         resolve_thread_selection, selection_text_between, split_retracted_reply, with_alpha,
@@ -9328,5 +9260,79 @@ mod tests {
         assert_eq!(inline_file_tile_label("/tmp/report.pdf"), "PDF");
         assert_eq!(inline_file_tile_label("/tmp/voice.mp3"), "MP3");
         assert_eq!(inline_file_tile_label("/tmp/README"), "FILE");
+    }
+
+    #[test]
+    fn chat_attachment_auto_selects_an_enabled_vision_model() {
+        use crate::config::ModelSpec;
+        use crate::media::MediaKind;
+
+        let model = |id: &str, enabled: bool| ModelSpec {
+            id: id.into(),
+            display_name: None,
+            reasoning_levels: vec!["high".into()],
+            enabled,
+            modalities: None,
+            context_window: None,
+            max_output_tokens: None,
+        };
+        let provider = |name: &str, models: Vec<ModelSpec>| ProviderConfig {
+            display_name: name.into(),
+            base_url: "http://127.0.0.1:1/v1".into(),
+            api_key: None,
+            models,
+            lifecycle: None,
+            inline_tools: false,
+        };
+        let config = AppConfig {
+            providers: vec![
+                provider(
+                    "Command Code",
+                    vec![
+                        model("deepseek/deepseek-v4.1-flash", true),
+                        model("meta/muse-ember-1.1", true),
+                    ],
+                ),
+                provider(
+                    "Pleiades",
+                    vec![model("Qwen4-35B-A3B-NVFP4", true)],
+                ),
+            ],
+            ..AppConfig::default()
+        };
+        assert!(
+            BlackwallApp::model_accepts_kinds(
+                &config.providers[0].models[1],
+                &[MediaKind::Image]
+            ),
+            "Muse Ember must be recognized as vision-capable"
+        );
+        assert!(
+            !BlackwallApp::model_accepts_kinds(
+                &config.providers[1].models[0],
+                &[MediaKind::Image]
+            ),
+            "the local Qwen4 default remains text-only"
+        );
+        // Current provider (Pleiades, index 1) has no image model; fall back to
+        // the enabled Muse Ember on Command Code so Chat uploads keep working.
+        assert_eq!(
+            BlackwallApp::choose_attachment_model(&config, 1, &[MediaKind::Image]),
+            Some((0, 1))
+        );
+        // A preferred-capable model in the current provider wins over others.
+        let mut config2 = config.clone();
+        config2.providers[1]
+            .models
+            .push(model("local-vl-7b", true));
+        assert_eq!(
+            BlackwallApp::choose_attachment_model(&config2, 1, &[MediaKind::Image]),
+            Some((1, 1))
+        );
+        // No enabled model can satisfy an audio upload: leave it blocked.
+        assert_eq!(
+            BlackwallApp::choose_attachment_model(&config, 1, &[MediaKind::Audio]),
+            None
+        );
     }
 }

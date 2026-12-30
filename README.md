@@ -37,13 +37,16 @@ Attach images, GIFs, and video. Blackwall checks what the selected model can tak
 
 - Models with vision get images natively. Models with video input get video too.
 - Models that see images but not video view video through a frames tool that extracts timestamped stills.
-- Text-only models refuse media uploads up front.
+- In Chat, if the selected model cannot read the attachment but another enabled model can, Blackwall switches that chat to the vision-capable model before attaching (Muse Ember and other vision families are recognized even when their provider reports no modality metadata).
+- Text-only models otherwise refuse media uploads up front.
 
 Uploads are copied into Blackwall-owned storage beside the thread (`threads/<id>/attachments/`). The original file stops mattering once attached, and the copy is deleted with the thread. Images, GIFs, and video are downscaled on first send to cut token cost.
 
 ## Providers
 
 Add a provider in Settings: display name, base URL, optional API key. Model lists, reasoning levels, and input types (text, image, video, audio) are detected from the provider's `/models` endpoint when it reports them. If it does not, Blackwall guesses from the model name and otherwise assumes text-only.
+
+Command Code providers receive the stable per-conversation `CommandCode-Session-Id` header the service requires.
 
 Local servers can use lifecycle hooks (`start_cmd`, `start_args`, `working_dir`, `health_url`, `load_url`, `load_body`, `unload_url`, `shutdown_url`, `auto_start`, `auto_shutdown`) if you do not want to manage them yourself. With `auto_start`, Blackwall starts a stopped server, loads its model when `/health` reports `loaded: false`, reloads it if it unloads between steps, and restarts it on connection failures. A health endpoint that reports `loaded: false` requires `load_url`.
 
