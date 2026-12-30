@@ -28,8 +28,8 @@ const KEEP_RECENT_PERCENT: u64 = 16;
 const KEEP_RECENT_MIN_TOKENS: u64 = 2048;
 const KEEP_RECENT_MAX_TOKENS: u64 = 24_000;
 const SUMMARY_MIN_TOKENS: u64 = 1024;
-const SUMMARY_MAX_TOKENS: u64 = 4096;
-const SUMMARY_THINKING_HEADROOM: u64 = 2048;
+const SUMMARY_MAX_TOKENS: u64 = 8192;
+const SUMMARY_THINKING_HEADROOM: u64 = 4096;
 const DEFAULT_CONTEXT_WINDOW: u64 = 128_000;
 /// Practical working-context ceiling for huge advertised model windows.
 /// Compacting at 80% of a 1M-token window lets a single agent turn grow into
@@ -84,9 +84,44 @@ fn chars_to_tokens(chars: u64) -> u64 {
     chars.saturating_add(2) / 3
 }
 
+/// Token estimate for one text payload. Ordinary prose/code tokenizes at
+/// roughly three characters per token. Long dense base64/blob payloads (for
+/// example an MCP screenshot returned as JSON text) tokenize far worse, often
+/// one token per 1–2 characters. Treating those as prose made the compaction
+/// trigger miss multi-hundred-thousand-token jumps until the provider itself
+/// rejected the request. Detect dense encoded strings and charge three
+/// quarters of a token per character instead.
+fn estimate_string_tokens(s: &str) -> u64 {
+    let bytes = s.as_bytes();
+    if bytes.len() >= 4096 {
+        let mut dense = 0usize;
+        let mut counts = [0usize; 256];
+        let mut distinct = 0usize;
+        for &b in bytes {
+            if b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=' | b'-' | b'_') {
+                dense += 1;
+                counts[b as usize] += 1;
+                if counts[b as usize] == 1 {
+                    distinct += 1;
+                }
+            }
+        }
+        let max_run = counts.iter().copied().max().unwrap_or(0);
+        // Encoded blobs are both dense and diverse. Repeated filler text has
+        // plenty of distinct letters in its prefix but one character dominates
+        // the actual payload, so it must stay on the normal prose estimate.
+        if dense * 10 >= bytes.len() * 8 && distinct >= 12 && max_run * 4 < bytes.len() {
+            // Include the + rounding bias so short dense chunks do not round
+            // down to zero extra tokens.
+            return (s.chars().count() as u64 * 3).saturating_add(3) / 4;
+        }
+    }
+    chars_to_tokens(s.chars().count() as u64)
+}
+
 fn estimate_content_tokens(content: &Value) -> u64 {
     match content {
-        Value::String(s) => chars_to_tokens(s.chars().count() as u64),
+        Value::String(s) => estimate_string_tokens(s),
         Value::Array(parts) => parts
             .iter()
             .map(
@@ -94,7 +129,7 @@ fn estimate_content_tokens(content: &Value) -> u64 {
                     "text" => part
                         .get("text")
                         .and_then(Value::as_str)
-                        .map(|s| chars_to_tokens(s.chars().count() as u64))
+                        .map(|s| estimate_string_tokens(s))
                         .unwrap_or(0),
                     "image_url" => 1024,
                     "video_url" => 2048,
@@ -102,13 +137,13 @@ fn estimate_content_tokens(content: &Value) -> u64 {
                     _ => part
                         .get("text")
                         .and_then(Value::as_str)
-                        .map(|s| chars_to_tokens(s.chars().count() as u64))
+                        .map(|s| estimate_string_tokens(s))
                         .unwrap_or(32),
                 },
             )
             .sum(),
         Value::Null => 0,
-        other => chars_to_tokens(other.to_string().chars().count() as u64),
+        other => estimate_string_tokens(&other.to_string()),
     }
 }
 
@@ -128,6 +163,133 @@ pub fn estimate_messages_tokens(messages: &[Value]) -> u64 {
     messages.iter().map(estimate_message_tokens).sum()
 }
 
+const TOOL_CLIP_NOTE: &str = "\n\n…[Blackwall clipped this oversized tool result to keep the request inside the context window. Re-run with a narrower filter/range if more detail is needed.]…\n\n";
+const CONTENT_CLIP_NOTE: &str = "\n\n…[Blackwall clipped this oversized message to keep the context inside the window.]…\n\n";
+
+fn clip_text_head_tail(s: &str, max_chars: usize, note: &str) -> String {
+    if s.len() <= max_chars {
+        return s.to_string();
+    }
+    let budget = max_chars.max(256);
+    let reserve = note.len().min(budget / 3);
+    let available = budget.saturating_sub(reserve);
+    let head_budget = (available / 2).max(32);
+    let head = truncate_utf8(s, head_budget);
+    let mut tail_start = s
+        .len()
+        .saturating_sub(available.saturating_sub(head.len()));
+    while tail_start < s.len() && !s.is_char_boundary(tail_start) {
+        tail_start += 1;
+    }
+    format!("{head}{note}{}", &s[tail_start..])
+}
+
+fn clip_content_value(content: &mut Value, max_chars: usize, note: &str) -> bool {
+    match content {
+        Value::String(s) => {
+            if s.len() > max_chars {
+                *s = clip_text_head_tail(s, max_chars, note);
+                true
+            } else {
+                false
+            }
+        }
+        Value::Array(parts) => {
+            let text_parts = parts
+                .iter()
+                .filter(|p| p.get("text").and_then(Value::as_str).is_some())
+                .count()
+                .max(1);
+            let per_part = max_chars / text_parts;
+            let mut changed = false;
+            for part in parts.iter_mut() {
+                if let Some(text) = part.get_mut("text").and_then(|v| v.as_str()) {
+                    let s = text.to_string();
+                    if s.len() > per_part {
+                        part["text"] = Value::String(clip_text_head_tail(&s, per_part, note));
+                        changed = true;
+                    }
+                }
+            }
+            changed
+        }
+        _ => false,
+    }
+}
+
+/// Keep any one tool result from swallowing the entire window. Applied before
+/// the token estimate and before a main/compaction request is built, so a
+/// giant command dump or MCP payload cannot jump past the compaction trigger
+/// and trigger a provider context-overflow error.
+pub fn clip_oversized_tool_results(
+    messages: &mut [Value],
+    start_index: usize,
+    max_message_tokens: u64,
+) -> bool {
+    let max_chars = (max_message_tokens.max(128) * 3).min(320_000) as usize;
+    let mut changed = false;
+    for msg in messages.iter_mut().skip(start_index) {
+        if message_role(msg) == "tool"
+            && let Some(content) = msg.get_mut("content")
+        {
+            changed |= clip_content_value(content, max_chars, TOOL_CLIP_NOTE);
+        }
+    }
+    changed
+}
+
+fn clip_message_to_tokens(msg: &mut Value, max_tokens: u64) -> bool {
+    let max_chars = (max_tokens.max(64) * 3).min(320_000) as usize;
+    let mut changed = false;
+    if let Some(content) = msg.get_mut("content") {
+        changed |= clip_content_value(content, max_chars, CONTENT_CLIP_NOTE);
+    }
+    if let Some(reasoning) = msg.get_mut("reasoning_content").and_then(|v| v.as_str()) {
+        if reasoning.len() > max_chars {
+            let clipped = clip_text_head_tail(reasoning, max_chars, CONTENT_CLIP_NOTE);
+            msg["reasoning_content"] = Value::String(clipped);
+            changed = true;
+        }
+    }
+    changed
+}
+
+/// Force the retained verbatim tail to fit its token budget by shrinking the
+/// largest oversized messages. The newest protocol unit is still kept, but a
+/// single giant tool output inside it can no longer survive compaction and
+/// make the very next request overflow.
+pub fn fit_tail_to_budget(messages: &mut [Value], start_index: usize, budget_tokens: u64) -> bool {
+    let start = start_index.min(messages.len());
+    let mut changed = false;
+    for _ in 0..24 {
+        let mut total = 0u64;
+        let mut largest: Option<(usize, u64)> = None;
+        for (offset, msg) in messages[start..].iter().enumerate() {
+            let tokens = estimate_message_tokens(msg);
+            total = total.saturating_add(tokens);
+            if largest.is_none_or(|(_, n)| tokens > n) {
+                largest = Some((start + offset, tokens));
+            }
+        }
+        if total <= budget_tokens {
+            break;
+        }
+        let Some((idx, largest_tokens)) = largest else {
+            break;
+        };
+        let excess = total.saturating_sub(budget_tokens);
+        let target = largest_tokens
+            .saturating_sub(excess)
+            .max(128)
+            .min(largest_tokens.saturating_sub(1).max(64));
+        if !clip_message_to_tokens(&mut messages[idx], target) {
+            break;
+        }
+        changed = true;
+    }
+    changed
+}
+
 pub fn estimate_tool_tokens(tool_defs: &[Value]) -> u64 {
     if tool_defs.is_empty() {
         return 0;
@@ -140,10 +302,6 @@ pub fn estimate_request_tokens(messages: &[Value], tool_defs: &[Value]) -> u64 {
     estimate_messages_tokens(messages).saturating_add(estimate_tool_tokens(tool_defs))
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
-pub fn estimate_text_tokens(text: &str) -> u64 {
-    chars_to_tokens(text.chars().count() as u64)
-}
 
 fn message_role(msg: &Value) -> &str {
     msg.get("role").and_then(Value::as_str).unwrap_or("")
@@ -596,12 +754,12 @@ pub fn request_checkpoint(call: CheckpointCall<'_>) -> Result<CheckpointOutcome,
             if call.model_id == crate::builtin::PACK_OF_PUPS_MODEL_ID {
                 b["reasoning_effort"] = json!("off");
             }
-        } else if let Some(effort) = b.get("reasoning_effort").and_then(Value::as_str) {
-            if !effort.eq_ignore_ascii_case("off") {
-                b["reasoning_effort"] = json!("low");
-            }
         } else {
-            b["reasoning_effort"] = json!("low");
+            // Compaction is transcription, not problem-solving: keep the
+            // summary call thinking-free so the output budget is spent on the
+            // checkpoint instead of hidden reasoning. Providers that reject
+            // "off" retry without the field below.
+            b["reasoning_effort"] = json!("off");
         }
         b
     } else {
@@ -881,9 +1039,9 @@ mod tests {
         assert_eq!(keep_recent_tokens(8_000), 2_048);
         assert_eq!(summary_budget(65_536), 2048);
         assert_eq!(summary_budget(128_000), 4000);
-        assert_eq!(summary_budget(1_000_000), 4096);
+        assert_eq!(summary_budget(1_000_000), 8192);
         assert_eq!(summary_budget(8_000), 1024);
-        assert_eq!(summary_request_tokens(128_000), 6048);
+        assert_eq!(summary_request_tokens(128_000), 8096);
     }
 
     #[test]
@@ -1175,7 +1333,7 @@ mod tests {
         let instruction = msgs.last().unwrap()["content"].as_str().unwrap();
         assert!(instruction.contains("CONTEXT CHECKPOINT COMPACTION"));
         assert_eq!(body["tools"], Value::Array(tools.clone()));
-        assert_eq!(body["reasoning_effort"], "low", "summary does not spend high-effort reasoning");
+        assert_eq!(body["reasoning_effort"], "off", "summary does not spend reasoning tokens");
         assert!(body.get("stream_options").is_none(), "stream_options must be omitted for a non-streaming summary call");
     }
 
@@ -1196,5 +1354,59 @@ mod tests {
         assert!(out.contains("TAIL_MARKER"));
         assert!(out.contains("Most recent finding"));
         assert!(out.contains("omitted") || out.contains("truncated"));
+    }
+
+    #[test]
+    fn dense_blobs_are_charged_conservatively_but_repeated_text_is_not() {
+        let filler = format!("OLD_SETUP_MARKER: {}", "A".repeat(20_000));
+        let filler_tokens = estimate_string_tokens(&filler);
+        assert!(
+            filler_tokens < filler.chars().count() as u64 / 2,
+            "ordinary repeated prose must stay near the normal estimate: {filler_tokens}"
+        );
+        let base64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+            .repeat(200);
+        let blob_tokens = estimate_string_tokens(&base64);
+        assert!(
+            blob_tokens > base64.chars().count() as u64 / 2,
+            "dense encoded payloads must get a conservative token charge: {blob_tokens}"
+        );
+    }
+
+    #[test]
+    fn oversized_tool_results_are_clipped_before_estimation() {
+        let big = format!(
+            "{{\"content\":[{{\"text\":\"Captured the view\",\"type\":\"text\"}},{{\"data\":\"{}\"}}]}}",
+            "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/".repeat(2000)
+        );
+        let mut messages = vec![
+            text_msg("user", "check the view"),
+            json!({"role": "tool", "tool_call_id": "c1", "content": big.clone()}),
+        ];
+        let before = estimate_messages_tokens(&messages);
+        assert!(clip_oversized_tool_results(&mut messages, 1, 2_048));
+        let after = estimate_messages_tokens(&messages);
+        let clipped = messages[1]["content"].as_str().unwrap();
+        assert!(clipped.len() < big.len());
+        assert!(clipped.contains("clipped"));
+        assert!(after < before);
+    }
+
+    #[test]
+    fn retained_tail_fitter_shrinks_an_oversized_newest_tool_group() {
+        let huge = "DATA_HEAD ".to_string() + &"Z".repeat(200_000) + " DATA_TAIL";
+        let mut messages = vec![
+            text_msg("user", "keep this task"),
+            json!({"role": "assistant", "content": "", "tool_calls": [{"id":"c1","type":"function","function":{"name":"run_command","arguments":"{}"}}]}),
+            json!({"role": "tool", "tool_call_id": "c1", "content": huge}),
+        ];
+        let before = estimate_messages_tokens(&messages);
+        assert!(fit_tail_to_budget(&mut messages, 1, 4_000));
+        let after = estimate_messages_tokens(&messages[1..]);
+        assert!(after < before / 4, "tail should shrink sharply: {before} -> {after}");
+        assert!(after <= 4_800, "fitted tail should respect the budget: {after}");
+        let tail = messages[2]["content"].as_str().unwrap();
+        assert!(tail.contains("DATA_HEAD"));
+        assert!(tail.contains("DATA_TAIL"));
     }
 }

@@ -90,14 +90,6 @@ pub struct TurnMetrics {
     pub loop_recoveries: u32,
     /// Times a local provider's model had to be reloaded mid-turn.
     pub model_reloads: u32,
-    /// Automatic completion nudges issued when a model stopped prematurely.
-    pub completion_nudges: u32,
-    /// Identical read-only tool batches skipped after the first result.
-    pub duplicate_readonly_batches: u32,
-    /// Progress warnings issued when a model repeated the same work.
-    pub stagnation_nudges: u32,
-    /// One-shot recovery nudges after a failed tool batch.
-    pub failure_recovery_nudges: u32,
     pub compaction_prompt_tokens: u64,
     pub compaction_cached_tokens: u64,
     pub compaction_completion_tokens: u64,
@@ -912,7 +904,7 @@ fn build_main_body(
         "messages": messages,
         "stream": stream,
     });
-    if !tool_defs.is_empty() && !req.provider.inline_tools {
+    if !tool_defs.is_empty() {
         body["tools"] = Value::Array(tool_defs.to_vec());
     }
     if stream && tuning.include_usage {
@@ -1339,10 +1331,6 @@ fn write_turn_telemetry(
         "http_retries": metrics.http_retries,
         "loop_recoveries": metrics.loop_recoveries,
         "model_reloads": metrics.model_reloads,
-        "completion_nudges": metrics.completion_nudges,
-        "duplicate_readonly_batches": metrics.duplicate_readonly_batches,
-        "stagnation_nudges": metrics.stagnation_nudges,
-        "failure_recovery_nudges": metrics.failure_recovery_nudges,
         "step_usage": metrics.step_usage.iter().map(|(step, u)| json!({
             "step": step,
             "prompt_tokens": u.prompt_tokens,
@@ -2056,493 +2044,47 @@ Available tools (one JSON definition per line):\n",
     out
 }
 
-/// Bounded automatic nudges when a model ends a turn by offering to continue
-/// or leaving its own plan unfinished. This is a completion quality guard,
-/// not a tool-step ceiling: it only fires on explicit premature-stop language.
-const COMPLETION_NUDGE_LIMIT: u32 = 3;
-const STAGNATION_NUDGE_LIMIT: u32 = 3;
-
-fn contains_any(haystack: &str, needles: &[&str]) -> bool {
-    needles.iter().any(|needle| haystack.contains(needle))
-}
-
-fn tail_chars(s: &str, max_chars: usize) -> &str {
-    let mut count = 0usize;
-    for (idx, _) in s.char_indices().rev() {
-        count += 1;
-        if count >= max_chars {
-            return &s[idx..];
-        }
-    }
-    s
-}
-
-fn contains_action_word(s: &str) -> bool {
-    const ACTION_WORDS: &[&str] = &[
-        "add",
-        "apply",
-        "build",
-        "change",
-        "complete",
-        "continue",
-        "create",
-        "edit",
-        "finish",
-        "fix",
-        "go",
-        "implement",
-        "install",
-        "keep",
-        "make",
-        "move",
-        "proceed",
-        "remove",
-        "run",
-        "test",
-        "update",
-        "write",
-    ];
-    s.split(|c: char| !c.is_alphanumeric() && c != '_')
-        .any(|token| ACTION_WORDS.contains(&token))
-}
-
-/// Whether a user prompt is asking for work to be done rather than asking for
-/// a plan, explanation, or a plain factual answer.
-fn user_request_wants_action(prompt: &str) -> bool {
-    let p = prompt.trim().to_ascii_lowercase();
-    if p.is_empty() {
-        return false;
-    }
-    if contains_any(
-        &p,
-        &[
-            "make a plan",
-            "write a plan",
-            "create a plan",
-            "give me a plan",
-            "just a plan",
-            "plan only",
-            "only a plan",
-            "don't implement",
-            "do not implement",
-            "just explain",
-            "only explain",
-        ],
-    ) {
-        return false;
-    }
-    let question_led = [
-        "how ", "what ", "why ", "when ", "where ", "which ", "who ", "is ", "are ", "does ",
-        "do ", "did ",
-    ]
-    .iter()
-    .any(|prefix| p.starts_with(prefix));
-    let request_modal = contains_any(
-        &p,
-        &[
-            "can you",
-            "could you",
-            "would you",
-            "will you",
-            "please ",
-            "let's ",
-            "i need you to",
-            "help me",
-        ],
-    );
-    if question_led && !request_modal {
-        return false;
-    }
-    const ACTION_WORDS: &[&str] = &[
-        "add",
-        "analyze",
-        "apply",
-        "build",
-        "change",
-        "check",
-        "clean",
-        "complete",
-        "configure",
-        "create",
-        "debug",
-        "delete",
-        "deploy",
-        "design",
-        "edit",
-        "ensure",
-        "examine",
-        "execute",
-        "find",
-        "finish",
-        "fix",
-        "generate",
-        "handle",
-        "implement",
-        "improve",
-        "inspect",
-        "install",
-        "investigate",
-        "make",
-        "migrate",
-        "move",
-        "optimize",
-        "polish",
-        "read",
-        "refactor",
-        "release",
-        "remove",
-        "rename",
-        "repair",
-        "replace",
-        "reproduce",
-        "research",
-        "resolve",
-        "run",
-        "set",
-        "setup",
-        "solve",
-        "test",
-        "update",
-        "validate",
-        "verify",
-        "write",
-    ];
-    if p.split(|c: char| !c.is_alphanumeric() && c != '_')
-        .any(|token| ACTION_WORDS.contains(&token))
-    {
-        return true;
-    }
-    // Declarative troubleshooting context is usually an implicit request to act.
-    !p.ends_with('?')
-        && contains_any(
-            &p,
-            &[
-                "problem",
-                "issue",
-                "bug",
-                "error",
-                "broken",
-                "doesn't work",
-                "not working",
-                "failing",
-                "crash",
-                "need help",
-                "we need",
-                "i want",
-                "want to",
-            ],
-        )
-}
-
-/// Do not auto-nudge when the model is genuinely blocked on a user-only secret
-/// or an unauthorized destructive action.
-fn reply_blocked_on_missing_user_input(lower: &str) -> bool {
-    let sensitive = contains_any(
-        lower,
-        &[
-            "api key",
-            "api_key",
-            "access token",
-            "credentials",
-            "credential",
-            "password",
-            "secret key",
-            "private key",
-            "login",
-            "sign in",
-            "authentication",
-        ],
-    );
-    let asking = contains_any(
-        lower,
-        &[
-            "provide",
-            "need",
-            "missing",
-            "don't have",
-            "do not have",
-            "enter",
-            "paste",
-            "share",
-            "give me",
-            "without",
-        ],
-    );
-    if sensitive && asking {
-        return true;
-    }
-    let destructive = contains_any(
-        lower,
-        &[
-            "delete",
-            "overwrite",
-            "destroy",
-            "drop table",
-            "rm -rf",
-            "irreversible",
-        ],
-    );
-    let approval = contains_any(
-        lower,
-        &[
-            "permission",
-            "authorize",
-            "authorization",
-            "approval",
-            "are you sure",
-            "need your confirmation",
-        ],
-    );
-    destructive && approval
-}
-
-fn last_question_fragment(lower: &str) -> &str {
-    let trimmed = lower
-        .trim_end_matches(|c: char| c.is_whitespace() || matches!(c, '.' | '!' | '"' | '\'' | '`'));
-    if !trimmed.ends_with('?') {
-        return "";
-    }
-    let q = trimmed.len() - 1;
-    let before = &trimmed[..q];
-    let start = before
-        .char_indices()
-        .rev()
-        .find(|(_, c)| matches!(c, '.' | '!' | '?' | '\n'))
-        .map(|(i, c)| i + c.len_utf8())
-        .unwrap_or(0);
-    &trimmed[start..=q]
-}
-
-/// Detect a final reply that is clearly a premature stop: it offers to
-/// continue, stops at a plan, leaves its own work unfinished, or asks the user
-/// to choose an ordinary implementation detail before investigating.
-fn premature_completion_reason(
-    user_prompt: &str,
-    reply: &str,
-    tool_calls_in_turn: usize,
-) -> Option<&'static str> {
-    if !user_request_wants_action(user_prompt) {
-        return None;
-    }
-    let lower = reply.trim().to_ascii_lowercase();
-    if lower.is_empty() {
-        return Some("empty final reply");
-    }
-    if reply_blocked_on_missing_user_input(&lower) {
-        return None;
-    }
-
-    // Explicit "want me to continue?" offers in the closing portion of a reply.
-    let probe = tail_chars(&lower, 500);
-    for phrase in [
-        "would you like me to ",
-        "do you want me to ",
-        "should i ",
-        "shall i ",
-        "want me to ",
-        "let me know if you want me to ",
-        "let me know if you'd like me to ",
-        "let me know if i should ",
-    ] {
-        if let Some(idx) = probe.rfind(phrase) {
-            let tail = &probe[idx + phrase.len()..];
-            let end = tail
-                .find(|c: char| matches!(c, '.' | '?' | '!' | '\n'))
-                .unwrap_or(tail.len());
-            let after = tail[end..]
-                .trim_matches(|c: char| c.is_whitespace() || matches!(c, '.' | '?' | '!' | '\n'));
-            if after.is_empty() && contains_action_word(&tail[..end]) {
-                return Some("asked the user for permission to continue");
-            }
-        }
-    }
-
-    // The model's own reply says work is still outstanding.
-    if contains_any(
-        &lower,
-        &[
-            "here's the plan",
-            "here is the plan",
-            "implementation plan:",
-            "my plan:",
-            "next steps:",
-            "next step:",
-            "remaining work",
-            "remaining tasks",
-            "work remaining",
-            "not yet implemented",
-            "not yet complete",
-            "not complete yet",
-            "haven't implemented",
-            "have not implemented",
-            "haven't finished",
-            "have not finished",
-            "still need to",
-            "still needs to",
-            "still remains",
-            "still remaining",
-            "to complete this, i",
-            "to finish this, i",
-            "to complete the task, i",
-            "to finish the task, i",
-            "i can continue",
-            "i can proceed",
-            "i can go ahead",
-            "i'll continue",
-            "i will continue",
-            "i'll proceed",
-            "i will proceed",
-            "i'll also need",
-            "we still need",
-            "there is still",
-            "next, i will",
-            "next i will",
-            "next, i'll",
-            "next i'll",
-            "next, i can",
-            "then i will",
-            "then i'll",
-            "now i need to",
-            "awaiting your confirmation",
-            "awaiting your approval",
-            "waiting for your confirmation",
-            "waiting for your approval",
-            "once you confirm",
-            "if you confirm",
-            "please confirm and i",
-            "confirm and i'll",
-            "ready for the next step",
-            "ready to proceed",
-            "ready to move on",
-            "say the word",
-            "i'll wait for your",
-            "i will wait for your",
-        ],
-    ) {
-        return Some("left work unfinished in its own reply");
-    }
-
-    // A question that is itself a continuation check.
-    let question = last_question_fragment(&lower);
-    if !question.is_empty()
-        && contains_any(
-            question,
-            &[
-                "continue",
-                "proceed",
-                "go ahead",
-                "keep going",
-                "move on",
-                "next step",
-                "implement",
-                "finish",
-                "apply",
-                "make those changes",
-                "add tests",
-            ],
-        )
-    {
-        return Some("ended with a question offering to continue");
-    }
-
-    // No tools yet: a plan or future-tense promise is not a delivered result.
-    if tool_calls_in_turn == 0 {
-        if contains_any(
-            &lower,
-            &[
-                "let me outline",
-                "i'll start by",
-                "i will start by",
-                "i'm going to",
-                "i am going to",
-                "my approach:",
-                "approach:",
-            ],
-        ) {
-            return Some("described an approach without executing it");
-        }
-        // Clarification-only endings on an actionable task usually mean the
-        // model should inspect the workspace and choose a sensible default.
-        if !question.is_empty()
-            && lower.split_whitespace().count() <= 140
-            && !contains_any(
-                question,
-                &[
-                    "anything else",
-                    "more detail",
-                    "an example",
-                    "like an example",
-                    "what else",
-                ],
-            )
-            && contains_any(
-                question,
-                &[
-                    "clarif",
-                    "what do you mean",
-                    "could you specify",
-                    "can you specify",
-                    "which ",
-                    "what would you like",
-                    "how would you like",
-                    "could you provide",
-                    "can you provide",
-                    "please provide",
-                    "what should i",
-                    "which one",
-                    "what exactly",
-                    "do you want me to",
-                    "should i",
-                ],
-            )
-        {
-            return Some("asked for clarification before investigating");
-        }
-    }
-
-    None
-}
-
-fn completion_nudge(reason: &str, had_tool_work: bool) -> String {
-    let lead = if reason == "asked the user for permission to continue"
-        || reason == "ended with a question offering to continue"
-    {
-        "Do not ask the user whether to proceed; they already requested the work."
-    } else if reason == "presented a plan without executing it"
-        || reason == "described an approach without executing it"
-    {
-        "Execute the work now with tools instead of stopping at a plan or approach."
+/// Last-resort deterministic context reduction used only when the model's
+/// summary call fails while the prompt is near the provider limit. The older
+/// messages are archived first so exact detail remains recoverable, then the
+/// static head + previous checkpoint + bounded recent tail are kept.
+fn emergency_trim_context(
+    messages: &mut Vec<Value>,
+    conv_start: usize,
+    keep_budget: u64,
+    reason: &str,
+    previous_summary: Option<&str>,
+) -> (String, usize) {
+    let retain_from = compaction::choose_retain_start_from(messages, conv_start, keep_budget);
+    let older = &messages[conv_start..retain_from];
+    let archive = if older.is_empty() {
+        None
     } else {
-        "Continue the task instead of stopping early."
+        compaction::archive_messages(older, previous_summary)
     };
-    let work = if had_tool_work {
-        "Finish every remaining edit and verification step you can perform with the available tools, then give the final summary."
-    } else {
-        "Start making the changes with tools, complete the task, verify the result, and only then give the final summary."
-    };
-    format!(
-        "{lead} {work} If a minor detail is ambiguous, choose a reasonable default and state it. Ask the user only if a required credential/permission is genuinely unavailable or the next action is an unauthorized irreversible change."
-    )
-}
-
-fn failure_recovery_nudge() -> &'static str {
-    "One or more tool calls in the previous step failed. Before stopping, inspect the exact error and try to recover: fix the path or arguments, use the right tool, or try an alternative approach, then verify the result. Only stop if the blocker is genuinely unrecoverable or needs a user-only credential or permission; in that case explain exactly what is missing. Do not ask the user to perform ordinary work the tools can do."
-}
-fn call_batch_fingerprint(calls: &[PreparedCall]) -> u64 {
-    let mut hash = 0xcbf2_9ce4_8422_2325u64;
-    for call in calls {
-        for byte in call
-            .name
-            .bytes()
-            .chain(std::iter::once(0xff))
-            .chain(call.args_str.bytes())
-            .chain(std::iter::once(0xfe))
-        {
-            hash ^= u64::from(byte);
-            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-        }
+    let mut note = previous_summary
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("(no previous checkpoint)")
+        .to_string();
+    if let Some(path) = archive.as_deref() {
+        note.push_str(&format!(
+            "\n\n[Full pre-compaction transcript archived at {} — use read_file if exact earlier details are needed.]",
+            path.display()
+        ));
     }
-    hash
+    note.push_str(&format!(
+        "\n\n[Harness emergency context trim — the model summary call failed ({reason}). Older messages were removed from the prompt and archived above; continue from the recent tail and re-read files/details when exact values are needed.]"
+    ));
+    let mut tail = messages[retain_from..].to_vec();
+    compaction::fit_tail_to_budget(&mut tail, 0, keep_budget.max(2048));
+    let mut rebuilt = Vec::with_capacity(3 + tail.len());
+    rebuilt.push(messages[0].clone());
+    rebuilt.push(messages[1].clone());
+    rebuilt.push(compaction::checkpoint_message(&note));
+    rebuilt.extend(tail);
+    *messages = rebuilt;
+    (note, retain_from.saturating_sub(conv_start))
 }
 pub fn run_turn_with_metrics(req: RunRequest, on_event: impl FnMut(StreamEvent)) -> TurnMetrics {
     run_turn_inner(req, on_event)
@@ -2609,10 +2151,8 @@ fn run_turn_inner(req: RunRequest, mut on_event: impl FnMut(StreamEvent)) -> Tur
     // day, or skill installation, so it is a durable cache prefix.
     let mut system_prompt = build_system_prompt(&[], &req.project_dir);
     if req.provider.inline_tools {
-        // The provider is configured for text-manifest tool calling because
-        // its gateway drops/mangles the native tools array. Put the schemas
-        // in the static prefix once and omit the redundant native array from
-        // every request; the harness still parses the raw calls normally.
+        // Native tool definitions are still sent for gateways that understand
+        // them; this text manifest is the fallback for wrappers that drop them.
         let mut manifest_defs = tool_defs.clone();
         manifest_defs.extend(mcp_manager.tool_definitions());
         system_prompt.push_str(&inline_tool_manifest(&manifest_defs));
@@ -2698,17 +2238,6 @@ fn run_turn_inner(req: RunRequest, mut on_event: impl FnMut(StreamEvent)) -> Tur
     let mut next_compact_retry = 0u64;
     let mut pending_force_compact: Option<String> = None;
     let mut last_lifecycle_attempt: Option<Instant> = None;
-    let last_user_prompt = req
-        .history
-        .iter()
-        .rev()
-        .find(|m| m.role == "user")
-        .map(|m| m.content.clone())
-        .unwrap_or_default();
-    let mut last_tool_batch_fp: Option<u64> = None;
-    let mut tool_batch_repeat_count: u32 = 0;
-    let mut last_readonly_batch_ok = false;
-    let mut last_batch_failures: usize = 0;
 
     on_event(StreamEvent::Status("Thinking…".into()));
 
@@ -2735,6 +2264,27 @@ fn run_turn_inner(req: RunRequest, mut on_event: impl FnMut(StreamEvent)) -> Tur
             runtime_snapshot = fresh_runtime;
         }
 
+        let conv_start = if messages
+            .get(2)
+            .is_some_and(compaction::is_checkpoint_message)
+        {
+            3
+        } else {
+            2
+        };
+        // A single giant MCP payload or command dump must not jump past the
+        // compaction trigger and blow the provider's context. Bound individual
+        // tool results before estimating the request. Normal results are
+        // untouched; this only clips outputs larger than 1/8 of the window.
+        let per_tool_cap = (context_window / 8).clamp(2_048, 32_768);
+        if compaction::clip_oversized_tool_results(&mut messages, conv_start, per_tool_cap) {
+            // The provider usage anchor described the unclipped request; drop
+            // it so compaction estimates from the messages we will actually send.
+            usage_anchor = None;
+            if sidecar_enabled {
+                let _ = crate::transcript::save(&req.thread_id, &messages);
+            }
+        }
         let current_tokens = match usage_anchor {
             Some(anchor) if anchor.message_count <= messages.len() => anchor
                 .total_tokens
@@ -2746,35 +2296,21 @@ fn run_turn_inner(req: RunRequest, mut on_event: impl FnMut(StreamEvent)) -> Tur
         let force_compact = pending_force_compact.is_some();
         if force_compact || (current_tokens >= trigger_at && current_tokens >= next_compact_retry) {
             let keep_budget = if force_compact { 0 } else { keep_recent };
-            let conv_start = if messages
-                .get(2)
-                .is_some_and(compaction::is_checkpoint_message)
-            {
-                3
-            } else {
-                2
-            };
             let retain_from =
                 compaction::choose_retain_start_from(&messages, conv_start, keep_budget);
             if retain_from > conv_start {
                 on_event(StreamEvent::Status("Compacting context…".into()));
                 let older = &messages[conv_start..retain_from];
-                let summary_effort = if req
-                    .reasoning_level
-                    .as_deref()
-                    .is_some_and(|l| l.eq_ignore_ascii_case("off"))
-                {
-                    "off"
-                } else {
-                    "low"
-                };
+                // Compaction is a summarization call: never spend hidden
+                // reasoning tokens here. Providers that reject "off" are
+                // adapted below by dropping the field.
+                let summary_effort = "off";
                 let summary_res = {
-                    // Warm path: replay the exact routed prefix (system, tools,
-                    // runtime snapshot, history) and append only the compaction
-                    // instruction. Most input is then a provider cache hit.
-                    let warm_body = if force_compact {
-                        None
-                    } else {
+                    // Warm-prefix summarization is only worth it for small
+                    // contexts. Above 64k it replays hundreds of thousands of
+                    // tokens (and can itself overflow), so use the bounded
+                    // isolated transcript directly instead.
+                    let warm_body = if !force_compact && current_tokens <= 64_000 {
                         Some(build_main_body(
                             &req,
                             &messages,
@@ -2785,9 +2321,34 @@ fn run_turn_inner(req: RunRequest, mut on_event: impl FnMut(StreamEvent)) -> Tur
                             downgrade_reasoning,
                             true,
                         ))
+                    } else {
+                        None
                     };
-                    let warm_result = if let Some(body) = warm_body.as_ref() {
+                    let isolated = |effort: &str| {
+                        let bounded = compaction::render_transcript_bounded(
+                            older,
+                            2000,
+                            ((context_window as usize / 8).saturating_mul(3))
+                                .clamp(24_000, 160_000),
+                        );
                         compaction::request_checkpoint(compaction::CheckpointCall {
+                            agent: &agent,
+                            endpoint: &endpoint,
+                            model_id: &req.model_id,
+                            api_key: req.provider.api_key.as_deref(),
+                            is_builtin,
+                            local_chat_template: tuning.local_chat_template,
+                            reasoning_effort: Some(effort),
+                            warm_body: None,
+                            output_field: tuning.output_field,
+                            previous_summary: context_summary.as_deref(),
+                            transcript: &bounded,
+                            budget_tokens: summary_tokens,
+                            cancel: &req.cancel,
+                        })
+                    };
+                    if let Some(body) = warm_body.as_ref() {
+                        match compaction::request_checkpoint(compaction::CheckpointCall {
                             agent: &agent,
                             endpoint: &endpoint,
                             model_id: &req.model_id,
@@ -2801,49 +2362,21 @@ fn run_turn_inner(req: RunRequest, mut on_event: impl FnMut(StreamEvent)) -> Tur
                             transcript: "",
                             budget_tokens: summary_tokens,
                             cancel: &req.cancel,
-                        })
-                    } else {
-                        Err("warm prefix skipped for context-overflow recovery".to_string())
-                    };
-                    match warm_result {
-                        Ok(out) => Ok(out),
-                        Err(err) if err == "cancelled" || req.cancel.load(Ordering::SeqCst) => {
+                        }) {
+                            Ok(out) => Ok(out),
                             Err(err)
-                        }
-                        Err(warm_err) => {
-                            // Isolated fallback (Pi-style): smaller summarizer
-                            // prompt, thinking omitted, every tool result/argument
-                            // clipped. Works even when the main prefix itself is
-                            // too large for the provider, or when a gateway
-                            // rejects replaying tools/history in a helper call.
-                            let bounded = compaction::render_transcript_bounded(
-                                older,
-                                2000,
-                                ((context_window as usize).saturating_mul(3))
-                                    .clamp(24_000, 600_000),
-                            );
-                            compaction::request_checkpoint(compaction::CheckpointCall {
-                                agent: &agent,
-                                endpoint: &endpoint,
-                                model_id: &req.model_id,
-                                api_key: req.provider.api_key.as_deref(),
-                                is_builtin,
-                                local_chat_template: tuning.local_chat_template,
-                                reasoning_effort: Some(summary_effort),
-                                warm_body: None,
-                                output_field: tuning.output_field,
-                                previous_summary: context_summary.as_deref(),
-                                transcript: &bounded,
-                                budget_tokens: summary_tokens,
-                                cancel: &req.cancel,
-                            })
-                            .map_err(|iso_err| {
+                                if err == "cancelled" || req.cancel.load(Ordering::SeqCst) =>
+                            {
+                                Err(err)
+                            }
+                            Err(warm_err) => isolated(summary_effort).map_err(|iso_err| {
                                 format!("warm prefix: {warm_err}; isolated retry: {iso_err}")
-                            })
+                            }),
                         }
+                    } else {
+                        isolated(summary_effort)
                     }
-                };
-                match summary_res {
+                };                match summary_res {
                     Ok(outcome) => {
                         let aux = StepUsage {
                             prompt_tokens: outcome.usage.prompt_tokens,
@@ -2864,13 +2397,26 @@ fn run_turn_inner(req: RunRequest, mut on_event: impl FnMut(StreamEvent)) -> Tur
                         uncovered_history -= newly_covered;
                         covered_history = covered_history.saturating_add(newly_covered as usize);
                         context_summary = Some(full_summary.clone());
-                        // Keep [system, runtime, checkpoint, recent tail...].
-                        let mut rebuilt = Vec::with_capacity(messages.len());
+                        // Keep [system, runtime, checkpoint, recent tail...]. The
+                        // newest protocol unit is kept, but if it alone exceeds
+                        // the tail budget its giant tool contents are clipped so
+                        // the very next request cannot overflow.
+                        let tail_budget = if force_compact {
+                            keep_recent.max(2048)
+                        } else {
+                            keep_recent
+                        };
+                        let mut tail = messages[retain_from..].to_vec();
+                        compaction::fit_tail_to_budget(&mut tail, 0, tail_budget);
+                        let mut rebuilt = Vec::with_capacity(3 + tail.len());
                         rebuilt.push(messages[0].clone());
                         rebuilt.push(messages[1].clone());
                         rebuilt.push(compaction::checkpoint_message(&full_summary));
-                        rebuilt.extend(messages[retain_from..].iter().cloned());
+                        rebuilt.extend(tail);
                         messages = rebuilt;
+                        // The old usage anchor points at the pre-compaction
+                        // message layout; estimate fresh on the reduced prefix.
+                        usage_anchor = None;
                         pending_force_compact = None;
                         if sidecar_enabled {
                             let _ = crate::transcript::save(&req.thread_id, &messages);
@@ -2887,27 +2433,84 @@ fn run_turn_inner(req: RunRequest, mut on_event: impl FnMut(StreamEvent)) -> Tur
                             on_event(StreamEvent::Done);
                             return metrics;
                         }
-                        if let Some(orig) = pending_force_compact.take() {
-                            // An overflow recovery that could not summarize must
-                            // surface the provider's real error, not loop.
-                            metrics.error = Some(orig.clone());
-                            on_event(StreamEvent::Error(orig));
-                            return metrics;
+                        let force = pending_force_compact.is_some();
+                        let near_limit =
+                            current_tokens >= context_window.saturating_mul(9) / 10;
+                        if force || near_limit {
+                            // The provider already refused this prompt (or is
+                            // about to). Never keep resending an oversized
+                            // request because summarization failed: archive the
+                            // older messages and deterministically trim the tail
+                            // so the turn can continue.
+                            let (note, removed) = emergency_trim_context(
+                                &mut messages,
+                                conv_start,
+                                keep_recent,
+                                &err,
+                                context_summary.as_deref(),
+                            );
+                            let newly_covered = (removed as u64).min(uncovered_history);
+                            uncovered_history -= newly_covered;
+                            covered_history =
+                                covered_history.saturating_add(newly_covered as usize);
+                            context_summary = Some(note.clone());
+                            pending_force_compact = None;
+                            usage_anchor = None;
+                            next_compact_retry = 0;
+                            metrics.compactions += 1;
+                            if sidecar_enabled {
+                                let _ = crate::transcript::save(&req.thread_id, &messages);
+                            }
+                            on_event(StreamEvent::Status(
+                                "Summary unavailable — trimmed older context locally".into(),
+                            ));
+                            on_event(StreamEvent::ContextCompacted {
+                                summary: note,
+                                covered_history,
+                            });
+                        } else {
+                            // The request still fits comfortably; keep the
+                            // working context intact and try summarization
+                            // again after some growth instead of paying for a
+                            // failed summary call on every step.
+                            next_compact_retry = current_tokens
+                                .saturating_add(compaction::retry_margin(context_window));
+                            on_event(StreamEvent::Status(format!(
+                                "Compaction skipped: {err}; context kept intact"
+                            )));
                         }
-                        // Never destroy context on a failed or truncated summary.
-                        // Keep the working messages intact and retry after growth.
-                        next_compact_retry =
-                            current_tokens.saturating_add(compaction::retry_margin(context_window));
-                        on_event(StreamEvent::Status(format!(
-                            "Compaction skipped: {err}; context kept intact"
-                        )));
                     }
                 }
                 on_event(StreamEvent::Status("Thinking…".into()));
-            } else if let Some(orig) = pending_force_compact.take() {
-                metrics.error = Some(orig.clone());
-                on_event(StreamEvent::Error(orig));
-                return metrics;
+            } else if pending_force_compact.is_some() {
+                // Even the newest unit was the only candidate; clip it to the
+                // tail budget and replace the checkpoint so the retry fits.
+                pending_force_compact = None;
+                let mut tail = messages[conv_start..].to_vec();
+                compaction::fit_tail_to_budget(&mut tail, 0, keep_recent.max(2048));
+                let note = format!(
+                    "{} \n\n[Harness emergency context trim — the provider rejected the previous prompt and no older units were available to summarize. Recent content was bounded to fit the window.]",
+                    context_summary.as_deref().unwrap_or("(no previous checkpoint)")
+                );
+                let mut rebuilt = Vec::with_capacity(3 + tail.len());
+                rebuilt.push(messages[0].clone());
+                rebuilt.push(messages[1].clone());
+                rebuilt.push(compaction::checkpoint_message(&note));
+                rebuilt.extend(tail);
+                messages = rebuilt;
+                context_summary = Some(note.clone());
+                usage_anchor = None;
+                next_compact_retry = 0;
+                if sidecar_enabled {
+                    let _ = crate::transcript::save(&req.thread_id, &messages);
+                }
+                on_event(StreamEvent::Status(
+                    "Context window tight — trimmed recent payload locally".into(),
+                ));
+                on_event(StreamEvent::ContextCompacted {
+                    summary: note,
+                    covered_history,
+                });
             }
         }
 
@@ -3311,51 +2914,6 @@ fn run_turn_inner(req: RunRequest, mut on_event: impl FnMut(StreamEvent)) -> Tur
             && !empty_finish
         {
             let final_reply = format!("{final_content_so_far}{assistant_content}");
-            // A complete-looking reply can still be a premature stop: a plan
-            // without execution, "would you like me to continue?", or a
-            // status that leaves its own steps unfinished. Treat that text as
-            // working narration and continue automatically with a bounded
-            // number of nudges instead of turning the user into a supervisor.
-            let final_lower = final_reply.to_ascii_lowercase();
-            let mut auto_nudge: Option<(String, bool)> = None;
-            if metrics.completion_nudges < COMPLETION_NUDGE_LIMIT
-                && let Some(reason) =
-                    premature_completion_reason(&last_user_prompt, &final_reply, metrics.tool_calls)
-            {
-                auto_nudge = Some((completion_nudge(reason, metrics.tool_calls > 0), false));
-            } else if last_batch_failures > 0
-                && metrics.failure_recovery_nudges == 0
-                && user_request_wants_action(&last_user_prompt)
-                && !reply_blocked_on_missing_user_input(&final_lower)
-            {
-                auto_nudge = Some((failure_recovery_nudge().to_string(), true));
-            }
-            if let Some((nudge, from_tool_failure)) = auto_nudge {
-                if from_tool_failure {
-                    metrics.failure_recovery_nudges += 1;
-                    last_batch_failures = 0;
-                    on_event(StreamEvent::Status(
-                        "Recovering from tool failure automatically…".into(),
-                    ));
-                } else {
-                    metrics.completion_nudges += 1;
-                    on_event(StreamEvent::Status(format!(
-                        "Continuing task automatically ({} of {})…",
-                        metrics.completion_nudges, COMPLETION_NUDGE_LIMIT
-                    )));
-                }
-                emitted_content_before_tool = true;
-                interim_content_bytes = emitted_content_bytes;
-                final_content_so_far.clear();
-                final_leading_separator_bytes = 0;
-                messages.push(json!({ "role": "assistant", "content": final_reply }));
-                messages.push(json!({ "role": "user", "content": nudge }));
-                if sidecar_enabled {
-                    let _ = crate::transcript::save(&req.thread_id, &messages);
-                }
-                step += 1;
-                continue 'turn;
-            }
             metrics.final_content = final_reply.clone();
             let leading_separator = final_leading_separator_bytes
                 + if final_content_so_far.is_empty() {
@@ -3627,63 +3185,15 @@ fn run_turn_inner(req: RunRequest, mut on_event: impl FnMut(StreamEvent)) -> Tur
         }
         messages.push(assistant_msg);
 
-        let batch_fp = call_batch_fingerprint(&prepared);
-        let read_only_batch = prepared
-            .iter()
-            .all(|c| !c.name.starts_with("mcp__") && tools::is_read_only_tool(&c.name));
-        let same_batch = last_tool_batch_fp == Some(batch_fp);
-        tool_batch_repeat_count = if same_batch {
-            tool_batch_repeat_count.saturating_add(1)
-        } else {
-            1
-        };
-        last_tool_batch_fp = Some(batch_fp);
-        let duplicate_read_batch = read_only_batch && same_batch && last_readonly_batch_ok;
-        let outputs = if duplicate_read_batch {
-            // Exact repeated read-only calls are guaranteed to have the same
-            // result when no state-changing call happened in between. Reuse
-            // the result already in the transcript instead of paying for the
-            // duplicate execution and sending the same large payload again.
-            metrics.duplicate_readonly_batches += 1;
-            for c in &prepared {
-                on_event(StreamEvent::ToolEvent(format!(
-                    "Reused prior {} result",
-                    c.name
-                )));
-            }
-            prepared
-                .iter()
-                .map(|c| {
-                    (
-                        c.id.clone(),
-                        "[Harness: identical read-only call batch already ran in the immediately previous step; its result is unchanged and is available above. This duplicate was not executed. Reuse the previous result and take the next concrete step; do not repeat it.]".to_string(),
-                        Vec::new(),
-                    )
-                })
-                .collect()
-        } else {
-            let outs = execute_calls(
-                &prepared,
-                &req.project_dir,
-                &req.cancel,
-                &mcp_manager,
-                &skill_manager,
-                &mut session,
-                &mut on_event,
-            );
-            if read_only_batch {
-                last_readonly_batch_ok = outs
-                    .iter()
-                    .all(|(_, out, _)| !out.trim_start().starts_with("error:"));
-            } else {
-                last_readonly_batch_ok = false;
-            }
-            outs
-        };
-        last_batch_failures = outputs
-            .iter()
-            .filter(|(_, output, _)| output.trim_start().starts_with("error:"))
-            .count();
+        let outputs = execute_calls(
+            &prepared,
+            &req.project_dir,
+            &req.cancel,
+            &mcp_manager,
+            &skill_manager,
+            &mut session,
+            &mut on_event,
+        );
         for (id, output, images) in outputs.into_iter() {
             // Every tool result reaches the model in full. There is no
             // harness-side character budget that drops the middle of a result.
@@ -3721,38 +3231,6 @@ fn run_turn_inner(req: RunRequest, mut on_event: impl FnMut(StreamEvent)) -> Tur
                     "tool_call_id": id,
                     "content": shaped
                 }));
-            }
-        }
-        let repeated_mutating_batch =
-            !read_only_batch && same_batch && tool_batch_repeat_count >= 2;
-        if duplicate_read_batch || repeated_mutating_batch {
-            if read_only_batch && tool_batch_repeat_count > STAGNATION_NUDGE_LIMIT.saturating_add(2)
-            {
-                let msg =
-                    "agent stalled repeating the same read-only tool batch with no new information"
-                        .to_string();
-                metrics.error = Some(msg.clone());
-                on_event(StreamEvent::Error(msg));
-                return metrics;
-            }
-            if metrics.stagnation_nudges < STAGNATION_NUDGE_LIMIT {
-                metrics.stagnation_nudges += 1;
-                downgrade_reasoning = true;
-                let note = if duplicate_read_batch {
-                    format!(
-                        "[Harness progress check: the exact same read-only tool batch has now been requested {} times in a row. Its results are unchanged and are already above. Do not call it again. Take a different concrete action to make progress, or if the task is complete, give the final answer now.]",
-                        tool_batch_repeat_count
-                    )
-                } else {
-                    format!(
-                        "[Harness progress check: the exact same tool batch was repeated {} times in a row. If it failed, inspect the error and change the arguments; if it succeeded, move on to the next step or finish. Do not repeat unchanged calls.]",
-                        tool_batch_repeat_count
-                    )
-                };
-                messages.push(json!({ "role": "user", "content": note }));
-                on_event(StreamEvent::Status(
-                    "Repeated tool batch — redirecting…".into(),
-                ));
             }
         }
         if sidecar_enabled {
@@ -4648,8 +4126,8 @@ line two
                 "second request was not compaction: {b2}"
             );
             assert_eq!(
-                b2["max_tokens"], 3072,
-                "summary cap = 1024 summary + 2048 thinking headroom"
+                b2["max_tokens"], 5120,
+                "summary cap = 1024 summary + 4096 thinking headroom"
             );
             assert_eq!(
                 b2["tools"], prefix_tools,
@@ -6877,6 +6355,177 @@ line three</parameter></invoke>
     }
 
     #[test]
+    fn emergency_context_trim_bounds_tail_and_preserves_static_head() {
+        let mut messages = vec![
+            json!({"role":"system","content":"STATIC_SYSTEM"}),
+            json!({"role":"user","content":"STATIC_RUNTIME"}),
+            json!({"role":"user","content":"OLD_TASK"}),
+            json!({"role":"assistant","content":"","tool_calls":[{"id":"c1","type":"function","function":{"name":"run_command","arguments":"{}"}}]}),
+            json!({"role":"tool","tool_call_id":"c1","content": "HEAD ".to_string() + &"Z".repeat(400_000) + " TAIL"}),
+            json!({"role":"user","content":"CURRENT_TASK"}),
+        ];
+        let (note, removed) = emergency_trim_context(
+            &mut messages,
+            2,
+            4_000,
+            "mock summary failure",
+            None,
+        );
+        assert!(removed >= 1);
+        assert!(note.contains("emergency context trim"));
+        assert_eq!(messages[0]["content"], "STATIC_SYSTEM");
+        assert_eq!(messages[1]["content"], "STATIC_RUNTIME");
+        assert_eq!(messages[2]["role"], "user");
+        assert!(messages[2]["content"].as_str().unwrap().contains("emergency context trim"));
+        assert!(
+            compaction::estimate_messages_tokens(&messages[2..]) <= 5_000,
+            "emergency trim must bound the post-checkpoint context"
+        );
+        // Remove only the archive this test created; never touch the user's
+        // real context-archives directory.
+        if let Some(path) = note
+            .lines()
+            .find_map(|line| line.split("archived at ").nth(1))
+            .and_then(|rest| rest.split(" —").next())
+        {
+            let _ = std::fs::remove_file(path.trim());
+        }
+    }
+    #[test]
+    fn huge_tool_output_is_bounded_before_next_provider_call() {
+        use std::io::{Read, Write};
+        use std::net::{TcpListener, TcpStream};
+
+        fn read_body(stream: &mut TcpStream) -> Value {
+            stream
+                .set_read_timeout(Some(Duration::from_secs(15)))
+                .unwrap();
+            let mut data = Vec::new();
+            let mut buf = [0u8; 8192];
+            loop {
+                let n = stream.read(&mut buf).unwrap();
+                assert!(n > 0);
+                data.extend_from_slice(&buf[..n]);
+                let Some(pos) = data.windows(4).position(|w| w == b"\r\n\r\n") else {
+                    continue;
+                };
+                let headers = String::from_utf8_lossy(&data[..pos]);
+                let length = headers
+                    .lines()
+                    .find_map(|line| {
+                        let (k, v) = line.split_once(':')?;
+                        k.eq_ignore_ascii_case("content-length")
+                            .then(|| v.trim().parse::<usize>().unwrap())
+                    })
+                    .unwrap_or(0);
+                if data.len() >= pos + 4 + length {
+                    return serde_json::from_slice(&data[pos + 4..pos + 4 + length]).unwrap();
+                }
+            }
+        }
+
+        fn reply_sse(stream: &mut TcpStream, sse: &str) {
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                sse.len(),
+                sse
+            )
+            .unwrap();
+            stream.flush().unwrap();
+        }
+
+        let dir = make_live_temp_dir("huge_tool");
+        let huge_arg = json!({
+            "command": "powershell -NoProfile -Command \"[Console]::Write(('X' * 2000000))\""
+        })
+        .to_string();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut s1, _) = listener.accept().unwrap();
+            let b1 = read_body(&mut s1);
+            assert_eq!(b1["stream"], true);
+            let mut sse = String::new();
+            for chunk in [
+                json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_big","type":"function","function":{"name":"run_command","arguments":huge_arg}}]}}]}),
+                json!({"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}),
+                json!({"choices":[],"usage":{"prompt_tokens":10000,"completion_tokens":10}}),
+            ] {
+                sse.push_str(&format!("data: {chunk}\n\n"));
+            }
+            sse.push_str("data: [DONE]\n\n");
+            reply_sse(&mut s1, &sse);
+
+            let (mut s2, _) = listener.accept().unwrap();
+            let b2 = read_body(&mut s2);
+            let msgs = b2["messages"].as_array().unwrap();
+            let tool = msgs
+                .iter()
+                .rev()
+                .find(|m| m["role"] == "tool")
+                .expect("second request carries the tool result");
+            let content = tool["content"].as_str().unwrap();
+            assert!(
+                content.len() < 120_000,
+                "huge tool output was not bounded before the next provider call: {} chars",
+                content.len()
+            );
+            assert!(
+                content.contains("Blackwall clipped this oversized tool result"),
+                "clipped tool output should explain the trim"
+            );
+            let mut sse = String::new();
+            for chunk in [
+                json!({"choices":[{"index":0,"delta":{"content":"Done after clipping."}}]}),
+                json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}),
+                json!({"choices":[],"usage":{"prompt_tokens":12000,"completion_tokens":5}}),
+            ] {
+                sse.push_str(&format!("data: {chunk}\n\n"));
+            }
+            sse.push_str("data: [DONE]\n\n");
+            reply_sse(&mut s2, &sse);
+        });
+
+        let provider = ProviderConfig {
+            display_name: "Mock".into(),
+            base_url: format!("http://{addr}/v1"),
+            api_key: None,
+            models: vec![ModelSpec {
+                id: "mock-large".into(),
+                display_name: Some("Mock Large".into()),
+                reasoning_levels: vec![],
+                enabled: true,
+                modalities: Some(ModelModalities::text_only()),
+                context_window: Some(1_000_000),
+                max_output_tokens: Some(4_096),
+            }],
+            lifecycle: None,
+            inline_tools: false,
+        };
+        let req = RunRequest {
+            thread_id: String::new(),
+            provider,
+            modalities: ModelModalities::text_only(),
+            model_id: "mock-large".into(),
+            reasoning_level: None,
+            project_dir: dir.to_string_lossy().into_owned(),
+            history: vec![user_msg("read the huge file")],
+            skills_dirs: Vec::new(),
+            mcp_manager: Arc::new(McpManager::in_memory(Vec::new())),
+            context_summary: None,
+            context_summary_covers: 0,
+            cancel: Arc::new(AtomicBool::new(false)),
+        };
+        let metrics = run_turn_with_metrics(req, |_| {});
+        assert_eq!(metrics.error, None);
+        assert_eq!(metrics.final_content, "Done after clipping.");
+        assert_eq!(metrics.steps, 2);
+        assert!(metrics.tool_names.iter().any(|n| n == "run_command"));
+        server.join().unwrap();
+        let _ = fs::remove_dir_all(dir);
+    }
+    #[test]
     #[ignore]
     fn live_search_probe() {
         let report = blackwall_search::probe_live().unwrap();
@@ -6907,272 +6556,5 @@ line three</parameter></invoke>
                 Err(e) => println!("\n=== SEARCH [{label}] ERR: {e}"),
             }
         }
-    }
-
-    #[test]
-    fn premature_completion_guard_detects_handoff_language_without_false_positives() {
-        let task = "Implement the parser fix and run tests.";
-        assert!(
-            premature_completion_reason(
-                task,
-                "I reviewed the code. Would you like me to implement the fix now?",
-                0,
-            )
-            .is_some()
-        );
-        assert!(
-            premature_completion_reason(
-                task,
-                "Here's the plan:\n1. Update parser.rs\n2. Run tests.",
-                0,
-            )
-            .is_some()
-        );
-        assert!(
-            premature_completion_reason(
-                task,
-                "I've updated the first file. Next, I'll update the second file and run tests.",
-                1,
-            )
-            .is_some()
-        );
-        assert!(
-            premature_completion_reason(
-                task,
-                "I can continue with the tests. Should I proceed?",
-                1,
-            )
-            .is_some()
-        );
-        assert!(
-            premature_completion_reason(
-                task,
-                "Implemented the parser fix in parser.rs and ran the test suite; all tests pass.",
-                2,
-            )
-            .is_none()
-        );
-        assert!(
-            premature_completion_reason(task, "Please provide your API key so I can continue.", 0,)
-                .is_none(),
-            "a genuine user-only credential request must not be nudged"
-        );
-        assert!(
-            premature_completion_reason(
-                "What does parser.rs do?",
-                "It parses the input format. Would you like me to implement changes?",
-                0,
-            )
-            .is_none(),
-            "pure questions should not be forced into implementation"
-        );
-        assert!(
-            premature_completion_reason(
-                task,
-                "Done. Let me know if you'd like an explanation.",
-                2,
-            )
-            .is_none(),
-            "ordinary closing courtesy is not an unfinished-task signal"
-        );
-        assert!(
-            premature_completion_reason(
-                task,
-                "Should I add a helper? I added one and verified it.",
-                2,
-            )
-            .is_none(),
-            "a rhetorical question followed by completed work is not a handoff"
-        );
-    }
-
-    #[test]
-    fn premature_handoff_auto_continues_and_keeps_only_the_final_reply() {
-        use std::net::TcpListener;
-        let dir = make_live_temp_dir("completion_guard");
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        let server = std::thread::spawn(move || {
-            let (mut s1, _) = listener.accept().unwrap();
-            let (_h1, _b1) = mock_read_http(&mut s1);
-            mock_sse_reply(
-                &mut s1,
-                &[
-                    json!({"choices":[{"index":0,"delta":{"content":"I reviewed the code. Would you like me to implement the fix now?"}}]}),
-                    json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}),
-                ],
-            );
-            let (mut s2, _) = listener.accept().unwrap();
-            let (_h2, b2) = mock_read_http(&mut s2);
-            mock_sse_reply(
-                &mut s2,
-                &[
-                    json!({"choices":[{"index":0,"delta":{"content":"Implemented the fix and verified it."}}]}),
-                    json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}),
-                ],
-            );
-            b2
-        });
-        let req = mock_request(
-            addr,
-            &dir,
-            Some("high"),
-            vec![user_msg("Implement the parser fix and run tests.")],
-        );
-        let metrics = run_turn_with_metrics(req, |_| {});
-        assert_eq!(metrics.completion_nudges, 1);
-        assert_eq!(
-            metrics.final_content,
-            "Implemented the fix and verified it."
-        );
-        assert_eq!(metrics.steps, 2);
-        let b2 = server.join().unwrap();
-        let msgs = b2["messages"].as_array().unwrap();
-        assert!(msgs.iter().any(|m| {
-            m["role"] == "user"
-                && m["content"]
-                    .as_str()
-                    .unwrap_or("")
-                    .contains("Do not ask the user whether to proceed")
-        }));
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn repeated_readonly_tool_batch_is_reused_instead_of_reexecuted() {
-        use std::net::TcpListener;
-        let dir = make_live_temp_dir("readonly_dedupe");
-        fs::write(dir.join("note.txt"), "DEDUPE_NOTE").unwrap();
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        let server = std::thread::spawn(move || {
-            for _ in 0..2 {
-                let (mut s, _) = listener.accept().unwrap();
-                let (_h, _b) = mock_read_http(&mut s);
-                mock_sse_reply(
-                    &mut s,
-                    &[
-                        json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_r","type":"function","function":{"name":"read_file","arguments":"{\"path\":\"note.txt\"}"}}]}}]}),
-                        json!({"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}),
-                    ],
-                );
-            }
-            let (mut s3, _) = listener.accept().unwrap();
-            let (_h3, b3) = mock_read_http(&mut s3);
-            mock_sse_reply(
-                &mut s3,
-                &[
-                    json!({"choices":[{"index":0,"delta":{"content":"Done after reading note.txt."}}]}),
-                    json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}),
-                ],
-            );
-            b3
-        });
-        let req = mock_request(
-            addr,
-            &dir,
-            Some("high"),
-            vec![user_msg("Read note.txt and report what it says.")],
-        );
-        let metrics = run_turn_with_metrics(req, |_| {});
-        assert_eq!(metrics.duplicate_readonly_batches, 1);
-        assert_eq!(metrics.final_content, "Done after reading note.txt.");
-        assert_eq!(metrics.steps, 3);
-        let b3 = server.join().unwrap();
-        let rendered = b3.to_string();
-        assert!(
-            rendered.contains("DEDUPE_NOTE"),
-            "first result must reach the model"
-        );
-        assert!(
-            rendered.contains("identical read-only call batch already ran"),
-            "the duplicate call should be replaced with a compact reuse note: {rendered}"
-        );
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn inline_tool_providers_do_not_resend_the_native_tools_array() {
-        let dir = make_live_temp_dir("inline_body");
-        let mut req = mock_request(
-            "127.0.0.1:1".parse().unwrap(),
-            &dir,
-            Some("high"),
-            vec![user_msg("Read note.txt.")],
-        );
-        req.provider.inline_tools = true;
-        let tuning = RequestTuning {
-            output_field: "max_tokens",
-            output_cap: Some(2048),
-            include_usage: true,
-            prompt_cache_key: false,
-            cache_prompt: false,
-            local_chat_template: false,
-            top_level_enable_thinking: false,
-            omit_reasoning: false,
-            field_switches: 0,
-        };
-        let tools =
-            vec![json!({"type":"function","function":{"name":"read_file","parameters":{}}})];
-        let body = build_main_body(&req, &[], &tools, false, &tuning, None, false, true);
-        assert!(
-            body.get("tools").is_none(),
-            "inline manifest already carries schemas; resending native tools duplicates tokens"
-        );
-        let _ = fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn failed_tool_batch_gets_one_recovery_nudge_before_giving_up() {
-        use std::net::TcpListener;
-        let dir = make_live_temp_dir("failure_nudge");
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        let server = std::thread::spawn(move || {
-            let (mut s1, _) = listener.accept().unwrap();
-            let (_h1, _b1) = mock_read_http(&mut s1);
-            mock_sse_reply(
-                &mut s1,
-                &[
-                    json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_missing","type":"function","function":{"name":"read_file","arguments":"{\"path\":\"missing.txt\"}"}}]}}]}),
-                    json!({"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}),
-                ],
-            );
-            let (mut s2, _) = listener.accept().unwrap();
-            let (_h2, _b2) = mock_read_http(&mut s2);
-            mock_sse_reply(
-                &mut s2,
-                &[
-                    json!({"choices":[{"index":0,"delta":{"content":"I couldn't read missing.txt."}}]}),
-                    json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}),
-                ],
-            );
-            let (mut s3, _) = listener.accept().unwrap();
-            let (_h3, b3) = mock_read_http(&mut s3);
-            mock_sse_reply(
-                &mut s3,
-                &[
-                    json!({"choices":[{"index":0,"delta":{"content":"Checked the workspace; missing.txt does not exist and note.txt is the available text file."}}]}),
-                    json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}),
-                ],
-            );
-            b3
-        });
-        let req = mock_request(
-            addr,
-            &dir,
-            Some("high"),
-            vec![user_msg("Read missing.txt and summarize it.")],
-        );
-        let metrics = run_turn_with_metrics(req, |_| {});
-        assert_eq!(metrics.failure_recovery_nudges, 1);
-        assert_eq!(metrics.completion_nudges, 0);
-        assert_eq!(metrics.steps, 3);
-        assert!(metrics.final_content.contains("Checked the workspace"));
-        let b3 = server.join().unwrap();
-        let rendered = b3.to_string();
-        assert!(rendered.contains("One or more tool calls in the previous step failed"));
-        assert!(rendered.contains("inspect the exact error"));
-        let _ = fs::remove_dir_all(&dir);
     }
 }
