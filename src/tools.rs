@@ -1,5 +1,5 @@
 use crate::skills::truncate_utf8;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -355,6 +355,64 @@ pub fn format_tool_event(name: &str, args: &Value) -> String {
                 }
             }
         }
+        "memory" => {
+            let act = args
+                .get("action")
+                .and_then(Value::as_str)
+                .unwrap_or("search");
+            match act {
+                "search" => {
+                    let q = args.get("query").and_then(Value::as_str).unwrap_or("");
+                    if q.trim().is_empty() {
+                        "Searched memory".to_string()
+                    } else {
+                        format!("Recalled memory: {}", clip_label(q, 36))
+                    }
+                }
+                "remember" | "note" => {
+                    let title = args
+                        .get("title")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or("memory");
+                    format!("Remembered {}", clip_label(title, 36))
+                }
+                "update" => "Updated memory".to_string(),
+                "forget" => "Forgot memory".to_string(),
+                "read" | "list" | "banks" | "digest" => format!("Memory {act}"),
+                other => format!("Memory {other}"),
+            }
+        }
+        "send_file" => {
+            let p = short_path("path");
+            let lower = p.to_ascii_lowercase();
+            if [".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp"]
+                .iter()
+                .any(|ext| lower.ends_with(ext))
+            {
+                format!("Shared image {p}")
+            } else {
+                format!("Shared file {p}")
+            }
+        }
+        "computer" => {
+            let act = args.get("action").and_then(Value::as_str).unwrap_or("open");
+            match act {
+                "screenshot" => "Took a screenshot".to_string(),
+                "open" => {
+                    let target = args.get("target").and_then(Value::as_str).unwrap_or("");
+                    format!("Opened {}", clip_label(basename_or_short(target), 36))
+                }
+                "click" => "Clicked".to_string(),
+                "move" => "Moved pointer".to_string(),
+                "drag" => "Dragged".to_string(),
+                "type" => "Typed text".to_string(),
+                "key" => "Pressed keys".to_string(),
+                "scroll" => "Scrolled".to_string(),
+                "wait" => "Waited".to_string(),
+                other => format!("Computer {other}"),
+            }
+        }
         other => format!("Ran {other}"),
     }
 }
@@ -394,19 +452,20 @@ impl ToolSession {
             return;
         }
         if name == "web_search"
-            && let Some(count) = outcome.search_count {
-                if count == 0 && !outcome.search_all_failed {
-                    self.consecutive_empty_searches += 1;
-                    let note = if self.consecutive_empty_searches == 1 {
-                        "\n[No results. Try one broader query or check local files; do not guess.]"
-                    } else {
-                        "\n[Still 0 results. Stop searching for this term and tell the user clearly that no verified source was found—do not guess or fabricate details.]"
-                    };
-                    outcome.output.push_str(note);
-                } else if count > 0 {
-                    self.consecutive_empty_searches = 0;
-                }
+            && let Some(count) = outcome.search_count
+        {
+            if count == 0 && !outcome.search_all_failed {
+                self.consecutive_empty_searches += 1;
+                let note = if self.consecutive_empty_searches == 1 {
+                    "\n[No results. Try one broader query or check local files; do not guess.]"
+                } else {
+                    "\n[Still 0 results. Stop searching for this term and tell the user clearly that no verified source was found—do not guess or fabricate details.]"
+                };
+                outcome.output.push_str(note);
+            } else if count > 0 {
+                self.consecutive_empty_searches = 0;
             }
+        }
     }
 }
 
@@ -497,7 +556,10 @@ fn tool_view_media_frames(args: &Value, project_dir: &str, cancel: &AtomicBool) 
         return ExecOutcome::err(format!("view_media_frames: file not found: {p}"));
     }
     let kind = crate::media::classify(&full);
-    if !matches!(kind, crate::media::MediaKind::Video | crate::media::MediaKind::Gif) {
+    if !matches!(
+        kind,
+        crate::media::MediaKind::Video | crate::media::MediaKind::Gif
+    ) {
         return ExecOutcome::err(format!(
             "view_media_frames: `{p}` is a {} file; this tool extracts frames from video/GIF attachments",
             kind.label()
@@ -513,7 +575,11 @@ fn tool_view_media_frames(args: &Value, project_dir: &str, cancel: &AtomicBool) 
         .and_then(Value::as_u64)
         .map(|n| (n as usize).clamp(1, 24))
         .unwrap_or(8);
-    let start = args.get("start").and_then(Value::as_f64).unwrap_or(0.0).max(0.0);
+    let start = args
+        .get("start")
+        .and_then(Value::as_f64)
+        .unwrap_or(0.0)
+        .max(0.0);
     let end = args.get("end").and_then(Value::as_f64);
     if duration <= 0.0 && end.is_none() {
         return ExecOutcome::err(format!(
@@ -524,8 +590,15 @@ fn tool_view_media_frames(args: &Value, project_dir: &str, cancel: &AtomicBool) 
     let times = crate::media::frame_times(duration, start, end, count);
     match crate::media::extract_frames(&full, &times, start, effective_end, count) {
         Ok(frames) => {
-            let stamps: Vec<String> = frames.iter().map(|f| format!("{:.1}s", f.time_secs)).collect();
-            let label = if kind == crate::media::MediaKind::Gif { "GIF" } else { "video" };
+            let stamps: Vec<String> = frames
+                .iter()
+                .map(|f| format!("{:.1}s", f.time_secs))
+                .collect();
+            let label = if kind == crate::media::MediaKind::Gif {
+                "GIF"
+            } else {
+                "video"
+            };
             let output = format!(
                 "[{} frames from {} — {} frame(s) at {} in order. Treat this sequence as the {}'s content; call view_media_frames again with a narrower start/end window and higher count for detail on a moment.]",
                 label,
@@ -656,7 +729,10 @@ fn tool_read_file(args: &Value, project_dir: &str) -> ExecOutcome {
 }
 
 fn tool_edit_file(args: &Value, project_dir: &str) -> Result<String, String> {
-    let p = args.get("path").and_then(Value::as_str).ok_or("missing path")?;
+    let p = args
+        .get("path")
+        .and_then(Value::as_str)
+        .ok_or("missing path")?;
     let old_text = args
         .get("old_text")
         .and_then(Value::as_str)
@@ -683,16 +759,8 @@ fn tool_edit_file(args: &Value, project_dir: &str) -> Result<String, String> {
         let norm_old = old_text.replace("\r\n", "\n");
         let norm_new = new_text.replace("\r\n", "\n");
         let crlf = raw.contains("\r\n");
-        return apply_edit(
-            &full,
-            p,
-            &norm_raw,
-            &norm_old,
-            &norm_new,
-            replace_all,
-            crlf,
-        )
-        .map(|res| format!("{res}{}", code_verify_hint(project_dir, p)));
+        return apply_edit(&full, p, &norm_raw, &norm_old, &norm_new, replace_all, crlf)
+            .map(|res| format!("{res}{}", code_verify_hint(project_dir, p)));
     } else {
         return Err(edit_not_found_msg(p, &raw, old_text));
     };
@@ -762,7 +830,11 @@ fn apply_edit(
 }
 
 fn line_number_at(content: &str, byte_offset: usize) -> usize {
-    content[..byte_offset].bytes().filter(|&b| b == b'\n').count() + 1
+    content[..byte_offset]
+        .bytes()
+        .filter(|&b| b == b'\n')
+        .count()
+        + 1
 }
 
 fn edit_not_found_msg(display_path: &str, content: &str, old_text: &str) -> String {
@@ -796,7 +868,10 @@ fn edit_not_found_msg(display_path: &str, content: &str, old_text: &str) -> Stri
 }
 
 fn tool_write_file(args: &Value, project_dir: &str) -> Result<String, String> {
-    let p = args.get("path").and_then(Value::as_str).ok_or("missing path")?;
+    let p = args
+        .get("path")
+        .and_then(Value::as_str)
+        .ok_or("missing path")?;
     let content = args
         .get("content")
         .and_then(Value::as_str)
@@ -946,7 +1021,11 @@ fn collect_sorted_entries(dir: &Path) -> Vec<PathBuf> {
     paths
 }
 
-fn tool_find_files(args: &Value, project_dir: &str, force_depth_one: bool) -> Result<String, String> {
+fn tool_find_files(
+    args: &Value,
+    project_dir: &str,
+    force_depth_one: bool,
+) -> Result<String, String> {
     let p = args.get("path").and_then(Value::as_str).unwrap_or(".");
     let root = resolve_path(project_dir, p);
     if !root.exists() {
@@ -1019,10 +1098,7 @@ fn walk_find(
     truncated: &mut usize,
 ) {
     for entry in collect_sorted_entries(dir) {
-        let name = entry
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("");
+        let name = entry.file_name().and_then(|s| s.to_str()).unwrap_or("");
         let is_dir = entry.is_dir();
         if is_dir && depth > 1 && is_ignored_dir(name) {
             continue;
@@ -1175,10 +1251,20 @@ fn walk_search(
         } else {
             let rel = rel_display(base, &entry);
             if let Some(g) = glob
-                && !glob_match(g, name) && !glob_match(g, &rel) {
-                    continue;
-                }
-            search_one_file(&entry, base, needle, case_sensitive, max_results, matches, more);
+                && !glob_match(g, name)
+                && !glob_match(g, &rel)
+            {
+                continue;
+            }
+            search_one_file(
+                &entry,
+                base,
+                needle,
+                case_sensitive,
+                max_results,
+                matches,
+                more,
+            );
         }
     }
 }
@@ -1480,7 +1566,8 @@ fn tool_run_command(
                     }
                     let _ = child.kill();
                     let _ = child.wait();
-                    killed_reason = Some(format!("[timed out after {}s]", timeout_secs.unwrap_or(0)));
+                    killed_reason =
+                        Some(format!("[timed out after {}s]", timeout_secs.unwrap_or(0)));
                     break;
                 }
                 std::thread::sleep(Duration::from_millis(25));
@@ -1564,7 +1651,10 @@ fn tool_web_search(args: &Value) -> ExecOutcome {
 }
 
 fn tool_web_fetch(args: &Value) -> Result<String, String> {
-    let url = args.get("url").and_then(Value::as_str).ok_or("missing url")?;
+    let url = args
+        .get("url")
+        .and_then(Value::as_str)
+        .ok_or("missing url")?;
     let query = args.get("query").and_then(Value::as_str);
     let offset = args
         .get("offset")
@@ -1578,7 +1668,6 @@ fn tool_web_fetch(args: &Value) -> Result<String, String> {
         .unwrap_or(4000);
     blackwall_search::web_fetch_window(url, query, offset, max_chars)
 }
-
 
 fn model3d_vars(args: &Value) -> std::collections::HashMap<String, blackwall_3d::dsl::Value> {
     let mut out = std::collections::HashMap::new();
@@ -1597,7 +1686,7 @@ fn model3d_vars(args: &Value) -> std::collections::HashMap<String, blackwall_3d:
 }
 
 fn tool_model3d(args: &Value, project_dir: &str, cancel: &AtomicBool) -> ExecOutcome {
-    use blackwall_3d::dsl::{eval_script, EvalOpts};
+    use blackwall_3d::dsl::{EvalOpts, eval_script};
     use blackwall_3d::render::RenderOpts;
     let action = args.get("action").and_then(Value::as_str).unwrap_or("spec");
     match action {
@@ -1616,11 +1705,21 @@ fn tool_model3d(args: &Value, project_dir: &str, cancel: &AtomicBool) -> ExecOut
         }
         "texture" => {
             let kind = args.get("kind").and_then(Value::as_str).unwrap_or("wood");
-            let out_dir_s = args.get("out").and_then(Value::as_str).unwrap_or("textures");
+            let out_dir_s = args
+                .get("out")
+                .and_then(Value::as_str)
+                .unwrap_or("textures");
             let out_dir = resolve_path(project_dir, out_dir_s);
             let size = args.get("size").and_then(Value::as_u64).unwrap_or(512) as u32;
             let seed = args.get("seed").and_then(Value::as_f64).unwrap_or(1.0);
-            match blackwall_3d::texture::bake_texture(kind, &out_dir, kind, size, [0.62, 0.47, 0.32], seed) {
+            match blackwall_3d::texture::bake_texture(
+                kind,
+                &out_dir,
+                kind,
+                size,
+                [0.62, 0.47, 0.32],
+                seed,
+            ) {
                 Ok(set) => ExecOutcome::ok(format!(
                     "baked {kind} texture set:\ncolor={}\nnormal={}\nrough={}",
                     rel_display(Path::new(project_dir), &set.color),
@@ -1641,16 +1740,16 @@ fn tool_model3d(args: &Value, project_dir: &str, cancel: &AtomicBool) -> ExecOut
                             match fs::read_to_string(&full) {
                                 Ok(t) => (t, Some(full)),
                                 Err(e) => {
-                                    return ExecOutcome::err(format!("model3d eval: read {pth}: {e}"))
+                                    return ExecOutcome::err(format!(
+                                        "model3d eval: read {pth}: {e}"
+                                    ));
                                 }
                             }
                         }
-                        None => {
-                            return ExecOutcome::err(
-                                "model3d eval: needs source or path (call action=spec first if unsure)"
-                                    .into(),
-                            )
-                        }
+                        None => return ExecOutcome::err(
+                            "model3d eval: needs source or path (call action=spec first if unsure)"
+                                .into(),
+                        ),
                     },
                 };
             let base_dir: PathBuf = script_path
@@ -1660,13 +1759,22 @@ fn tool_model3d(args: &Value, project_dir: &str, cancel: &AtomicBool) -> ExecOut
             let vars = model3d_vars(args);
             let frames_req = args.get("frames").and_then(Value::as_u64).unwrap_or(0) as usize;
             let fps = args.get("fps").and_then(Value::as_u64).unwrap_or(24) as f64;
-            let preview = args.get("preview").and_then(Value::as_bool).unwrap_or(false);
-            let out_arg = args.get("out").and_then(Value::as_str).map(|s| s.to_string());
+            let preview = args
+                .get("preview")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let out_arg = args
+                .get("out")
+                .and_then(Value::as_str)
+                .map(|s| s.to_string());
             let render_arg = args.get("render").cloned();
             let last_only = args.get("last").and_then(Value::as_bool).unwrap_or(false);
 
             // helper to eval for a given frame context
-            let eval_one = |t: f64, frame: i64, frames: i64| -> Result<blackwall_3d::dsl::EvalResult, String> {
+            let eval_one = |t: f64,
+                            frame: i64,
+                            frames: i64|
+             -> Result<blackwall_3d::dsl::EvalResult, String> {
                 let mut opts = EvalOpts {
                     vars: vars.clone(),
                     t,
@@ -1690,7 +1798,11 @@ fn tool_model3d(args: &Value, project_dir: &str, cancel: &AtomicBool) -> ExecOut
             } else {
                 first.render_frames.max(1) as usize
             };
-            let fps_eff = if args.get("fps").is_some() { fps } else { first.render_fps };
+            let fps_eff = if args.get("fps").is_some() {
+                fps
+            } else {
+                first.render_fps
+            };
             let base = base_dir.clone();
 
             let mut lines: Vec<String> = Vec::new();
@@ -1897,7 +2009,7 @@ fn tool_model3d(args: &Value, project_dir: &str, cancel: &AtomicBool) -> ExecOut
             outcome
         }
         "batch" => {
-            use blackwall_3d::dsl::{eval_script, EvalOpts};
+            use blackwall_3d::dsl::{EvalOpts, eval_script};
             let Some(scripts) = args.get("scripts").and_then(Value::as_object) else {
                 return ExecOutcome::err("model3d batch: missing scripts {name: source}".into());
             };
@@ -1968,7 +2080,8 @@ fn tool_model3d(args: &Value, project_dir: &str, cancel: &AtomicBool) -> ExecOut
                                 _ => blackwall_3d::export::export_glb(&r.scene, &out_path),
                             };
                             let report = blackwall_3d::check_report(&r.scene);
-                            let first_line = report.lines().next().unwrap_or("").trim_start_matches("- ");
+                            let first_line =
+                                report.lines().next().unwrap_or("").trim_start_matches("- ");
                             match res {
                                 Ok(n) => lines.push(format!(
                                     "{label}: ok {first_line} -> {} ({n} bytes)",
@@ -2018,7 +2131,10 @@ mod tests {
             &cancel,
             &mut ToolSession::new(),
         );
-        assert!(spec.contains("box(") && spec.contains("bevel"), "spec: {spec}");
+        assert!(
+            spec.contains("box(") && spec.contains("bevel"),
+            "spec: {spec}"
+        );
         let src = "plate = box(4.0, 2.0, 0.4, z0=0) | cut(cyl(0.5, 0.6, segs=32, at=(0,0,0.2))) | mat(\"steel\")\ncamera((3,-4,2.5),(0,0,0),fov=38)\nlight(\"area\", at=(-3,-4,5), look=(0,0,0), power=800, size=3)\nrender(size=(480,360), spp=8)\n";
         let out = exec_builtin(
             "model3d",
@@ -2028,7 +2144,10 @@ mod tests {
             &mut ToolSession::new(),
         );
         assert!(out.contains("plate:"), "eval: {out}");
-        assert!(out.contains("WT=ok") || out.contains("WT=near"), "eval checks: {out}");
+        assert!(
+            out.contains("WT=ok") || out.contains("WT=near"),
+            "eval checks: {out}"
+        );
         assert!(dir.join("plate.glb").is_file(), "glb written");
         assert!(dir.join("plate.png").is_file(), "png written");
         assert!(dir.join("plate.pipe").is_file(), "script persisted");
@@ -2056,13 +2175,25 @@ mod tests {
         let cancel = AtomicBool::new(false);
         let mut session = ToolSession::new();
 
-        let first = exec_builtin("read_file", &json!({"path": "big.txt"}), &pdir, &cancel, &mut session);
+        let first = exec_builtin(
+            "read_file",
+            &json!({"path": "big.txt"}),
+            &pdir,
+            &cancel,
+            &mut session,
+        );
         assert!(first.starts_with("1| line-1\n"));
         assert!(first.contains("250| line-250"));
         assert!(first.contains("lines 1-250 of 300"));
 
         // Repeated reads are never replaced by a duplicate-call stub.
-        let again = exec_builtin("read_file", &json!({"path": "./big.txt"}), &pdir, &cancel, &mut session);
+        let again = exec_builtin(
+            "read_file",
+            &json!({"path": "./big.txt"}),
+            &pdir,
+            &cancel,
+            &mut session,
+        );
         assert!(again.starts_with("1| line-1\n"));
         assert!(again.contains("250| line-250"));
 
@@ -2086,7 +2217,13 @@ mod tests {
         );
         assert!(edited.contains("edited big.txt"));
 
-        let reread = exec_builtin("read_file", &json!({"path": "big.txt"}), &pdir, &cancel, &mut session);
+        let reread = exec_builtin(
+            "read_file",
+            &json!({"path": "big.txt"}),
+            &pdir,
+            &cancel,
+            &mut session,
+        );
         assert!(reread.starts_with("1| LINE-ONE"));
 
         let _ = fs::remove_dir_all(dir);
@@ -2142,7 +2279,11 @@ mod tests {
         let dir = make_temp_dir("find");
         fs::create_dir_all(dir.join("src")).unwrap();
         fs::create_dir_all(dir.join("target")).unwrap();
-        fs::write(dir.join("src").join("app.rs"), "fn main() { println!(\"HelloNeedle\"); }\n").unwrap();
+        fs::write(
+            dir.join("src").join("app.rs"),
+            "fn main() { println!(\"HelloNeedle\"); }\n",
+        )
+        .unwrap();
         fs::write(dir.join("src").join("bin.dat"), b"\x00\x01HelloNeedle").unwrap();
         fs::write(dir.join("target").join("junk.rs"), "HelloNeedle").unwrap();
 
@@ -2150,7 +2291,13 @@ mod tests {
         let cancel = AtomicBool::new(false);
         let mut session = ToolSession::new();
 
-        let found = exec_builtin("find_files", &json!({"pattern": "*.rs"}), &pdir, &cancel, &mut session);
+        let found = exec_builtin(
+            "find_files",
+            &json!({"pattern": "*.rs"}),
+            &pdir,
+            &cancel,
+            &mut session,
+        );
         assert_eq!(found, "src/app.rs");
 
         let hits = exec_builtin(
@@ -2185,7 +2332,13 @@ mod tests {
         #[cfg(not(windows))]
         let fail_cmd = "echo boom; exit 7";
 
-        let res = exec_builtin("run_command", &json!({"command": fail_cmd}), &pdir, &cancel, &mut session);
+        let res = exec_builtin(
+            "run_command",
+            &json!({"command": fail_cmd}),
+            &pdir,
+            &cancel,
+            &mut session,
+        );
         assert!(res.starts_with("exit_code: 7\n"), "got: {res}");
         assert!(res.contains("boom"));
 
@@ -2220,7 +2373,10 @@ mod tests {
                 && full.lines().any(|l| l == "line-2000"),
             "command output was truncated"
         );
-        assert!(!full.contains("omitted") && !full.contains("capped"), "command output was truncated");
+        assert!(
+            !full.contains("omitted") && !full.contains("capped"),
+            "command output was truncated"
+        );
 
         let _ = fs::remove_dir_all(dir);
     }
@@ -2281,12 +2437,37 @@ mod tests {
         let cancel = AtomicBool::new(false);
         let mut session = ToolSession::new();
         let cmd = "$s = 'Z' * 60000; Write-Output ('HEAD-' + $s + '-TAIL')";
-        let res = exec_builtin("run_command", &json!({"command": cmd}), &pdir, &cancel, &mut session);
-        assert!(res.starts_with("exit_code: 0"), "{}", &res[..res.len().min(200)]);
-        assert!(res.contains("HEAD-"), "head missing from result of {} bytes", res.len());
-        assert!(res.contains("-TAIL"), "tail missing from result of {} bytes", res.len());
-        assert!(res.len() > 60_000, "large output was truncated to {} bytes", res.len());
-        assert!(!res.contains("output trimmed"), "output must not be truncated or spilled");
+        let res = exec_builtin(
+            "run_command",
+            &json!({"command": cmd}),
+            &pdir,
+            &cancel,
+            &mut session,
+        );
+        assert!(
+            res.starts_with("exit_code: 0"),
+            "{}",
+            &res[..res.len().min(200)]
+        );
+        assert!(
+            res.contains("HEAD-"),
+            "head missing from result of {} bytes",
+            res.len()
+        );
+        assert!(
+            res.contains("-TAIL"),
+            "tail missing from result of {} bytes",
+            res.len()
+        );
+        assert!(
+            res.len() > 60_000,
+            "large output was truncated to {} bytes",
+            res.len()
+        );
+        assert!(
+            !res.contains("output trimmed"),
+            "output must not be truncated or spilled"
+        );
         let _ = fs::remove_dir_all(dir);
     }
 
@@ -2302,11 +2483,21 @@ mod tests {
         // as soon as the direct PowerShell exits instead of blocking on EOF.
         let cmd = r#"cmd /c "start /b powershell -NoProfile -Command Start-Sleep -Seconds 6"; Write-Output started"#;
         let started = Instant::now();
-        let res = exec_builtin("run_command", &json!({"command": cmd}), &pdir, &cancel, &mut session);
+        let res = exec_builtin(
+            "run_command",
+            &json!({"command": cmd}),
+            &pdir,
+            &cancel,
+            &mut session,
+        );
         let elapsed = started.elapsed();
         assert!(res.starts_with("exit_code: 0"), "{res}");
         assert!(res.contains("started"), "{res}");
-        assert!(elapsed < Duration::from_secs(3), "run_command waited {:?} for a detached process", elapsed);
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "run_command waited {:?} for a detached process",
+            elapsed
+        );
         let _ = fs::remove_dir_all(dir);
     }
 
@@ -2377,8 +2568,14 @@ mod tests {
         if !grandchild_gone {
             kill_process_tree(grandchild_pid);
         }
-        assert!(launcher_exited, "terminating the job should stop the direct PowerShell process");
-        assert!(grandchild_gone, "terminating the job should stop a detached grandchild");
+        assert!(
+            launcher_exited,
+            "terminating the job should stop the direct PowerShell process"
+        );
+        assert!(
+            grandchild_gone,
+            "terminating the job should stop a detached grandchild"
+        );
         let _ = fs::remove_dir_all(dir);
     }
 
@@ -2414,6 +2611,9 @@ mod tests {
             let _ = child.kill();
             let _ = child.wait();
         }
-        assert!(exited, "taskkill /PID <pid> /T /F did not terminate the spawned process");
+        assert!(
+            exited,
+            "taskkill /PID <pid> /T /F did not terminate the spawned process"
+        );
     }
 }

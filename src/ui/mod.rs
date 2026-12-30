@@ -5,7 +5,7 @@ use crate::config::{AppConfig, ModelModalities, ModelSpec, ProviderConfig};
 use crate::harness::{self, RunRequest, StreamEvent};
 use crate::lifecycle;
 use crate::media;
-use crate::store::{CHAT_PROJECT_ID, SidebarTab, Store, StoredMessage};
+use crate::store::{CHAT_PROJECT_ID, ChatAttachment, SidebarTab, Store, StoredMessage};
 use dream::ui::app::{AppContext, UiApp};
 use dream::ui::font::FontId;
 use dream::ui::icons::Icon;
@@ -63,6 +63,192 @@ type ProjectSnap = (
 );
 /// One row in the settings model list: (index, label, origin brand, enabled).
 type ModelRow = (usize, String, Option<ModelBrand>, bool);
+
+/// How an inline chat attachment is presented in a conversation message.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InlineKind {
+    /// Still image or animated GIF, shown full-aspect and click-to-preview.
+    Image,
+    /// Video card with a play affordance that opens the media preview.
+    Video,
+    /// Audio/text/document card with a type tile and filename.
+    File,
+}
+
+fn inline_kind(path: &str) -> InlineKind {
+    match media::classify(std::path::Path::new(path)) {
+        media::MediaKind::Image | media::MediaKind::Gif => InlineKind::Image,
+        media::MediaKind::Video => InlineKind::Video,
+        _ => InlineKind::File,
+    }
+}
+
+fn inline_file_name(path: &str) -> String {
+    std::path::Path::new(path)
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.to_string())
+}
+
+fn format_inline_file_size(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = KB * 1024.0;
+    const GB: f64 = MB * 1024.0;
+    let b = bytes as f64;
+    if b < KB {
+        format!("{bytes} B")
+    } else if b < MB {
+        format!("{:.0} KB", b / KB)
+    } else if b < GB {
+        format!("{:.1} MB", b / MB)
+    } else {
+        format!("{:.1} GB", b / GB)
+    }
+}
+
+/// Fit an image into the inline media box while preserving aspect ratio.
+fn inline_image_fit(iw: u32, ih: u32, max_w: f32, max_h: f32) -> (f32, f32) {
+    let iw = iw.max(1) as f32;
+    let ih = ih.max(1) as f32;
+    let scale = (max_w / iw).min(max_h / ih).min(1.0);
+    // Keep ultra-wide or ultra-tall images legible: clamp the short edge to a
+    // sensible minimum while never exceeding the box.
+    let min_edge = 28.0f32;
+    let w = (iw * scale).max(min_edge.min(max_w)).min(max_w);
+    let h = (ih * scale).max(min_edge.min(max_h)).min(max_h);
+    (w.round().max(1.0), h.round().max(1.0))
+}
+
+/// Short uppercase type mark shown in a file card's tile (`PDF`, `MD`, `MP3`).
+fn inline_file_tile_label(path: &str) -> String {
+    let p = std::path::Path::new(path);
+    if let Some(ext) = p.extension().and_then(|e| e.to_str()) {
+        let ext = ext.trim_matches('.').to_ascii_uppercase();
+        if !ext.is_empty() {
+            return ext.chars().take(4).collect();
+        }
+    }
+    match media::classify(p) {
+        media::MediaKind::Image | media::MediaKind::Gif => "IMG".into(),
+        media::MediaKind::Video => "VID".into(),
+        media::MediaKind::Audio => "AUD".into(),
+        media::MediaKind::Text => "TXT".into(),
+        media::MediaKind::Other => "FILE".into(),
+    }
+}
+
+/// Long-form type + size meta line for file/video cards.
+fn inline_meta_line(path: &str, bytes: Option<u64>) -> String {
+    let p = std::path::Path::new(path);
+    let kind = match media::classify(p) {
+        media::MediaKind::Video => "Video",
+        media::MediaKind::Audio => "Audio",
+        media::MediaKind::Image | media::MediaKind::Gif => "Image",
+        media::MediaKind::Text => "Text",
+        media::MediaKind::Other => "File",
+    };
+    let ext = p
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_uppercase())
+        .filter(|e| !e.is_empty());
+    match (ext, bytes) {
+        (Some(ext), Some(n)) => format!("{kind} · {ext} · {}", format_inline_file_size(n)),
+        (Some(ext), None) => format!("{kind} · {ext}"),
+        (None, Some(n)) => format!("{kind} · {}", format_inline_file_size(n)),
+        (None, None) => kind.to_string(),
+    }
+}
+
+/// Inline items shown for an assistant message: agent-shared attachments in
+/// order, followed by any legacy media directly attached to the assistant
+/// message (never user uploads, and never duplicated paths).
+fn assistant_inline_items(m: &StoredMessage) -> Vec<(String, Option<String>)> {
+    let mut items: Vec<(String, Option<String>)> = m
+        .chat_attachments
+        .iter()
+        .map(|a| {
+            let caption = a
+                .caption
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            (a.path.clone(), caption)
+        })
+        .collect();
+    for p in &m.attachments {
+        if matches!(inline_kind(p), InlineKind::Image | InlineKind::Video)
+            && !items.iter().any(|(existing, _)| existing == p)
+        {
+            items.push((p.clone(), None));
+        }
+    }
+    items
+}
+
+/// GPU textures and on-disk metadata for inline chat attachments. Decoding is
+/// lazy and cached per path: header-only image dimensions are probed once so
+/// off-screen images keep a stable layout, pixel decoding happens only when a
+/// card is actually near the viewport, and misses are sentinel-cached (`None`)
+/// so a missing or undecodable file is never retried every frame.
+#[derive(Default)]
+struct ChatMediaCache {
+    /// Header-probed intrinsic dimensions (no pixel decode); `None` = unknown.
+    sizes: HashMap<String, Option<(u32, u32)>>,
+    /// Decoded textures keyed by path; outer `None` = never attempted, inner
+    /// `None` = failed decode (sentinel).
+    textures: HashMap<String, Option<(Arc<dream::texture::GpuTexture>, u32, u32)>>,
+    /// Cached `(exists, byte_len)` metadata; `None` = missing/unreadable file.
+    files: HashMap<String, Option<u64>>,
+}
+
+impl ChatMediaCache {
+    fn intrinsic_size(&mut self, path: &str) -> Option<(u32, u32)> {
+        if let Some(cached) = self.sizes.get(path) {
+            return *cached;
+        }
+        let probed = icons::probe_image_size(path);
+        self.sizes.insert(path.to_string(), probed);
+        probed
+    }
+
+    fn file_size(&mut self, path: &str) -> Option<u64> {
+        if let Some(cached) = self.files.get(path) {
+            return *cached;
+        }
+        let meta = std::fs::metadata(path)
+            .ok()
+            .filter(|m| m.is_file())
+            .map(|m| m.len());
+        self.files.insert(path.to_string(), meta);
+        meta
+    }
+
+    fn texture(
+        &mut self,
+        ctx: &Arc<dream::gfx::GpuContext>,
+        path: &str,
+    ) -> Option<(Arc<dream::texture::GpuTexture>, u32, u32)> {
+        if !self.textures.contains_key(path) {
+            let loaded = icons::load_preview_tex(ctx, path);
+            // A successful decode is also the authoritative intrinsic size
+            // for encodings the header probe doesn't understand.
+            if let Some((_, w, h)) = loaded.as_ref() {
+                self.sizes.insert(path.to_string(), Some((*w, *h)));
+            }
+            self.textures.insert(path.to_string(), loaded);
+        }
+        self.textures.get(path).and_then(|t| t.clone())
+    }
+}
+
+/// Open a file with the OS default handler (used by non-media file cards).
+fn open_inline_file_externally(path: &str) {
+    // Route through the same validated launcher as the `computer` tool so
+    // file-card clicks cannot pass shell metacharacters to cmd.exe.
+    let _ = crate::desktop::open_target(path);
+}
 
 #[derive(Default)]
 struct SharedStream {
@@ -253,20 +439,10 @@ fn resolve_thread_selection(
     let default_provider = config
         .default_provider
         .as_deref()
-        .and_then(|name| {
-            config
-                .providers
-                .iter()
-                .position(|p| p.display_name == name)
-        })
+        .and_then(|name| config.providers.iter().position(|p| p.display_name == name))
         .unwrap_or(0);
     let provider_idx = provider_name
-        .and_then(|name| {
-            config
-                .providers
-                .iter()
-                .position(|p| p.display_name == name)
-        })
+        .and_then(|name| config.providers.iter().position(|p| p.display_name == name))
         .unwrap_or(default_provider);
     let Some(provider) = config.providers.get(provider_idx) else {
         return (0, 0, 0);
@@ -448,6 +624,8 @@ pub struct BlackwallApp {
     attachments: Vec<String>,
     att_thumbs: HashMap<String, Option<Arc<dream::texture::GpuTexture>>>,
     att_strip_h: f32,
+    /// Lazy decoded textures/metadata for inline chat attachment cards.
+    chat_media: ChatMediaCache,
     preview_media: Option<String>,
     preview_media_ghost: Option<String>,
     preview_media_t: f32,
@@ -504,6 +682,7 @@ impl BlackwallApp {
             .projects
             .iter()
             .flat_map(|p| p.threads.iter().map(|t| t.id.clone()))
+            .chain(store.chats.iter().map(|t| t.id.clone()))
             .collect();
         media::prune_orphans(&live_thread_ids);
         let mut selected_provider = 0usize;
@@ -604,6 +783,7 @@ impl BlackwallApp {
             attachments: Vec::new(),
             att_thumbs: HashMap::new(),
             att_strip_h: 0.0,
+            chat_media: ChatMediaCache::default(),
             preview_media: None,
             preview_media_ghost: None,
             preview_media_t: 0.0,
@@ -782,9 +962,7 @@ impl BlackwallApp {
     /// Write the current provider/model/reasoning selectors onto the active
     /// thread. This is what makes changing a model affect only one thread.
     fn persist_thread_selection(&mut self) {
-        let provider_name = self
-            .current_provider()
-            .map(|p| p.display_name.clone());
+        let provider_name = self.current_provider().map(|p| p.display_name.clone());
         let model_id = self.current_model().map(|m| m.id.clone());
         let reasoning_level = self.current_reasoning_label();
         if let Some(t) = self.store.active_thread_mut()
@@ -904,6 +1082,51 @@ impl BlackwallApp {
                     }
                     turn.reasoning_reset_after_tool = true;
                 }
+                StreamEvent::ChatAttachment { path, caption } => {
+                    // Attachments belong to the originating thread's current
+                    // assistant turn, even while the user is viewing another
+                    // thread. They may arrive before any content text.
+                    let mut attached_idx: Option<usize> = None;
+                    if let Some(t) = self.store.thread_mut(&pid, &tid) {
+                        let mi = match t.messages.iter().rposition(|m| m.role == "assistant") {
+                            Some(i) => i,
+                            None => {
+                                t.messages.push(StoredMessage {
+                                    role: "assistant".into(),
+                                    content: String::new(),
+                                    reasoning: String::new(),
+                                    attachments: Vec::new(),
+                                    tool_events: Vec::new(),
+                                    chat_attachments: Vec::new(),
+                                });
+                                t.messages.len() - 1
+                            }
+                        };
+                        if let Some(assistant) = t.messages.get_mut(mi) {
+                            assistant
+                                .chat_attachments
+                                .push(ChatAttachment { path, caption });
+                        }
+                        attached_idx = Some(mi);
+                    }
+                    if let Some(mi) = attached_idx {
+                        let ai = self
+                            .store
+                            .thread_mut(&pid, &tid)
+                            .and_then(|t| t.messages.get(mi))
+                            .map(|m| m.chat_attachments.len().saturating_sub(1))
+                            .unwrap_or(0);
+                        self.msg_appear.insert(format!("{tid}:{mi}:att:{ai}"), now);
+                    }
+                    // Commit any buffered content now so the attachment and the
+                    // text it accompanies land in the same frame, and keep an
+                    // active chat pinned to the newly grown bottom.
+                    turn.force_flush = true;
+                    if is_active {
+                        self.chat_follow_bottom = true;
+                    }
+                    dirty = true;
+                }
                 StreamEvent::ContextCompacted {
                     summary,
                     covered_history,
@@ -992,6 +1215,7 @@ impl BlackwallApp {
                             reasoning: String::new(),
                             attachments: Vec::new(),
                             tool_events: Vec::new(),
+                            chat_attachments: Vec::new(),
                         });
                     }
                     let asst_idx = t.messages.len().saturating_sub(1);
@@ -1048,6 +1272,7 @@ impl BlackwallApp {
                     reasoning: String::new(),
                     attachments: Vec::new(),
                     tool_events: Vec::new(),
+                    chat_attachments: Vec::new(),
                 });
                 dirty = true;
             }
@@ -1789,6 +2014,7 @@ impl BlackwallApp {
                 reasoning: String::new(),
                 attachments: attached,
                 tool_events: Vec::new(),
+                chat_attachments: Vec::new(),
             });
             t.messages.push(StoredMessage {
                 role: "assistant".into(),
@@ -1796,6 +2022,7 @@ impl BlackwallApp {
                 reasoning: String::new(),
                 attachments: Vec::new(),
                 tool_events: Vec::new(),
+                chat_attachments: Vec::new(),
             });
         }
         let active_pid = self.store.active_scope_id().unwrap_or_default().to_string();
@@ -1894,6 +2121,11 @@ impl BlackwallApp {
         let waker = cx.waker();
         let skills_dirs = self.config.skills_dirs.clone();
         let mcp_manager = Arc::clone(&self.mcp_manager);
+        let mode = if self.store.is_chat_mode() {
+            SidebarTab::Chat
+        } else {
+            SidebarTab::Work
+        };
 
         std::thread::spawn(move || {
             let finished = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -1902,6 +2134,7 @@ impl BlackwallApp {
                         thread_id,
                         provider,
                         model_id,
+                        mode,
                         modalities,
                         reasoning_level,
                         project_dir,
@@ -2018,6 +2251,7 @@ impl BlackwallApp {
             reasoning: String::new(),
             attachments: Vec::new(),
             tool_events: Vec::new(),
+            chat_attachments: Vec::new(),
         });
         let Some(provider) = provider_name
             .as_deref()
@@ -2240,12 +2474,7 @@ impl BlackwallApp {
                 let icon = Rect::new(rect.x + 12.0, rect.y, 22.0, rect.h);
                 match model {
                     crate::builtin::BuiltinModel::Nemotron => {
-                        b.draw(
-                            dl,
-                            ModelBrand::Nvidia,
-                            icon,
-                            with_alpha(FG_TEXT, o),
-                        );
+                        b.draw(dl, ModelBrand::Nvidia, icon, with_alpha(FG_TEXT, o));
                     }
                     crate::builtin::BuiltinModel::PackOfPups => {
                         b.draw_ui(dl, &b.blackwall, icon, 20.0, with_alpha(FG_TEXT, o));
@@ -2268,10 +2497,9 @@ impl BlackwallApp {
             },
         );
         let (caption, caption_err) = match &status {
-            crate::builtin::BuiltinStatus::Error(err) => (
-                err.chars().take(96).collect::<String>(),
-                true,
-            ),
+            crate::builtin::BuiltinStatus::Error(err) => {
+                (err.chars().take(96).collect::<String>(), true)
+            }
             crate::builtin::BuiltinStatus::Downloading {
                 done_bytes,
                 total_bytes,
@@ -2291,9 +2519,7 @@ impl BlackwallApp {
             crate::builtin::BuiltinStatus::Running => {
                 (format!("Running · {ctx_k}K context"), false)
             }
-            crate::builtin::BuiltinStatus::Ready => {
-                (format!("Ready · {ctx_k}K context"), false)
-            }
+            crate::builtin::BuiltinStatus::Ready => (format!("Ready · {ctx_k}K context"), false),
             crate::builtin::BuiltinStatus::NotInstalled => (
                 format!(
                     "Not downloaded · up to {ctx_k}K context{}",
@@ -2314,7 +2540,11 @@ impl BlackwallApp {
                     Text::new(&caption)
                         .role(TypeRole::Caption)
                         .color(with_alpha(
-                            if caption_err { COLOR_ERR_TEXT } else { FG_MUTED },
+                            if caption_err {
+                                COLOR_ERR_TEXT
+                            } else {
+                                FG_MUTED
+                            },
                             o,
                         )),
                 );
@@ -2381,8 +2611,12 @@ impl BlackwallApp {
                 if hit.hovered {
                     *pointer_cursor = true;
                 }
-                let cancel_hov =
-                    self.anim_hover(&format!("builtin_cancel_{}", model.id()), hit.hovered, dt, animating);
+                let cancel_hov = self.anim_hover(
+                    &format!("builtin_cancel_{}", model.id()),
+                    hit.hovered,
+                    dt,
+                    animating,
+                );
                 ui.icon_fit(
                     cancel_r,
                     Icon::Close,
@@ -2468,8 +2702,12 @@ impl BlackwallApp {
             if hit.hovered {
                 *pointer_cursor = true;
             }
-            let hov =
-                self.anim_hover(&format!("builtin_del_{}", model.id()), hit.hovered, dt, animating);
+            let hov = self.anim_hover(
+                &format!("builtin_del_{}", model.id()),
+                hit.hovered,
+                dt,
+                animating,
+            );
             if let Some(b) = self.brands.as_ref() {
                 b.draw_ui(
                     ui.draw_list_mut(),
@@ -2490,6 +2728,597 @@ impl BlackwallApp {
         }
         changed
     }
+    /// Render one inline attachment card for an assistant or user message and
+    /// return the height it consumes in the conversation layout. `anchor_x` is
+    /// the left edge for left-aligned cards and the right edge for right-aligned
+    /// cards. Hover/click states are resolved against the card itself; the
+    /// caller's clip stack clips partial visibility.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_inline_attachment(
+        &mut self,
+        ui: &mut Ui,
+        gpu_ctx: &Arc<dream::gfx::GpuContext>,
+        path: &str,
+        caption: Option<&str>,
+        anchor_x: f32,
+        y: f32,
+        max_w: f32,
+        max_h: f32,
+        align_right: bool,
+        alpha: f32,
+        hover_key: &str,
+        clip_top: f32,
+        clip_bottom: f32,
+        dt: f32,
+        animating: &mut bool,
+        pointer_cursor: &mut bool,
+    ) -> f32 {
+        match inline_kind(path) {
+            InlineKind::Image => {
+                if self.chat_media.file_size(path).is_none() {
+                    return self.draw_inline_unavailable_card(
+                        ui,
+                        &inline_file_name(path),
+                        InlineKind::Image,
+                        anchor_x,
+                        y,
+                        max_w,
+                        align_right,
+                        alpha,
+                        clip_top,
+                        clip_bottom,
+                    );
+                }
+                self.draw_inline_image(
+                    ui,
+                    gpu_ctx,
+                    path,
+                    caption,
+                    anchor_x,
+                    y,
+                    max_w,
+                    max_h,
+                    align_right,
+                    alpha,
+                    hover_key,
+                    clip_top,
+                    clip_bottom,
+                    dt,
+                    animating,
+                    pointer_cursor,
+                )
+            }
+            InlineKind::Video => {
+                if let Some(bytes) = self.chat_media.file_size(path) {
+                    self.draw_inline_video(
+                        ui,
+                        path,
+                        bytes,
+                        caption,
+                        anchor_x,
+                        y,
+                        max_w,
+                        align_right,
+                        alpha,
+                        hover_key,
+                        clip_top,
+                        clip_bottom,
+                        dt,
+                        animating,
+                        pointer_cursor,
+                    )
+                } else {
+                    self.draw_inline_unavailable_card(
+                        ui,
+                        &inline_file_name(path),
+                        InlineKind::Video,
+                        anchor_x,
+                        y,
+                        max_w,
+                        align_right,
+                        alpha,
+                        clip_top,
+                        clip_bottom,
+                    )
+                }
+            }
+            InlineKind::File => {
+                if let Some(bytes) = self.chat_media.file_size(path) {
+                    self.draw_inline_file(
+                        ui,
+                        path,
+                        bytes,
+                        caption,
+                        anchor_x,
+                        y,
+                        max_w,
+                        align_right,
+                        alpha,
+                        hover_key,
+                        clip_top,
+                        clip_bottom,
+                        dt,
+                        animating,
+                        pointer_cursor,
+                    )
+                } else {
+                    self.draw_inline_unavailable_card(
+                        ui,
+                        &inline_file_name(path),
+                        InlineKind::File,
+                        anchor_x,
+                        y,
+                        max_w,
+                        align_right,
+                        alpha,
+                        clip_top,
+                        clip_bottom,
+                    )
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_inline_image(
+        &mut self,
+        ui: &mut Ui,
+        gpu_ctx: &Arc<dream::gfx::GpuContext>,
+        path: &str,
+        caption: Option<&str>,
+        anchor_x: f32,
+        y: f32,
+        max_w: f32,
+        max_h: f32,
+        align_right: bool,
+        alpha: f32,
+        hover_key: &str,
+        clip_top: f32,
+        clip_bottom: f32,
+        dt: f32,
+        animating: &mut bool,
+        pointer_cursor: &mut bool,
+    ) -> f32 {
+        let alpha = alpha.clamp(0.0, 1.0);
+        let cap_opt = caption.map(str::trim).filter(|c| !c.is_empty());
+        let cap_st = ui.type_style(TypeRole::Caption);
+        let cap_w_for = |w: f32| w.max(180.0).min(max_w);
+        let measure_cap = |ui: &mut Ui, w: f32| -> f32 {
+            cap_opt
+                .map(|c| {
+                    ui.measure_wrapped(
+                        c,
+                        cap_st.font,
+                        cap_st.size,
+                        cap_w_for(w),
+                        cap_st.line_height,
+                    )
+                    .1
+                    .ceil()
+                })
+                .unwrap_or(0.0)
+        };
+        // Reserve the layout from cheap header dimensions first. Unknown
+        // formats use a 16:9 placeholder until they scroll into view.
+        let header_dims = self.chat_media.intrinsic_size(path);
+        let (est_w, est_h) = match header_dims {
+            Some((iw, ih)) => inline_image_fit(iw, ih, max_w, max_h),
+            None => {
+                let w = max_w.min(420.0);
+                (w, (w * 0.5625).min(max_h).round())
+            }
+        };
+        let est_cap_h = measure_cap(ui, est_w);
+        let est_total = est_h + cap_opt.map(|_| 6.0 + est_cap_h).unwrap_or(0.0);
+        // Off-screen: never decode pixels or probe beyond the cached header.
+        if y + est_total < clip_top || y > clip_bottom {
+            return est_total;
+        }
+        // Visible: decode once (cached, failures sentinel-cached as None).
+        let Some((tex, tw, th)) = self.chat_media.texture(gpu_ctx, path) else {
+            return self.draw_inline_unavailable_card(
+                ui,
+                &inline_file_name(path),
+                InlineKind::Image,
+                anchor_x,
+                y,
+                max_w,
+                align_right,
+                alpha,
+                clip_top,
+                clip_bottom,
+            );
+        };
+        let (card_w, card_h) = inline_image_fit(tw, th, max_w, max_h);
+        let card_x = (if align_right {
+            anchor_x - card_w
+        } else {
+            anchor_x
+        })
+        .round();
+        let card_y = y.round();
+        let img_r = Rect::new(card_x, card_y, card_w, card_h);
+        let cap_w = cap_w_for(card_w);
+        let cap_h = measure_cap(ui, card_w);
+        let total_h = card_h + cap_opt.map(|_| 6.0 + cap_h).unwrap_or(0.0);
+        let hit = hit_rect(ui, img_r);
+        let hov = self.anim_hover(hover_key, hit.hovered, dt, animating);
+        if hit.hovered && alpha > 0.02 {
+            *pointer_cursor = true;
+        }
+        let ring = lerp_color(
+            Color::rgba(58, 58, 58, 255),
+            Color::rgba(156, 156, 156, 255),
+            hov,
+        );
+        {
+            let dl = ui.draw_list_mut();
+            dl.image_rounded(
+                img_r,
+                &tex,
+                with_alpha(Color::rgba(255, 255, 255, 255), alpha),
+                12.0,
+            );
+            if hov > 0.004 {
+                // Gentle lift on hover: a hair of white over the rounded image
+                // plus a brightening hairline ring.
+                dl.round_rect(
+                    img_r,
+                    12.0,
+                    with_alpha(Color::rgba(255, 255, 255, 255), 0.055 * hov * alpha),
+                );
+            }
+            dl.round_ring(img_r, 12.0, 1.0, with_alpha(ring, alpha * 0.85));
+            if hov > 0.01 && alpha > 0.05 {
+                let badge = Rect::new(img_r.x + img_r.w - 32.0, img_r.y + 8.0, 24.0, 24.0);
+                dl.circle(
+                    (badge.x + 12.0, badge.y + 12.0),
+                    12.0,
+                    with_alpha(Color::rgba(14, 14, 14, 208), hov * alpha),
+                    28,
+                );
+            }
+        }
+        if hov > 0.01 && alpha > 0.05 {
+            ui.icon_fit(
+                Rect::new(img_r.x + img_r.w - 28.0, img_r.y + 12.0, 16.0, 16.0),
+                Icon::Maximize,
+                13,
+                with_alpha(FG_TEXT, hov * alpha),
+                IconFit::Grid,
+            );
+        }
+        if let Some(c) = cap_opt {
+            ui.label_wrapped(
+                Rect::new(card_x, img_r.y + card_h + 5.0, cap_w, cap_h + 1.0),
+                c,
+                cap_st.color(with_alpha(FG_DIM, alpha)).vcenter(false),
+            );
+        }
+        if hit.clicked && alpha > 0.02 {
+            self.preview_media = Some(path.to_string());
+            *animating = true;
+        }
+        total_h
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_inline_video(
+        &mut self,
+        ui: &mut Ui,
+        path: &str,
+        bytes: u64,
+        caption: Option<&str>,
+        anchor_x: f32,
+        y: f32,
+        max_w: f32,
+        align_right: bool,
+        alpha: f32,
+        hover_key: &str,
+        clip_top: f32,
+        clip_bottom: f32,
+        dt: f32,
+        animating: &mut bool,
+        pointer_cursor: &mut bool,
+    ) -> f32 {
+        let alpha = alpha.clamp(0.0, 1.0);
+        let card_w = max_w.min(380.0).max(180.0);
+        let card_h = 64.0;
+        let cap_opt = caption.map(str::trim).filter(|c| !c.is_empty());
+        let cap_st = ui.type_style(TypeRole::Caption);
+        let cap_w = card_w.max(180.0).min(max_w);
+        let cap_h = cap_opt
+            .map(|c| {
+                ui.measure_wrapped(c, cap_st.font, cap_st.size, cap_w, cap_st.line_height)
+                    .1
+                    .ceil()
+            })
+            .unwrap_or(0.0);
+        let total_h = card_h + cap_opt.map(|_| 6.0 + cap_h).unwrap_or(0.0);
+        let card_x = (if align_right {
+            anchor_x - card_w
+        } else {
+            anchor_x
+        })
+        .round();
+        let card_y = y.round();
+        let card_r = Rect::new(card_x, card_y, card_w, card_h);
+        if card_y + total_h < clip_top || card_y > clip_bottom {
+            return total_h;
+        }
+        let hit = hit_rect(ui, card_r);
+        let hov = self.anim_hover(hover_key, hit.hovered, dt, animating);
+        if hit.hovered {
+            *pointer_cursor = true;
+        }
+        let fill = lerp_color(
+            Color::rgba(24, 24, 24, 255),
+            Color::rgba(33, 33, 33, 255),
+            hov,
+        );
+        let ring = lerp_color(BORDER_SUBTLE, Color::rgba(88, 88, 88, 255), hov);
+        let disc = lerp_color(Color::rgba(224, 224, 224, 255), ACCENT_WHITE, hov);
+        {
+            let dl = ui.draw_list_mut();
+            dl.shadow(
+                card_r,
+                12.0,
+                (0.0, 2.0),
+                0.0,
+                12.0,
+                with_alpha(Color::rgba(0, 0, 0, 70), alpha),
+            );
+            dl.round_rect(card_r, 12.0, with_alpha(fill, alpha));
+            dl.round_ring(card_r, 12.0, 1.0, with_alpha(ring, alpha));
+            dl.circle(
+                (card_r.x + 28.0, card_r.y + 32.0),
+                15.0,
+                with_alpha(disc, alpha),
+                32,
+            );
+        }
+        ui.icon_fit(
+            Rect::new(card_r.x + 20.0, card_r.y + 24.0, 16.0, 16.0),
+            Icon::Play,
+            12,
+            with_alpha(ACCENT_INK, alpha),
+            IconFit::Grid,
+        );
+        let text_x = card_r.x + 54.0;
+        let text_w = (card_r.w - 54.0 - 36.0).max(40.0);
+        let fname = inline_file_name(path);
+        let meta = inline_meta_line(path, Some(bytes));
+        ui.label_ellipsis(
+            Rect::new(text_x, card_r.y + 11.0, text_w, 20.0),
+            &fname,
+            ui.type_style(TypeRole::Body)
+                .color(with_alpha(FG_TEXT, alpha))
+                .vcenter(true),
+        );
+        ui.label_ellipsis(
+            Rect::new(text_x, card_r.y + 33.0, text_w, 16.0),
+            &meta,
+            ui.type_style(TypeRole::Caption)
+                .color(with_alpha(FG_MUTED, alpha))
+                .vcenter(true),
+        );
+        ui.icon_fit(
+            Rect::new(card_r.x + card_r.w - 28.0, card_r.y + 25.0, 14.0, 14.0),
+            Icon::Maximize,
+            12,
+            with_alpha(lerp_color(FG_MUTED, FG_TEXT, hov), alpha),
+            IconFit::Grid,
+        );
+        if let Some(c) = cap_opt {
+            ui.label_wrapped(
+                Rect::new(card_x, card_r.y + card_h + 5.0, cap_w, cap_h + 1.0),
+                c,
+                cap_st.color(with_alpha(FG_DIM, alpha)).vcenter(false),
+            );
+        }
+        if hit.clicked {
+            self.preview_media = Some(path.to_string());
+            *animating = true;
+        }
+        total_h
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_inline_file(
+        &mut self,
+        ui: &mut Ui,
+        path: &str,
+        bytes: u64,
+        caption: Option<&str>,
+        anchor_x: f32,
+        y: f32,
+        max_w: f32,
+        align_right: bool,
+        alpha: f32,
+        hover_key: &str,
+        clip_top: f32,
+        clip_bottom: f32,
+        dt: f32,
+        animating: &mut bool,
+        pointer_cursor: &mut bool,
+    ) -> f32 {
+        let alpha = alpha.clamp(0.0, 1.0);
+        let card_w = max_w.min(380.0).max(180.0);
+        let card_h = 58.0;
+        let cap_opt = caption.map(str::trim).filter(|c| !c.is_empty());
+        let cap_st = ui.type_style(TypeRole::Caption);
+        let cap_w = card_w.max(180.0).min(max_w);
+        let cap_h = cap_opt
+            .map(|c| {
+                ui.measure_wrapped(c, cap_st.font, cap_st.size, cap_w, cap_st.line_height)
+                    .1
+                    .ceil()
+            })
+            .unwrap_or(0.0);
+        let total_h = card_h + cap_opt.map(|_| 6.0 + cap_h).unwrap_or(0.0);
+        let card_x = (if align_right {
+            anchor_x - card_w
+        } else {
+            anchor_x
+        })
+        .round();
+        let card_y = y.round();
+        let card_r = Rect::new(card_x, card_y, card_w, card_h);
+        if card_y + total_h < clip_top || card_y > clip_bottom {
+            return total_h;
+        }
+        let hit = hit_rect(ui, card_r);
+        let hov = self.anim_hover(hover_key, hit.hovered, dt, animating);
+        if hit.hovered {
+            *pointer_cursor = true;
+        }
+        let fill = lerp_color(
+            Color::rgba(24, 24, 24, 255),
+            Color::rgba(33, 33, 33, 255),
+            hov,
+        );
+        let ring = lerp_color(BORDER_SUBTLE, Color::rgba(88, 88, 88, 255), hov);
+        let tile_r = Rect::new(card_r.x + 12.0, card_r.y + 11.0, 36.0, 36.0);
+        let tile_fill = lerp_color(
+            Color::rgba(34, 34, 34, 255),
+            Color::rgba(46, 46, 46, 255),
+            hov,
+        );
+        {
+            let dl = ui.draw_list_mut();
+            dl.shadow(
+                card_r,
+                12.0,
+                (0.0, 2.0),
+                0.0,
+                12.0,
+                with_alpha(Color::rgba(0, 0, 0, 70), alpha),
+            );
+            dl.round_rect(card_r, 12.0, with_alpha(fill, alpha));
+            dl.round_ring(card_r, 12.0, 1.0, with_alpha(ring, alpha));
+            dl.round_rect(tile_r, 9.0, with_alpha(tile_fill, alpha));
+            dl.round_ring(
+                tile_r,
+                9.0,
+                1.0,
+                with_alpha(Color::rgba(48, 48, 48, 255), alpha),
+            );
+        }
+        let tile_label = inline_file_tile_label(path);
+        let tile_st = cap_st
+            .size(10.5)
+            .color(with_alpha(lerp_color(FG_DIM, FG_TEXT, hov), alpha))
+            .align(dream::ui::font::Align::Center)
+            .vcenter(true);
+        ui.label(tile_r, &tile_label, tile_st);
+        let text_x = card_r.x + 58.0;
+        let text_w = (card_r.w - 58.0 - 36.0).max(40.0);
+        let fname = inline_file_name(path);
+        let meta = inline_meta_line(path, Some(bytes));
+        ui.label_ellipsis(
+            Rect::new(text_x, card_r.y + 10.0, text_w, 20.0),
+            &fname,
+            ui.type_style(TypeRole::Body)
+                .color(with_alpha(FG_TEXT, alpha))
+                .vcenter(true),
+        );
+        ui.label_ellipsis(
+            Rect::new(text_x, card_r.y + 31.0, text_w, 16.0),
+            &meta,
+            ui.type_style(TypeRole::Caption)
+                .color(with_alpha(FG_MUTED, alpha))
+                .vcenter(true),
+        );
+        ui.icon_fit(
+            Rect::new(card_r.x + card_r.w - 28.0, card_r.y + 22.0, 14.0, 14.0),
+            Icon::ExternalLink,
+            12,
+            with_alpha(lerp_color(FG_MUTED, FG_TEXT, hov), alpha),
+            IconFit::Grid,
+        );
+        if let Some(c) = cap_opt {
+            ui.label_wrapped(
+                Rect::new(card_x, card_r.y + card_h + 5.0, cap_w, cap_h + 1.0),
+                c,
+                cap_st.color(with_alpha(FG_DIM, alpha)).vcenter(false),
+            );
+        }
+        if hit.clicked {
+            open_inline_file_externally(path);
+        }
+        total_h
+    }
+
+    /// Compact placeholder for a missing/unreadable attachment file.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_inline_unavailable_card(
+        &mut self,
+        ui: &mut Ui,
+        fname: &str,
+        kind: InlineKind,
+        anchor_x: f32,
+        y: f32,
+        max_w: f32,
+        align_right: bool,
+        alpha: f32,
+        clip_top: f32,
+        clip_bottom: f32,
+    ) -> f32 {
+        let alpha = alpha.clamp(0.0, 1.0);
+        let card_w = max_w.min(360.0).max(180.0);
+        let card_h = 54.0;
+        let card_x = (if align_right {
+            anchor_x - card_w
+        } else {
+            anchor_x
+        })
+        .round();
+        let card_y = y.round();
+        let card_r = Rect::new(card_x, card_y, card_w, card_h);
+        if card_y + card_h < clip_top || card_y > clip_bottom {
+            return card_h;
+        }
+        let tile_r = Rect::new(card_r.x + 11.0, card_r.y + 11.0, 32.0, 32.0);
+        {
+            let dl = ui.draw_list_mut();
+            dl.round_rect(
+                card_r,
+                11.0,
+                with_alpha(Color::rgba(21, 21, 21, 255), alpha),
+            );
+            dl.round_ring(
+                card_r,
+                11.0,
+                1.0,
+                with_alpha(Color::rgba(38, 38, 38, 255), alpha),
+            );
+            dl.round_rect(tile_r, 8.0, with_alpha(Color::rgba(29, 29, 29, 255), alpha));
+        }
+        let icon = match kind {
+            InlineKind::Image => Icon::Image,
+            InlineKind::Video => Icon::Play,
+            InlineKind::File => Icon::Folder,
+        };
+        ui.icon_fit(tile_r, icon, 14, with_alpha(FG_MUTED, alpha), IconFit::Grid);
+        let text_x = card_r.x + 51.0;
+        let text_w = (card_r.w - 51.0 - 12.0).max(40.0);
+        ui.label_ellipsis(
+            Rect::new(text_x, card_r.y + 9.0, text_w, 20.0),
+            fname,
+            ui.type_style(TypeRole::Body)
+                .color(with_alpha(FG_DIM, alpha))
+                .vcenter(true),
+        );
+        ui.label(
+            Rect::new(text_x, card_r.y + 29.0, text_w, 16.0),
+            "Unavailable",
+            ui.type_style(TypeRole::Caption)
+                .color(with_alpha(FG_MUTED, alpha))
+                .vcenter(true),
+        );
+        card_h
+    }
+
     /// Save settings while preserving any MCP servers the agent added or
     /// changed live in the background registry.
     fn save_config(&mut self) {
@@ -2888,11 +3717,7 @@ impl UiApp for BlackwallApp {
             ui.draw_list_mut().push_clip(sb_rect);
 
             // ---------- 2a. Work / Chat segmented selector ----------
-            let tab_target = if self.store.is_chat_mode() {
-                1.0
-            } else {
-                0.0
-            };
+            let tab_target = if self.store.is_chat_mode() { 1.0 } else { 0.0 };
             let tab_diff = tab_target - self.sidebar_tab_t;
             if tab_diff.abs() > 0.002 {
                 self.sidebar_tab_t += tab_diff * (1.0 - (-dt * 16.0).exp());
@@ -2903,18 +3728,21 @@ impl UiApp for BlackwallApp {
             let pill_h = 30.0;
             let pill_rect = Rect::new(slide_x + pad_x, cur_y, inner_w, pill_h);
             let tab_w = (inner_w - 4.0) * 0.5;
-            let work_tab_rect = Rect::new(pill_rect.x + 2.0, pill_rect.y + 2.0, tab_w, pill_h - 4.0);
-            let chat_tab_rect =
-                Rect::new(pill_rect.x + 2.0 + tab_w, pill_rect.y + 2.0, tab_w, pill_h - 4.0);
+            let work_tab_rect =
+                Rect::new(pill_rect.x + 2.0, pill_rect.y + 2.0, tab_w, pill_h - 4.0);
+            let chat_tab_rect = Rect::new(
+                pill_rect.x + 2.0 + tab_w,
+                pill_rect.y + 2.0,
+                tab_w,
+                pill_h - 4.0,
+            );
             let work_tab_hit = hit_rect(ui, work_tab_rect);
             let chat_tab_hit = hit_rect(ui, chat_tab_rect);
             if (work_tab_hit.hovered || chat_tab_hit.hovered) && sb_w > 40.0 {
                 pointer_cursor = true;
             }
-            let work_hov =
-                self.anim_hover("sb_tab_work", work_tab_hit.hovered, dt, &mut animating);
-            let chat_hov =
-                self.anim_hover("sb_tab_chat", chat_tab_hit.hovered, dt, &mut animating);
+            let work_hov = self.anim_hover("sb_tab_work", work_tab_hit.hovered, dt, &mut animating);
+            let chat_hov = self.anim_hover("sb_tab_chat", chat_tab_hit.hovered, dt, &mut animating);
             let thumb_x = pill_rect.x + 2.0 + tab_w * self.sidebar_tab_t;
             {
                 let dl = ui.draw_list_mut();
@@ -3000,491 +3828,516 @@ impl UiApp for BlackwallApp {
                     None
                 };
 
-            // Projects header row
-            let proj_hdr_rect = Rect::new(slide_x + pad_x, cur_y, inner_w, 26.0);
-            let add_proj_rect =
-                Rect::new(proj_hdr_rect.x + inner_w - 25.0, cur_y + 2.0, 22.0, 22.0);
-            let add_proj_hit = if work_interactive {
-                hit_rect(ui, add_proj_rect)
-            } else {
-                HitState {
-                    hovered: false,
-                    clicked: false,
-                }
-            };
-            if add_proj_hit.hovered && sb_w > 40.0 {
-                pointer_cursor = true;
-            }
-            let add_proj_hov =
-                self.anim_hover("sb_add_proj", add_proj_hit.hovered, dt, &mut animating);
-            {
-                let dl = ui.draw_list_mut();
-                if add_proj_hov > 0.005 {
-                    dl.round_rect(add_proj_rect, 5.0, with_alpha(BG_HOVER, add_proj_hov));
-                }
-            }
-            ui.icon_fit(
-                add_proj_rect,
-                Icon::Plus,
-                14,
-                lerp_color(FG_MUTED, FG_TEXT, add_proj_hov),
-                IconFit::Grid,
-            );
-            ui.layout_root(
-                Rect::new(proj_hdr_rect.x + 4.0, cur_y, inner_w - 30.0, 26.0),
-                Style::row().fill().align(Align::Center),
-                |ui| {
-                    ui.add(
-                        Text::new("Projects")
-                            .role(TypeRole::Caption)
-                            .color(FG_MUTED),
-                    );
-                },
-            );
-            if add_proj_hit.clicked
-                && sb_w > 40.0
-                && let Some(folder) = rfd::FileDialog::new().pick_folder()
-            {
-                let path = folder.to_string_lossy().into_owned();
-                let name = folder
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| path.clone());
-                self.store.create_project(name, path);
-                if let Some(tid) = self.store.active_thread_id.clone() {
-                    self.thr_appear.insert(tid, Instant::now());
-                    animating = true;
-                }
-                // The automatically created first thread starts with the
-                // app's current pick, then owns it independently.
-                self.persist_thread_selection();
-                let _ = self.store.save();
-            }
-            cur_y += 30.0;
-
-            // Collect project snapshot to avoid borrow conflicts with `anim_hover`
-            let projects_snap: Vec<ProjectSnap> = self
-                .store
-                .projects
-                .iter()
-                .map(|p| {
-                    let has_empty_new = p
-                        .threads
-                        .iter()
-                        .any(|t| t.messages.is_empty() && t.title == "New thread");
-                    let threads = p
-                        .threads
-                        .iter()
-                        .map(|t| {
-                            let active = self.store.active_thread_id.as_deref() == Some(&t.id);
-                            (
-                                t.id.clone(),
-                                t.title.clone(),
-                                active,
-                                t.pinned,
-                                t.unread_finished,
-                            )
-                        })
-                        .collect();
-                    (
-                        p.id.clone(),
-                        p.name.clone(),
-                        p.expanded,
-                        p.pinned,
-                        has_empty_new,
-                        threads,
-                    )
-                })
-                .collect();
-
-            let bottom_limit = bottom_limit;
-            for (pid, pname, expanded, p_pinned, has_empty_new, threads) in projects_snap {
-                if cur_y + 30.0 > bottom_limit {
-                    break;
-                }
-                // Layout is sequential: a project row and its animated thread
-                // list reserve exactly the space the next project sees. The
-                // list height itself is eased below, so projects beneath move
-                // with the reveal instead of lagging through it and colliding
-                // with the fading rows.
-                let draw_py = cur_y;
-                let row_rect = Rect::new(slide_x + pad_x, draw_py, inner_w, 30.0);
-                let row_add_rect =
-                    Rect::new(row_rect.x + inner_w - 22.0, draw_py + 4.0, 20.0, 22.0);
-                let row_hit = hit_rect(ui, row_rect);
-                let row_add_hit = hit_rect(ui, row_add_rect);
-                let row_hov =
-                    self.anim_hover(&format!("proj_{pid}"), row_hit.hovered, dt, &mut animating);
-                let row_main_rect = Rect::new(row_rect.x, row_rect.y, inner_w - 26.0, row_rect.h);
-                let row_main_hit = hit_rect(ui, row_main_rect);
-                if (row_main_hit.hovered || (row_add_hit.hovered && !has_empty_new)) && sb_w > 40.0
-                {
-                    pointer_cursor = true;
-                }
-                let plus_hov = self.anim_hover(
-                    &format!("proj_plus_{pid}"),
-                    row_add_hit.hovered && !has_empty_new,
-                    dt,
-                    &mut animating,
-                );
-                if let Some(rm) = right_clicked_pos
-                    && rm.0 >= row_rect.x
-                    && rm.0 <= row_rect.x + row_rect.w
-                    && rm.1 >= row_rect.y
-                    && rm.1 <= row_rect.y + row_rect.h
-                {
-                    open_ctx = Some(ContextMenu {
-                        pos: rm,
-                        target: ContextTarget::Project {
-                            id: pid.clone(),
-                            name: pname.clone(),
-                            pinned: p_pinned,
-                        },
-                    });
-                }
-
-                let (exp_p, exp_opening) = {
-                    let entry = self.proj_expand_t.entry(pid.clone()).or_insert_with(|| {
-                        let v = if expanded { 1.0 } else { 0.0 };
-                        (expanded, now, v, v)
-                    });
-                    let cur_val = {
-                        let dur = if entry.0 { 0.18 } else { 0.16 };
-                        let p = (now.duration_since(entry.1).as_secs_f32() / dur).clamp(0.0, 1.0);
-                        let e = 1.0 - (1.0 - p).powi(3);
-                        entry.2 + (entry.3 - entry.2) * e
-                    };
-                    if entry.0 != expanded {
-                        *entry = (expanded, now, cur_val, if expanded { 1.0 } else { 0.0 });
-                        animating = true;
-                        (cur_val, expanded)
-                    } else {
-                        let dur = if entry.0 { 0.18 } else { 0.16 };
-                        let p = (now.duration_since(entry.1).as_secs_f32() / dur).clamp(0.0, 1.0);
-                        if p < 1.0 {
-                            animating = true;
-                            (cur_val, entry.0)
-                        } else {
-                            (entry.3, entry.0)
-                        }
+                // Projects header row
+                let proj_hdr_rect = Rect::new(slide_x + pad_x, cur_y, inner_w, 26.0);
+                let add_proj_rect =
+                    Rect::new(proj_hdr_rect.x + inner_w - 25.0, cur_y + 2.0, 22.0, 22.0);
+                let add_proj_hit = if work_interactive {
+                    hit_rect(ui, add_proj_rect)
+                } else {
+                    HitState {
+                        hovered: false,
+                        clicked: false,
                     }
                 };
+                if add_proj_hit.hovered && sb_w > 40.0 {
+                    pointer_cursor = true;
+                }
+                let add_proj_hov =
+                    self.anim_hover("sb_add_proj", add_proj_hit.hovered, dt, &mut animating);
                 {
                     let dl = ui.draw_list_mut();
-                    if row_hov > 0.005 {
-                        dl.round_rect(
-                            row_rect,
-                            7.0,
-                            with_alpha(Color::rgba(28, 28, 28, 255), row_hov),
-                        );
-                    }
-                    icons::draw_chevron(
-                        dl,
-                        (row_rect.x + 11.0, draw_py + 15.0),
-                        14.0,
-                        lerp_color(FG_MUTED, FG_DIM, row_hov),
-                        exp_p,
-                    );
-                    if p_pinned && let Some(b) = self.brands.as_ref() {
-                        b.draw_ui(
-                            dl,
-                            &b.pin_filled,
-                            Rect::new(row_add_rect.x - 18.0, draw_py, 16.0, 30.0),
-                            13.0,
-                            Color::rgba(74, 222, 128, 255),
-                        );
+                    if add_proj_hov > 0.005 {
+                        dl.round_rect(add_proj_rect, 5.0, with_alpha(BG_HOVER, add_proj_hov));
                     }
                 }
                 ui.icon_fit(
-                    Rect::new(row_rect.x + 20.0, draw_py, 18.0, 30.0),
-                    Icon::Folder,
-                    16,
-                    lerp_color(FG_DIM, FG_TEXT, row_hov),
-                    IconFit::Grid,
-                );
-                ui.icon_fit(
-                    row_add_rect,
+                    add_proj_rect,
                     Icon::Plus,
                     14,
-                    if has_empty_new {
-                        Color::rgba(72, 72, 72, 255)
-                    } else {
-                        lerp_color(FG_MUTED, FG_TEXT, plus_hov)
-                    },
+                    lerp_color(FG_MUTED, FG_TEXT, add_proj_hov),
                     IconFit::Grid,
                 );
-                let pname_w = (inner_w - 68.0 - if p_pinned { 18.0 } else { 0.0 }).max(20.0);
-                ui.draw_list_mut()
-                    .push_clip(Rect::new(row_rect.x + 42.0, draw_py, pname_w, 30.0));
                 ui.layout_root(
-                    Rect::new(row_rect.x + 42.0, draw_py, pname_w, 30.0),
+                    Rect::new(proj_hdr_rect.x + 4.0, cur_y, inner_w - 30.0, 26.0),
                     Style::row().fill().align(Align::Center),
                     |ui| {
                         ui.add(
-                            Text::new(&pname)
-                                .role(TypeRole::Body)
-                                .color(lerp_color(FG_DIM, FG_TEXT, row_hov)),
+                            Text::new("Projects")
+                                .role(TypeRole::Caption)
+                                .color(FG_MUTED),
                         );
                     },
                 );
-                ui.draw_list_mut().pop_clip();
-                if row_add_hit.clicked && sb_w > 40.0 {
-                    add_thread_proj = Some(pid.clone());
-                } else if row_main_hit.clicked && sb_w > 40.0 {
-                    toggle_proj = Some(pid.clone());
+                if add_proj_hit.clicked
+                    && sb_w > 40.0
+                    && let Some(folder) = rfd::FileDialog::new().pick_folder()
+                {
+                    let path = folder.to_string_lossy().into_owned();
+                    let name = folder
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| path.clone());
+                    self.store.create_project(name, path);
+                    if let Some(tid) = self.store.active_thread_id.clone() {
+                        self.thr_appear.insert(tid, Instant::now());
+                        animating = true;
+                    }
+                    // The automatically created first thread starts with the
+                    // app's current pick, then owns it independently.
+                    self.persist_thread_selection();
+                    let _ = self.store.save();
                 }
-                cur_y += 32.0;
+                cur_y += 30.0;
 
-                if exp_p > 0.002 && !threads.is_empty() {
-                    let full_list_h = threads.len() as f32 * 30.0;
-                    let avail_h = (bottom_limit - cur_y).max(0.0);
-                    let anim_h = (full_list_h * exp_p).min(avail_h);
-                    let list_bottom = cur_y + anim_h;
-                    // On close, fade rows out early so text disappears cleanly before the gap finishes collapsing.
-                    // On open, fade rows in gently with no hard clip slicing through glyphs.
-                    // Fade in across the same eased progress that opens the
-                    // gap. Nothing reaches full opacity until the space below
-                    // has opened for it. Closing fades rows out before the gap
-                    // finishes collapsing, so text never gets sliced.
-                    let base_alpha = if exp_opening {
-                        exp_p.powf(1.25).clamp(0.0, 1.0)
-                    } else {
-                        ((exp_p - 0.45) / 0.55).clamp(0.0, 1.0)
-                    };
-                    let can_interact = expanded && exp_p > 0.7 && sb_w > 40.0;
-                    if base_alpha > 0.01 {
-                        let mut ty = cur_y;
-                        for (ti, (tid, ttitle, is_active, t_pinned, t_unread)) in
-                            threads.into_iter().enumerate()
-                        {
-                            // Never paint a row past the currently eased list
-                            // height. Projects beneath start at `list_bottom`,
-                            // so a row can only appear once the gap below has
-                            // actually opened for its full glyph height.
-                            if ty + 28.0 > list_bottom + 0.5 || ty + 24.0 > bottom_limit {
-                                break;
+                // Collect project snapshot to avoid borrow conflicts with `anim_hover`
+                let projects_snap: Vec<ProjectSnap> = self
+                    .store
+                    .projects
+                    .iter()
+                    .map(|p| {
+                        let has_empty_new = p
+                            .threads
+                            .iter()
+                            .any(|t| t.messages.is_empty() && t.title == "New thread");
+                        let threads = p
+                            .threads
+                            .iter()
+                            .map(|t| {
+                                let active = self.store.active_thread_id.as_deref() == Some(&t.id);
+                                (
+                                    t.id.clone(),
+                                    t.title.clone(),
+                                    active,
+                                    t.pinned,
+                                    t.unread_finished,
+                                )
+                            })
+                            .collect();
+                        (
+                            p.id.clone(),
+                            p.name.clone(),
+                            p.expanded,
+                            p.pinned,
+                            has_empty_new,
+                            threads,
+                        )
+                    })
+                    .collect();
+
+                let bottom_limit = bottom_limit;
+                for (pid, pname, expanded, p_pinned, has_empty_new, threads) in projects_snap {
+                    if cur_y + 30.0 > bottom_limit {
+                        break;
+                    }
+                    // Layout is sequential: a project row and its animated thread
+                    // list reserve exactly the space the next project sees. The
+                    // list height itself is eased below, so projects beneath move
+                    // with the reveal instead of lagging through it and colliding
+                    // with the fading rows.
+                    let draw_py = cur_y;
+                    let row_rect = Rect::new(slide_x + pad_x, draw_py, inner_w, 30.0);
+                    let row_add_rect =
+                        Rect::new(row_rect.x + inner_w - 22.0, draw_py + 4.0, 20.0, 22.0);
+                    let row_hit = hit_rect(ui, row_rect);
+                    let row_add_hit = hit_rect(ui, row_add_rect);
+                    let row_hov = self.anim_hover(
+                        &format!("proj_{pid}"),
+                        row_hit.hovered,
+                        dt,
+                        &mut animating,
+                    );
+                    let row_main_rect =
+                        Rect::new(row_rect.x, row_rect.y, inner_w - 26.0, row_rect.h);
+                    let row_main_hit = hit_rect(ui, row_main_rect);
+                    if (row_main_hit.hovered || (row_add_hit.hovered && !has_empty_new))
+                        && sb_w > 40.0
+                    {
+                        pointer_cursor = true;
+                    }
+                    let plus_hov = self.anim_hover(
+                        &format!("proj_plus_{pid}"),
+                        row_add_hit.hovered && !has_empty_new,
+                        dt,
+                        &mut animating,
+                    );
+                    if let Some(rm) = right_clicked_pos
+                        && rm.0 >= row_rect.x
+                        && rm.0 <= row_rect.x + row_rect.w
+                        && rm.1 >= row_rect.y
+                        && rm.1 <= row_rect.y + row_rect.h
+                    {
+                        open_ctx = Some(ContextMenu {
+                            pos: rm,
+                            target: ContextTarget::Project {
+                                id: pid.clone(),
+                                name: pname.clone(),
+                                pinned: p_pinned,
+                            },
+                        });
+                    }
+
+                    let (exp_p, exp_opening) = {
+                        let entry = self.proj_expand_t.entry(pid.clone()).or_insert_with(|| {
+                            let v = if expanded { 1.0 } else { 0.0 };
+                            (expanded, now, v, v)
+                        });
+                        let cur_val = {
+                            let dur = if entry.0 { 0.18 } else { 0.16 };
+                            let p =
+                                (now.duration_since(entry.1).as_secs_f32() / dur).clamp(0.0, 1.0);
+                            let e = 1.0 - (1.0 - p).powi(3);
+                            entry.2 + (entry.3 - entry.2) * e
+                        };
+                        if entry.0 != expanded {
+                            *entry = (expanded, now, cur_val, if expanded { 1.0 } else { 0.0 });
+                            animating = true;
+                            (cur_val, expanded)
+                        } else {
+                            let dur = if entry.0 { 0.18 } else { 0.16 };
+                            let p =
+                                (now.duration_since(entry.1).as_secs_f32() / dur).clamp(0.0, 1.0);
+                            if p < 1.0 {
+                                animating = true;
+                                (cur_val, entry.0)
+                            } else {
+                                (entry.3, entry.0)
                             }
-                            let row_a = if exp_opening {
-                                let delay = (ti as f32 * 0.06).min(0.24);
-                                ((base_alpha - delay) / (1.0 - delay).max(0.1)).clamp(0.0, 1.0)
-                            } else {
-                                base_alpha
-                            };
-                            // Smooth appear animation for newly created threads
-                            let appear_e = if let Some(&t0) = self.thr_appear.get(&tid) {
-                                let raw =
-                                    (now.duration_since(t0).as_secs_f32() / 0.20).clamp(0.0, 1.0);
-                                if raw < 1.0 {
-                                    animating = true;
+                        }
+                    };
+                    {
+                        let dl = ui.draw_list_mut();
+                        if row_hov > 0.005 {
+                            dl.round_rect(
+                                row_rect,
+                                7.0,
+                                with_alpha(Color::rgba(28, 28, 28, 255), row_hov),
+                            );
+                        }
+                        icons::draw_chevron(
+                            dl,
+                            (row_rect.x + 11.0, draw_py + 15.0),
+                            14.0,
+                            lerp_color(FG_MUTED, FG_DIM, row_hov),
+                            exp_p,
+                        );
+                        if p_pinned && let Some(b) = self.brands.as_ref() {
+                            b.draw_ui(
+                                dl,
+                                &b.pin_filled,
+                                Rect::new(row_add_rect.x - 18.0, draw_py, 16.0, 30.0),
+                                13.0,
+                                Color::rgba(74, 222, 128, 255),
+                            );
+                        }
+                    }
+                    ui.icon_fit(
+                        Rect::new(row_rect.x + 20.0, draw_py, 18.0, 30.0),
+                        Icon::Folder,
+                        16,
+                        lerp_color(FG_DIM, FG_TEXT, row_hov),
+                        IconFit::Grid,
+                    );
+                    ui.icon_fit(
+                        row_add_rect,
+                        Icon::Plus,
+                        14,
+                        if has_empty_new {
+                            Color::rgba(72, 72, 72, 255)
+                        } else {
+                            lerp_color(FG_MUTED, FG_TEXT, plus_hov)
+                        },
+                        IconFit::Grid,
+                    );
+                    let pname_w = (inner_w - 68.0 - if p_pinned { 18.0 } else { 0.0 }).max(20.0);
+                    ui.draw_list_mut().push_clip(Rect::new(
+                        row_rect.x + 42.0,
+                        draw_py,
+                        pname_w,
+                        30.0,
+                    ));
+                    ui.layout_root(
+                        Rect::new(row_rect.x + 42.0, draw_py, pname_w, 30.0),
+                        Style::row().fill().align(Align::Center),
+                        |ui| {
+                            ui.add(
+                                Text::new(&pname)
+                                    .role(TypeRole::Body)
+                                    .color(lerp_color(FG_DIM, FG_TEXT, row_hov)),
+                            );
+                        },
+                    );
+                    ui.draw_list_mut().pop_clip();
+                    if row_add_hit.clicked && sb_w > 40.0 {
+                        add_thread_proj = Some(pid.clone());
+                    } else if row_main_hit.clicked && sb_w > 40.0 {
+                        toggle_proj = Some(pid.clone());
+                    }
+                    cur_y += 32.0;
+
+                    if exp_p > 0.002 && !threads.is_empty() {
+                        let full_list_h = threads.len() as f32 * 30.0;
+                        let avail_h = (bottom_limit - cur_y).max(0.0);
+                        let anim_h = (full_list_h * exp_p).min(avail_h);
+                        let list_bottom = cur_y + anim_h;
+                        // On close, fade rows out early so text disappears cleanly before the gap finishes collapsing.
+                        // On open, fade rows in gently with no hard clip slicing through glyphs.
+                        // Fade in across the same eased progress that opens the
+                        // gap. Nothing reaches full opacity until the space below
+                        // has opened for it. Closing fades rows out before the gap
+                        // finishes collapsing, so text never gets sliced.
+                        let base_alpha = if exp_opening {
+                            exp_p.powf(1.25).clamp(0.0, 1.0)
+                        } else {
+                            ((exp_p - 0.45) / 0.55).clamp(0.0, 1.0)
+                        };
+                        let can_interact = expanded && exp_p > 0.7 && sb_w > 40.0;
+                        if base_alpha > 0.01 {
+                            let mut ty = cur_y;
+                            for (ti, (tid, ttitle, is_active, t_pinned, t_unread)) in
+                                threads.into_iter().enumerate()
+                            {
+                                // Never paint a row past the currently eased list
+                                // height. Projects beneath start at `list_bottom`,
+                                // so a row can only appear once the gap below has
+                                // actually opened for its full glyph height.
+                                if ty + 28.0 > list_bottom + 0.5 || ty + 24.0 > bottom_limit {
+                                    break;
                                 }
-                                1.0 - (1.0 - raw).powi(3)
-                            } else {
-                                1.0
-                            };
-                            let row_a = row_a * appear_e;
-                            // While a folder is opening or closing, rows follow
-                            // the exact eased list geometry so they cannot drift
-                            // into the project below. Once stable, the smooth
-                            // reorder position handles pin/delete/resort motion.
-                            let draw_ty = if exp_p < 0.999 || !expanded {
-                                self.thr_y_anim.insert(tid.clone(), ty);
-                                ty
-                            } else {
-                                let entry = self.thr_y_anim.entry(tid.clone()).or_insert(ty);
-                                let diff = ty - *entry;
-                                if diff.abs() > 0.3 {
-                                    *entry += diff * (1.0 - (-dt * 18.0).exp());
-                                    animating = true;
+                                let row_a = if exp_opening {
+                                    let delay = (ti as f32 * 0.06).min(0.24);
+                                    ((base_alpha - delay) / (1.0 - delay).max(0.1)).clamp(0.0, 1.0)
                                 } else {
-                                    *entry = ty;
-                                }
-                                *entry
-                            };
-                            if row_a > 0.01 {
-                                let row_y = draw_ty + (1.0 - appear_e) * 4.0;
-                                let t_rect = Rect::new(slide_x + pad_x, row_y, inner_w, 28.0);
-                                let t_hit = if can_interact {
-                                    hit_rect(ui, t_rect)
-                                } else {
-                                    HitState {
-                                        hovered: false,
-                                        clicked: false,
-                                    }
+                                    base_alpha
                                 };
-                                let t_hov = self.anim_hover(
-                                    &format!("thr_{tid}"),
-                                    t_hit.hovered,
-                                    dt,
-                                    &mut animating,
-                                );
-                                if t_hit.hovered && sb_w > 40.0 {
-                                    pointer_cursor = true;
-                                }
-                                if can_interact
-                                    && let Some(rm) = right_clicked_pos
-                                    && rm.0 >= t_rect.x
-                                    && rm.0 <= t_rect.x + t_rect.w
-                                    && rm.1 >= t_rect.y
-                                    && rm.1 <= t_rect.y + t_rect.h
-                                {
-                                    open_ctx = Some(ContextMenu {
-                                        pos: rm,
-                                        target: ContextTarget::Thread {
-                                            pid: pid.clone(),
-                                            tid: tid.clone(),
-                                            title: ttitle.clone(),
-                                            pinned: t_pinned,
-                                        },
-                                    });
-                                }
-                                let is_streaming_here = self.is_thread_streaming(&pid, &tid);
-                                {
-                                    let dl = ui.draw_list_mut();
-                                    let bg = if is_active {
-                                        lerp_color(BG_ACTIVE_ROW, BG_HOVER, t_hov)
+                                // Smooth appear animation for newly created threads
+                                let appear_e = if let Some(&t0) = self.thr_appear.get(&tid) {
+                                    let raw = (now.duration_since(t0).as_secs_f32() / 0.20)
+                                        .clamp(0.0, 1.0);
+                                    if raw < 1.0 {
+                                        animating = true;
+                                    }
+                                    1.0 - (1.0 - raw).powi(3)
+                                } else {
+                                    1.0
+                                };
+                                let row_a = row_a * appear_e;
+                                // While a folder is opening or closing, rows follow
+                                // the exact eased list geometry so they cannot drift
+                                // into the project below. Once stable, the smooth
+                                // reorder position handles pin/delete/resort motion.
+                                let draw_ty = if exp_p < 0.999 || !expanded {
+                                    self.thr_y_anim.insert(tid.clone(), ty);
+                                    ty
+                                } else {
+                                    let entry = self.thr_y_anim.entry(tid.clone()).or_insert(ty);
+                                    let diff = ty - *entry;
+                                    if diff.abs() > 0.3 {
+                                        *entry += diff * (1.0 - (-dt * 18.0).exp());
+                                        animating = true;
                                     } else {
-                                        with_alpha(Color::rgba(28, 28, 28, 255), t_hov)
-                                    };
-                                    if is_active || t_hov > 0.005 {
-                                        dl.round_rect(t_rect, 7.0, with_alpha(bg, row_a));
+                                        *entry = ty;
                                     }
-                                    if t_unread {
-                                        dl.circle(
-                                            (t_rect.x + t_rect.w - 10.0, row_y + 14.0),
-                                            2.6,
-                                            with_alpha(Color::rgba(255, 255, 255, 255), row_a),
-                                            12,
-                                        );
-                                    }
-                                    if t_pinned && let Some(b) = self.brands.as_ref() {
-                                        b.draw_ui(
-                                            dl,
-                                            &b.pin_filled,
-                                            Rect::new(t_rect.x + 8.0, row_y, 14.0, 28.0),
-                                            12.5,
-                                            with_alpha(Color::rgba(74, 222, 128, 255), row_a),
-                                        );
-                                    }
-                                }
-                                let text_left = if t_pinned { 26.0 } else { 14.0 };
-                                let label_w = (t_rect.w
-                                    - text_left
-                                    - 8.0
-                                    - if t_unread { 14.0 } else { 0.0 })
-                                .max(20.0);
-                                let label_r =
-                                    Rect::new(t_rect.x + text_left, t_rect.y, label_w, t_rect.h);
-                                let base_label_color = if t_unread {
-                                    Color::rgba(255, 255, 255, 255)
-                                } else if is_active {
-                                    FG_TEXT
-                                } else {
-                                    lerp_color(FG_DIM, FG_TEXT, t_hov)
+                                    *entry
                                 };
-                                ui.draw_list_mut().push_clip(label_r);
-                                if is_streaming_here {
-                                    let body_st = ui.type_style(TypeRole::Body);
-                                    ui.label(
-                                        label_r,
-                                        &ttitle,
-                                        body_st.color(with_alpha(FG_MUTED, row_a)).vcenter(true),
+                                if row_a > 0.01 {
+                                    let row_y = draw_ty + (1.0 - appear_e) * 4.0;
+                                    let t_rect = Rect::new(slide_x + pad_x, row_y, inner_w, 28.0);
+                                    let t_hit = if can_interact {
+                                        hit_rect(ui, t_rect)
+                                    } else {
+                                        HitState {
+                                            hovered: false,
+                                            clicked: false,
+                                        }
+                                    };
+                                    let t_hov = self.anim_hover(
+                                        &format!("thr_{tid}"),
+                                        t_hit.hovered,
+                                        dt,
+                                        &mut animating,
                                     );
-                                    // Smooth sweeping shimmer highlight across the working thread title
-                                    let sweep_p = (self.pulse_phase * 0.28).rem_euclid(1.4) - 0.2;
-                                    let band_w = 46.0;
-                                    let band_x =
-                                        label_r.x + sweep_p * (label_r.w + band_w) - band_w * 0.5;
-                                    let shimmer_clip = Rect::new(
-                                        band_x.max(label_r.x),
-                                        label_r.y,
-                                        ((band_x + band_w).min(label_r.x + label_r.w)
-                                            - band_x.max(label_r.x))
-                                        .max(0.0),
-                                        label_r.h,
+                                    if t_hit.hovered && sb_w > 40.0 {
+                                        pointer_cursor = true;
+                                    }
+                                    if can_interact
+                                        && let Some(rm) = right_clicked_pos
+                                        && rm.0 >= t_rect.x
+                                        && rm.0 <= t_rect.x + t_rect.w
+                                        && rm.1 >= t_rect.y
+                                        && rm.1 <= t_rect.y + t_rect.h
+                                    {
+                                        open_ctx = Some(ContextMenu {
+                                            pos: rm,
+                                            target: ContextTarget::Thread {
+                                                pid: pid.clone(),
+                                                tid: tid.clone(),
+                                                title: ttitle.clone(),
+                                                pinned: t_pinned,
+                                            },
+                                        });
+                                    }
+                                    let is_streaming_here = self.is_thread_streaming(&pid, &tid);
+                                    {
+                                        let dl = ui.draw_list_mut();
+                                        let bg = if is_active {
+                                            lerp_color(BG_ACTIVE_ROW, BG_HOVER, t_hov)
+                                        } else {
+                                            with_alpha(Color::rgba(28, 28, 28, 255), t_hov)
+                                        };
+                                        if is_active || t_hov > 0.005 {
+                                            dl.round_rect(t_rect, 7.0, with_alpha(bg, row_a));
+                                        }
+                                        if t_unread {
+                                            dl.circle(
+                                                (t_rect.x + t_rect.w - 10.0, row_y + 14.0),
+                                                2.6,
+                                                with_alpha(Color::rgba(255, 255, 255, 255), row_a),
+                                                12,
+                                            );
+                                        }
+                                        if t_pinned && let Some(b) = self.brands.as_ref() {
+                                            b.draw_ui(
+                                                dl,
+                                                &b.pin_filled,
+                                                Rect::new(t_rect.x + 8.0, row_y, 14.0, 28.0),
+                                                12.5,
+                                                with_alpha(Color::rgba(74, 222, 128, 255), row_a),
+                                            );
+                                        }
+                                    }
+                                    let text_left = if t_pinned { 26.0 } else { 14.0 };
+                                    let label_w = (t_rect.w
+                                        - text_left
+                                        - 8.0
+                                        - if t_unread { 14.0 } else { 0.0 })
+                                    .max(20.0);
+                                    let label_r = Rect::new(
+                                        t_rect.x + text_left,
+                                        t_rect.y,
+                                        label_w,
+                                        t_rect.h,
                                     );
-                                    if shimmer_clip.w > 1.0 {
-                                        ui.draw_list_mut().push_clip(shimmer_clip);
+                                    let base_label_color = if t_unread {
+                                        Color::rgba(255, 255, 255, 255)
+                                    } else if is_active {
+                                        FG_TEXT
+                                    } else {
+                                        lerp_color(FG_DIM, FG_TEXT, t_hov)
+                                    };
+                                    ui.draw_list_mut().push_clip(label_r);
+                                    if is_streaming_here {
+                                        let body_st = ui.type_style(TypeRole::Body);
                                         ui.label(
                                             label_r,
                                             &ttitle,
-                                            body_st.color(with_alpha(FG_TEXT, row_a)).vcenter(true),
+                                            body_st
+                                                .color(with_alpha(FG_MUTED, row_a))
+                                                .vcenter(true),
                                         );
-                                        ui.draw_list_mut().pop_clip();
-                                    }
-                                    animating = true;
-                                } else {
-                                    ui.layout_root(
-                                        label_r,
-                                        Style::row().fill().align(Align::Center),
-                                        |ui| {
-                                            ui.add(
-                                                Text::new(&ttitle)
-                                                    .role(TypeRole::Body)
-                                                    .color(with_alpha(base_label_color, row_a)),
+                                        // Smooth sweeping shimmer highlight across the working thread title
+                                        let sweep_p =
+                                            (self.pulse_phase * 0.28).rem_euclid(1.4) - 0.2;
+                                        let band_w = 46.0;
+                                        let band_x = label_r.x + sweep_p * (label_r.w + band_w)
+                                            - band_w * 0.5;
+                                        let shimmer_clip = Rect::new(
+                                            band_x.max(label_r.x),
+                                            label_r.y,
+                                            ((band_x + band_w).min(label_r.x + label_r.w)
+                                                - band_x.max(label_r.x))
+                                            .max(0.0),
+                                            label_r.h,
+                                        );
+                                        if shimmer_clip.w > 1.0 {
+                                            ui.draw_list_mut().push_clip(shimmer_clip);
+                                            ui.label(
+                                                label_r,
+                                                &ttitle,
+                                                body_st
+                                                    .color(with_alpha(FG_TEXT, row_a))
+                                                    .vcenter(true),
                                             );
-                                        },
+                                            ui.draw_list_mut().pop_clip();
+                                        }
+                                        animating = true;
+                                    } else {
+                                        ui.layout_root(
+                                            label_r,
+                                            Style::row().fill().align(Align::Center),
+                                            |ui| {
+                                                ui.add(
+                                                    Text::new(&ttitle)
+                                                        .role(TypeRole::Body)
+                                                        .color(with_alpha(base_label_color, row_a)),
+                                                );
+                                            },
+                                        );
+                                    }
+                                    ui.draw_list_mut().pop_clip();
+                                    if t_hit.clicked && sb_w > 40.0 {
+                                        select_thread = Some((pid.clone(), tid));
+                                    }
+                                }
+                                ty += 30.0 * appear_e;
+                            }
+                        }
+                        // Render exiting (recently deleted) threads fading smoothly out
+                        for ex in &self.thr_exiting {
+                            if ex.pid != pid {
+                                continue;
+                            }
+                            let raw = (now.duration_since(ex.started).as_secs_f32() / 0.18)
+                                .clamp(0.0, 1.0);
+                            if raw >= 1.0 {
+                                continue;
+                            }
+                            animating = true;
+                            let ex_a = (1.0 - icons::ease_in_out_cubic(raw)) * base_alpha;
+                            if ex_a <= 0.01
+                                || ex.y + 24.0 > bottom_limit
+                                || ex.y + 24.0 > list_bottom + 0.5
+                            {
+                                continue;
+                            }
+                            let row_y = ex.y - raw * 4.0;
+                            let t_rect = Rect::new(slide_x + pad_x, row_y, inner_w, 28.0);
+                            if ex.pinned {
+                                let dl = ui.draw_list_mut();
+                                if let Some(b) = self.brands.as_ref() {
+                                    b.draw_ui(
+                                        dl,
+                                        &b.pin_filled,
+                                        Rect::new(t_rect.x + 8.0, row_y, 14.0, 28.0),
+                                        12.5,
+                                        with_alpha(Color::rgba(74, 222, 128, 255), ex_a),
                                     );
                                 }
-                                ui.draw_list_mut().pop_clip();
-                                if t_hit.clicked && sb_w > 40.0 {
-                                    select_thread = Some((pid.clone(), tid));
-                                }
                             }
-                            ty += 30.0 * appear_e;
-                        }
-                    }
-                    // Render exiting (recently deleted) threads fading smoothly out
-                    for ex in &self.thr_exiting {
-                        if ex.pid != pid {
-                            continue;
-                        }
-                        let raw =
-                            (now.duration_since(ex.started).as_secs_f32() / 0.18).clamp(0.0, 1.0);
-                        if raw >= 1.0 {
-                            continue;
-                        }
-                        animating = true;
-                        let ex_a = (1.0 - icons::ease_in_out_cubic(raw)) * base_alpha;
-                        if ex_a <= 0.01
-                            || ex.y + 24.0 > bottom_limit
-                            || ex.y + 24.0 > list_bottom + 0.5
-                        {
-                            continue;
-                        }
-                        let row_y = ex.y - raw * 4.0;
-                        let t_rect = Rect::new(slide_x + pad_x, row_y, inner_w, 28.0);
-                        if ex.pinned {
-                            let dl = ui.draw_list_mut();
-                            if let Some(b) = self.brands.as_ref() {
-                                b.draw_ui(
-                                    dl,
-                                    &b.pin_filled,
-                                    Rect::new(t_rect.x + 8.0, row_y, 14.0, 28.0),
-                                    12.5,
-                                    with_alpha(Color::rgba(74, 222, 128, 255), ex_a),
-                                );
-                            }
-                        }
-                        let text_left = if ex.pinned { 26.0 } else { 14.0 };
-                        let label_r = Rect::new(
-                            t_rect.x + text_left,
-                            t_rect.y,
-                            (t_rect.w - text_left - 8.0).max(20.0),
-                            t_rect.h,
-                        );
-                        ui.draw_list_mut().push_clip(label_r);
-                        ui.layout_root(label_r, Style::row().fill().align(Align::Center), |ui| {
-                            ui.add(
-                                Text::new(&ex.title)
-                                    .role(TypeRole::Body)
-                                    .color(with_alpha(FG_DIM, ex_a)),
+                            let text_left = if ex.pinned { 26.0 } else { 14.0 };
+                            let label_r = Rect::new(
+                                t_rect.x + text_left,
+                                t_rect.y,
+                                (t_rect.w - text_left - 8.0).max(20.0),
+                                t_rect.h,
                             );
-                        });
-                        ui.draw_list_mut().pop_clip();
+                            ui.draw_list_mut().push_clip(label_r);
+                            ui.layout_root(
+                                label_r,
+                                Style::row().fill().align(Align::Center),
+                                |ui| {
+                                    ui.add(
+                                        Text::new(&ex.title)
+                                            .role(TypeRole::Body)
+                                            .color(with_alpha(FG_DIM, ex_a)),
+                                    );
+                                },
+                            );
+                            ui.draw_list_mut().pop_clip();
+                        }
+                        cur_y += anim_h;
                     }
-                    cur_y += anim_h;
                 }
-            }
             } // end work_visible carousel panel
 
             // ---------- 2b. Standalone Chat carousel panel ----------
@@ -3538,11 +4391,7 @@ impl UiApp for BlackwallApp {
                     Rect::new(chat_hdr_rect.x + 4.0, cy, inner_w - 30.0, 26.0),
                     Style::row().fill().align(Align::Center),
                     |ui| {
-                        ui.add(
-                            Text::new("Chats")
-                                .role(TypeRole::Caption)
-                                .color(FG_MUTED),
-                        );
+                        ui.add(Text::new("Chats").role(TypeRole::Caption).color(FG_MUTED));
                     },
                 );
                 if add_chat_hit.clicked {
@@ -3571,8 +4420,7 @@ impl UiApp for BlackwallApp {
                         break;
                     }
                     let appear_e = if let Some(&t0) = self.thr_appear.get(&cid) {
-                        let raw =
-                            (now.duration_since(t0).as_secs_f32() / 0.20).clamp(0.0, 1.0);
+                        let raw = (now.duration_since(t0).as_secs_f32() / 0.20).clamp(0.0, 1.0);
                         if raw < 1.0 {
                             animating = true;
                         }
@@ -3691,17 +4539,13 @@ impl UiApp for BlackwallApp {
                         }
                         animating = true;
                     } else {
-                        ui.layout_root(
-                            label_r,
-                            Style::row().fill().align(Align::Center),
-                            |ui| {
-                                ui.add(
-                                    Text::new(&ctitle)
-                                        .role(TypeRole::Body)
-                                        .color(with_alpha(base_label_color, appear_e)),
-                                );
-                            },
-                        );
+                        ui.layout_root(label_r, Style::row().fill().align(Align::Center), |ui| {
+                            ui.add(
+                                Text::new(&ctitle)
+                                    .role(TypeRole::Body)
+                                    .color(with_alpha(base_label_color, appear_e)),
+                            );
+                        });
                     }
                     ui.draw_list_mut().pop_clip();
                     if c_hit.clicked {
@@ -4081,25 +4925,170 @@ impl UiApp for BlackwallApp {
                     .map(|t| t.messages.len())
                     .unwrap_or(0);
                 if total == 0 {
-                    let h_st = ui.type_style(TypeRole::Title).size(22.0);
-                    let tw = ui.measure(&p_name, h_st.font, h_st.size).0.ceil();
-                    let icon_sz = 34.0;
-                    let gap = 10.0;
-                    let row_h = 36.0;
-                    let row_w = icon_sz + gap + tw;
-                    let row_x = (msg_rect.x + (msg_rect.w - row_w) * 0.5).round();
                     let visible_h = (composer_y - main_rect.y).max(80.0);
-                    let row_y = (main_rect.y + visible_h * 0.5 - row_h * 0.5).round();
-                    let empty_c = Color::rgba(116, 116, 116, 255);
                     if is_chat_mode {
-                        let dl = ui.draw_list_mut();
-                        icons::draw_chat_bubble(
-                            dl,
-                            (row_x + icon_sz * 0.5, row_y + row_h * 0.5),
-                            28.0,
-                            empty_c,
+                        // Chat-specific welcoming empty state: a soft badge,
+                        // a plain-language heading/subtitle, and suggestion
+                        // chips that fill the composer (never auto-send).
+                        let heading = "What can I help you with?";
+                        let subtitle = "Ask anything, create something, or let me handle it on your computer. I'll remember what matters.";
+                        let suggestions = ["Make an image", "Brainstorm with me", "Plan something"];
+                        let h_st = ui.type_style(TypeRole::Title).size(24.0);
+                        let sub_st = ui.type_style(TypeRole::Body).size(14.0);
+                        let chip_st = ui.type_style(TypeRole::Caption).size(13.0);
+                        let (head_w, head_h) = ui.measure(heading, h_st.font, h_st.size);
+                        let head_w = head_w.ceil();
+                        let head_h = head_h.ceil().max(h_st.size);
+                        let sub_w = (col_w - 48.0).clamp(240.0, 460.0);
+                        let (_, sub_h) = ui.measure_wrapped(
+                            subtitle,
+                            sub_st.font,
+                            sub_st.size,
+                            sub_w,
+                            sub_st.line_height,
                         );
+                        let sub_h = sub_h.ceil();
+                        let chip_pad_x = 15.0;
+                        let chip_h = 34.0;
+                        let chip_gap = 8.0;
+                        let chip_row_gap = 8.0;
+                        let chip_ws: Vec<f32> = suggestions
+                            .iter()
+                            .map(|s| {
+                                ui.measure(s, chip_st.font, chip_st.size).0.ceil()
+                                    + chip_pad_x * 2.0
+                            })
+                            .collect();
+                        let max_chip_w = (col_w - 32.0).clamp(240.0, 460.0);
+                        // Flow chips into centered rows that fit the column.
+                        let mut rows: Vec<Vec<usize>> = Vec::new();
+                        let mut cur: Vec<usize> = Vec::new();
+                        let mut cur_w = 0.0f32;
+                        for (i, cw) in chip_ws.iter().enumerate() {
+                            let add = if cur.is_empty() { *cw } else { *cw + chip_gap };
+                            if !cur.is_empty() && cur_w + add > max_chip_w {
+                                rows.push(std::mem::take(&mut cur));
+                                cur_w = *cw;
+                                cur.push(i);
+                            } else {
+                                cur_w += add;
+                                cur.push(i);
+                            }
+                        }
+                        if !cur.is_empty() {
+                            rows.push(cur);
+                        }
+                        let chips_h = rows.len() as f32 * chip_h
+                            + rows.len().saturating_sub(1) as f32 * chip_row_gap;
+                        let badge_sz = 44.0;
+                        let block_h = badge_sz + 16.0 + head_h + 10.0 + sub_h + 24.0 + chips_h;
+                        let block_top = (main_rect.y + (visible_h - block_h) * 0.5)
+                            .max(main_rect.y + 16.0)
+                            .round();
+                        let center_x = msg_rect.x + msg_rect.w * 0.5;
+                        {
+                            let dl = ui.draw_list_mut();
+                            let bc = (center_x, block_top + badge_sz * 0.5);
+                            dl.circle(bc, badge_sz * 0.5, Color::rgba(26, 26, 26, 255), 40);
+                            dl.round_ring(
+                                Rect::new(
+                                    bc.0 - badge_sz * 0.5,
+                                    bc.1 - badge_sz * 0.5,
+                                    badge_sz,
+                                    badge_sz,
+                                ),
+                                badge_sz * 0.5,
+                                1.0,
+                                BORDER_SUBTLE,
+                            );
+                            icons::draw_chat_bubble(dl, bc, 25.0, Color::rgba(196, 196, 196, 255));
+                        }
+                        let mut ly = block_top + badge_sz + 16.0;
+                        let head_x = (center_x - head_w * 0.5).round();
+                        ui.label(
+                            Rect::new(head_x, ly, head_w + 4.0, head_h),
+                            heading,
+                            h_st.color(FG_TEXT).vcenter(true),
+                        );
+                        ly += head_h + 10.0;
+                        let sub_x = (center_x - sub_w * 0.5).round();
+                        ui.label_wrapped(
+                            Rect::new(sub_x, ly, sub_w, sub_h + 1.0),
+                            subtitle,
+                            sub_st
+                                .color(Color::rgba(150, 150, 150, 255))
+                                .align(dream::ui::font::Align::Center)
+                                .vcenter(false),
+                        );
+                        ly += sub_h + 24.0;
+                        for row in &rows {
+                            let row_w = row.iter().map(|i| chip_ws[*i]).sum::<f32>()
+                                + chip_gap * row.len().saturating_sub(1) as f32;
+                            let mut cx = (center_x - row_w * 0.5).round();
+                            for &i in row {
+                                let r = Rect::new(cx, ly, chip_ws[i], chip_h);
+                                let mut hit = hit_rect(ui, r);
+                                if modal_blocking {
+                                    hit.hovered = false;
+                                    hit.clicked = false;
+                                }
+                                if hit.hovered {
+                                    pointer_cursor = true;
+                                }
+                                let hov = self.anim_hover(
+                                    &format!("chat_sugg_{i}"),
+                                    hit.hovered,
+                                    dt,
+                                    &mut animating,
+                                );
+                                let fill = lerp_color(
+                                    Color::rgba(25, 25, 25, 255),
+                                    Color::rgba(36, 36, 36, 255),
+                                    hov,
+                                );
+                                let ring =
+                                    lerp_color(BORDER_SUBTLE, Color::rgba(84, 84, 84, 255), hov);
+                                {
+                                    let dl = ui.draw_list_mut();
+                                    dl.round_rect(r, chip_h * 0.5, fill);
+                                    dl.round_ring(r, chip_h * 0.5, 1.0, ring);
+                                }
+                                ui.label(
+                                    Rect::new(r.x + chip_pad_x, r.y, r.w - chip_pad_x * 2.0, r.h),
+                                    suggestions[i],
+                                    chip_st
+                                        .color(lerp_color(
+                                            Color::rgba(188, 188, 188, 255),
+                                            FG_TEXT,
+                                            hov,
+                                        ))
+                                        .vcenter(true)
+                                        .align(dream::ui::font::Align::Center),
+                                );
+                                if hit.clicked {
+                                    self.composer_text = suggestions[i].to_string();
+                                    self.composer_cursor = self.composer_text.len();
+                                    self.composer_anchor = self.composer_cursor;
+                                    self.composer_focused = true;
+                                    self.main_pane_focused = false;
+                                    self.composer_selecting = false;
+                                    self.composer_desired_x = None;
+                                    animating = true;
+                                }
+                                cx += chip_ws[i] + chip_gap;
+                            }
+                            ly += chip_h + chip_row_gap;
+                        }
                     } else {
+                        let h_st = ui.type_style(TypeRole::Title).size(22.0);
+                        let tw = ui.measure(&p_name, h_st.font, h_st.size).0.ceil();
+                        let icon_sz = 34.0;
+                        let gap = 10.0;
+                        let row_h = 36.0;
+                        let row_w = icon_sz + gap + tw;
+                        let row_x = (msg_rect.x + (msg_rect.w - row_w) * 0.5).round();
+                        let row_y = (main_rect.y + visible_h * 0.5 - row_h * 0.5).round();
+                        let empty_c = Color::rgba(116, 116, 116, 255);
                         ui.icon_fit(
                             Rect::new(row_x, row_y, icon_sz, row_h),
                             Icon::Folder,
@@ -4107,12 +5096,12 @@ impl UiApp for BlackwallApp {
                             empty_c,
                             IconFit::Grid,
                         );
+                        ui.label(
+                            Rect::new(row_x + icon_sz + gap, row_y, tw + 4.0, row_h),
+                            &p_name,
+                            h_st.color(empty_c).vcenter(true),
+                        );
                     }
-                    ui.label(
-                        Rect::new(row_x + icon_sz + gap, row_y, tw + 4.0, row_h),
-                        &p_name,
-                        h_st.color(empty_c).vcenter(true),
-                    );
                 }
                 // Move the active thread's messages out for the duration of
                 // the frame instead of deep-cloning every string on every
@@ -4186,60 +5175,98 @@ impl UiApp for BlackwallApp {
                         let y_off = (1.0 - a_e) * 10.0;
                         let body_st = ui.type_style(TypeRole::Body);
                         let text = m.content.trim();
+                        let has_text = !text.is_empty();
                         let pad_x = 14.0;
                         let pad_y = 10.0;
                         let max_inner_w = (col_w * 0.78 - pad_x * 2.0).max(80.0);
                         let line_adv = ui
                             .wrapped_line_advance(body_st.font, body_st.size, body_st.line_height)
                             .max(1.0);
-                        let mut user_lines = markdown::plain_text_lines(
-                            ui,
-                            text,
-                            body_st.font,
-                            body_st.size,
-                            body_st.line_height,
-                            max_inner_w,
-                            0.0,
-                            0.0,
-                        );
-                        let inner_w = user_lines
-                            .iter()
-                            .map(|l| l.w)
-                            .fold(1.0f32, f32::max)
-                            .ceil();
-                        let line_count = user_lines.len().max(1) as f32;
-                        let mh = line_count * line_adv;
-                        let optical_h = (line_count - 1.0) * line_adv + body_st.size;
-                        let bw = (inner_w + pad_x * 2.0).round();
-                        let bh = (optical_h + pad_y * 2.0).round();
-                        let br = Rect::new((col_x + col_w - bw).round(), my + y_off, bw, bh);
-                        let ox = br.x + pad_x;
-                        let oy = br.y + (bh - mh) * 0.5;
-                        for line in &mut user_lines {
-                            line.x += ox;
-                            line.y += oy;
-                            for c in &mut line.chunks {
-                                c.x += ox;
-                            }
-                        }
-                        if br.y + br.h >= msg_rect.y - 24.0
-                            && br.y <= msg_rect.y + msg_rect.h + 24.0
-                        {
-                            {
-                                let dl = ui.draw_list_mut();
-                                dl.round_rect(br, 12.0, with_alpha(BG_USER_MSG, a_e));
-                            }
-                            markdown::draw_selectable_lines(
+                        let mut bubble_h = 0.0f32;
+                        if has_text {
+                            let mut user_lines = markdown::plain_text_lines(
                                 ui,
-                                &user_lines,
-                                FG_TEXT,
-                                a_e,
-                                msg_rect.y - 24.0,
-                                msg_rect.y + msg_rect.h + 24.0,
+                                text,
+                                body_st.font,
+                                body_st.size,
+                                body_st.line_height,
+                                max_inner_w,
+                                0.0,
+                                0.0,
                             );
+                            let inner_w =
+                                user_lines.iter().map(|l| l.w).fold(1.0f32, f32::max).ceil();
+                            let line_count = user_lines.len().max(1) as f32;
+                            let mh = line_count * line_adv;
+                            let optical_h = (line_count - 1.0) * line_adv + body_st.size;
+                            let bw = (inner_w + pad_x * 2.0).round();
+                            bubble_h = (optical_h + pad_y * 2.0).round();
+                            let br =
+                                Rect::new((col_x + col_w - bw).round(), my + y_off, bw, bubble_h);
+                            let ox = br.x + pad_x;
+                            let oy = br.y + (bubble_h - mh) * 0.5;
+                            for line in &mut user_lines {
+                                line.x += ox;
+                                line.y += oy;
+                                for c in &mut line.chunks {
+                                    c.x += ox;
+                                }
+                            }
+                            if br.y + br.h >= msg_rect.y - 24.0
+                                && br.y <= msg_rect.y + msg_rect.h + 24.0
+                            {
+                                {
+                                    let dl = ui.draw_list_mut();
+                                    dl.round_rect(br, 12.0, with_alpha(BG_USER_MSG, a_e));
+                                }
+                                markdown::draw_selectable_lines(
+                                    ui,
+                                    &user_lines,
+                                    FG_TEXT,
+                                    a_e,
+                                    msg_rect.y - 24.0,
+                                    msg_rect.y + msg_rect.h + 24.0,
+                                );
+                            }
+                            selectable_lines.extend(user_lines);
                         }
-                        selectable_lines.extend(user_lines);
-                        my += bh + 14.0;
+                        if m.attachments.is_empty() {
+                            my += bubble_h + 14.0;
+                        } else {
+                            // User uploads appear below their bubble, aligned
+                            // right. They are drawn as separate cards/media so
+                            // the selectable text geometry above stays exact.
+                            let base = my + bubble_h + if has_text { 8.0 } else { 0.0 };
+                            let max_w = ((col_w * 0.72).min(320.0)).max(160.0);
+                            let gpu_ctx = cx.renderer().context();
+                            let mut ay = base;
+                            for (ai, path) in m.attachments.iter().enumerate() {
+                                if ai > 0 {
+                                    ay += 8.0;
+                                }
+                                let att_key = format!("uatt_{tid_key}_{mi}_{ai}");
+                                let consumed = self.draw_inline_attachment(
+                                    ui,
+                                    gpu_ctx,
+                                    path,
+                                    None,
+                                    col_x + col_w,
+                                    ay + y_off,
+                                    max_w,
+                                    260.0,
+                                    true,
+                                    a_e,
+                                    &att_key,
+                                    msg_rect.y - 24.0,
+                                    msg_rect.y + msg_rect.h + 24.0,
+                                    dt,
+                                    &mut animating,
+                                    &mut pointer_cursor,
+                                );
+                                ay += consumed;
+                            }
+                            my = ay + 14.0;
+                        }
                     } else if m.role == "error" {
                         let err_r = Rect::new(col_x, my, col_w, 24.0);
                         ui.layout_root(err_r, Style::row().fill().align(Align::Center), |ui| {
@@ -4431,7 +5458,15 @@ impl UiApp for BlackwallApp {
                         if show_working {
                             let expanded = self.expanded_working.contains(&mi);
                             let is_working = is_last && streaming && m.content.is_empty();
-                            let label = if is_working { "Working…" } else { "Worked" };
+                            // Chat reads like a conversation ("Handled"); Work
+                            // keeps its established "Worked" label.
+                            let label = if is_working {
+                                "Working…"
+                            } else if is_chat_mode {
+                                "Handled"
+                            } else {
+                                "Worked"
+                            };
                             let body_px = ui.theme().tokens.type_style(TypeRole::Body).size;
                             let lbl_w = ui.measure(label, FontId(0), body_px).0.ceil();
                             let hdr_w = 26.0 + lbl_w + 26.0;
@@ -4729,7 +5764,58 @@ impl UiApp for BlackwallApp {
                             );
                             my += consumed;
                         }
-                        my += 12.0;
+
+                        // Inline media / file cards the assistant shared into
+                        // this turn (or legacy media on the assistant message).
+                        // They follow the final text and participate in the
+                        // measured conversation height so scrolling and
+                        // follow-bottom stay exact.
+                        let inline_items = assistant_inline_items(m);
+                        if inline_items.is_empty() {
+                            my += 12.0;
+                        } else {
+                            if !m.content.is_empty() {
+                                my += 8.0;
+                            }
+                            let gpu_ctx = cx.renderer().context();
+                            let max_w = col_w.min(420.0).max(80.0);
+                            for (ai, (path, caption)) in inline_items.iter().enumerate() {
+                                if ai > 0 {
+                                    my += 8.0;
+                                }
+                                let att_key = format!("{tid_key}:{mi}:att:{ai}");
+                                let att_a = if let Some(&t0) = self.msg_appear.get(&att_key) {
+                                    let raw = (t0.elapsed().as_secs_f32() / 0.24).clamp(0.0, 1.0);
+                                    if raw < 1.0 {
+                                        animating = true;
+                                    }
+                                    1.0 - (1.0 - raw).powi(3)
+                                } else {
+                                    1.0
+                                };
+                                let y_off = (1.0 - att_a) * 8.0;
+                                let consumed = self.draw_inline_attachment(
+                                    ui,
+                                    gpu_ctx,
+                                    path,
+                                    caption.as_deref(),
+                                    col_x,
+                                    my + y_off,
+                                    max_w,
+                                    320.0,
+                                    false,
+                                    att_a,
+                                    &att_key,
+                                    msg_rect.y - 24.0,
+                                    msg_rect.y + msg_rect.h + 24.0,
+                                    dt,
+                                    &mut animating,
+                                    &mut pointer_cursor,
+                                );
+                                my += consumed;
+                            }
+                            my += 12.0;
+                        }
                     }
                 }
                 let selection_blocked = modal_layer_active(self.show_settings, self.settings_t)
@@ -5299,9 +6385,14 @@ impl UiApp for BlackwallApp {
                 );
             }
             if self.composer_text.is_empty() {
+                let placeholder = if self.store.is_chat_mode() {
+                    "Ask anything or tell me what to make…"
+                } else {
+                    "Type here"
+                };
                 ui.label(
                     input_rect,
-                    "Type here",
+                    placeholder,
                     body_st_composer.color(FG_MUTED).vcenter(false),
                 );
             } else {
@@ -5948,9 +7039,8 @@ impl UiApp for BlackwallApp {
                                 self.selected_provider = pi;
                                 self.selected_model = mi;
                                 let levels = self.available_reasoning_levels();
-                                let fallback = self
-                                    .selected_reasoning
-                                    .min(levels.len().saturating_sub(1));
+                                let fallback =
+                                    self.selected_reasoning.min(levels.len().saturating_sub(1));
                                 self.selected_reasoning = previous_level
                                     .and_then(|level| {
                                         levels.iter().position(|l| l.eq_ignore_ascii_case(&level))
@@ -7941,11 +9031,13 @@ impl UiApp for BlackwallApp {
 #[cfg(test)]
 mod tests {
     use super::{
-        TextPoint, TRANSPARENT, activity_tail_preview, advance_fade, modal_layer_active,
-        pane_typing_should_focus_composer, resolve_thread_selection, selection_text_between,
-        split_retracted_reply, with_alpha,
+        InlineKind, TRANSPARENT, TextPoint, activity_tail_preview, advance_fade,
+        assistant_inline_items, format_inline_file_size, inline_file_tile_label, inline_image_fit,
+        inline_kind, inline_meta_line, modal_layer_active, pane_typing_should_focus_composer,
+        resolve_thread_selection, selection_text_between, split_retracted_reply, with_alpha,
     };
     use crate::config::{AppConfig, ProviderConfig};
+    use crate::store::{ChatAttachment, StoredMessage};
     use dream::ui::Color;
 
     #[test]
@@ -8149,5 +9241,92 @@ mod tests {
         assert_eq!(selection_text_between(&lines, p(1, 3), p(1, 3)), "");
         assert_eq!(selection_text_between(&lines, p(2, 0), p(2, 2)), "h");
         assert_eq!(selection_text_between(&lines, p(2, 0), p(2, 3)), "hé");
+    }
+
+    #[test]
+    fn inline_image_fit_preserves_aspect_within_the_media_box() {
+        // Landscape 16:9 fills the 420px assistant width and keeps its ratio.
+        let (w, h) = inline_image_fit(1200, 675, 420.0, 320.0);
+        assert_eq!((w, h), (420.0, 236.0));
+        // Portrait is height-limited instead of overflowing the 320px cap.
+        let (w, h) = inline_image_fit(600, 900, 420.0, 320.0);
+        assert_eq!(h, 320.0);
+        assert!((w - 213.0).abs() <= 1.0, "portrait width {w}");
+        assert!(w <= 420.0 && h <= 320.0);
+        // Small images are never upscaled or blurred.
+        assert_eq!(inline_image_fit(64, 48, 420.0, 320.0), (64.0, 48.0));
+        // Extreme panoramas stay legible and inside the box.
+        let (w, h) = inline_image_fit(4000, 100, 420.0, 320.0);
+        assert_eq!((w, h), (420.0, 28.0));
+        let (w, h) = inline_image_fit(100, 4000, 420.0, 320.0);
+        assert_eq!((w, h), (28.0, 320.0));
+        // Degenerate dimensions never produce a zero-sized/NaN rect.
+        let (w, h) = inline_image_fit(0, 0, 420.0, 320.0);
+        assert!(w >= 1.0 && h >= 1.0 && w <= 420.0 && h <= 320.0);
+    }
+
+    #[test]
+    fn inline_attachment_kinds_map_to_images_videos_and_file_cards() {
+        assert_eq!(inline_kind("/tmp/photo.png"), InlineKind::Image);
+        assert_eq!(inline_kind("/tmp/photo.JPG"), InlineKind::Image);
+        assert_eq!(inline_kind("/tmp/anim.gif"), InlineKind::Image);
+        assert_eq!(inline_kind("/tmp/clip.mp4"), InlineKind::Video);
+        assert_eq!(inline_kind("/tmp/clip.webm"), InlineKind::Video);
+        assert_eq!(inline_kind("/tmp/notes.md"), InlineKind::File);
+        assert_eq!(inline_kind("/tmp/report.pdf"), InlineKind::File);
+        assert_eq!(inline_kind("/tmp/voice.mp3"), InlineKind::File);
+        assert_eq!(inline_kind("/tmp/archive.xyz"), InlineKind::File);
+    }
+
+    #[test]
+    fn assistant_inline_items_keeps_shared_order_and_skips_duplicate_or_user_files() {
+        let msg = StoredMessage {
+            role: "assistant".into(),
+            content: "done".into(),
+            reasoning: String::new(),
+            attachments: vec![
+                "/a/one.png".into(),
+                "/a/dup.png".into(),
+                "/a/notes.txt".into(),
+            ],
+            tool_events: Vec::new(),
+            chat_attachments: vec![
+                ChatAttachment {
+                    path: "/a/dup.png".into(),
+                    caption: Some("  shared first  ".into()),
+                },
+                ChatAttachment {
+                    path: "/a/clip.mp4".into(),
+                    caption: Some("   ".into()),
+                },
+            ],
+        };
+        let items = assistant_inline_items(&msg);
+        assert_eq!(
+            items,
+            vec![
+                ("/a/dup.png".to_string(), Some("shared first".to_string())),
+                ("/a/clip.mp4".to_string(), None),
+                ("/a/one.png".to_string(), None),
+            ]
+        );
+    }
+
+    #[test]
+    fn inline_file_card_meta_and_tile_labels_are_compact() {
+        assert_eq!(format_inline_file_size(512), "512 B");
+        assert_eq!(format_inline_file_size(2048), "2 KB");
+        assert_eq!(format_inline_file_size(5 * 1024 * 1024), "5.0 MB");
+        assert_eq!(
+            inline_meta_line("/tmp/report.pdf", Some(2_400_000)),
+            "File · PDF · 2.3 MB"
+        );
+        assert_eq!(
+            inline_meta_line("/tmp/voice.mp3", Some(12_000)),
+            "Audio · MP3 · 12 KB"
+        );
+        assert_eq!(inline_file_tile_label("/tmp/report.pdf"), "PDF");
+        assert_eq!(inline_file_tile_label("/tmp/voice.mp3"), "MP3");
+        assert_eq!(inline_file_tile_label("/tmp/README"), "FILE");
     }
 }

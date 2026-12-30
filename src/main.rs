@@ -1,12 +1,15 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 mod builtin;
+mod chat;
 mod compaction;
 mod config;
+mod desktop;
 mod harness;
 mod lifecycle;
 mod mcp;
 mod media;
+mod memory;
 mod shortcut;
 mod skill_manager;
 mod skills;

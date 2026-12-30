@@ -95,7 +95,11 @@ fn os_label() -> &'static str {
 
 /// Discovers `AGENTS.md` and `SKILL.md` files inside the project root and configured
 /// skills directories, keeping ordering deterministic for prompt cache stability.
-pub fn discover_skills(skills_dirs: &[String], project_dir: &str, managed_dir: &Path) -> Vec<Skill> {
+pub fn discover_skills(
+    skills_dirs: &[String],
+    project_dir: &str,
+    managed_dir: &Path,
+) -> Vec<Skill> {
     let mut found: Vec<Skill> = BUILTIN_SKILLS
         .iter()
         .map(|(name, content)| Skill {
@@ -289,7 +293,21 @@ fn clip_one_line(s: &str, max_chars: usize) -> String {
 /// loaded on demand with `manage_skills action=get`. This keeps every ordinary
 /// request's static prefix small and avoids flooding context with skill bodies
 /// the model may never need.
+#[allow(dead_code)]
 pub fn build_runtime_context(skills: &[Skill], project_dir: &str, date: &str) -> String {
+    build_runtime_context_for(skills, project_dir, date, false)
+}
+
+/// Mode-aware runtime snapshot. Chat mode adds the personal-agent framing and
+/// explains that the workspace is the user's visible Chat workspace. The core
+/// prompt prefix above it stays identical; this lives after it as a user-role
+/// snapshot, so Work and Chat each keep a warm, stable prefix.
+pub fn build_runtime_context_for(
+    skills: &[Skill],
+    project_dir: &str,
+    date: &str,
+    chat: bool,
+) -> String {
     let mut out = String::with_capacity(1536);
     out.push_str(RUNTIME_CONTEXT_MARKER);
     out.push_str(
@@ -299,6 +317,11 @@ pub fn build_runtime_context(skills: &[Skill], project_dir: &str, date: &str) ->
         "- Workspace: {project_dir}\n- OS: {}\n- Date (UTC): {date}\n",
         os_label()
     ));
+    if chat {
+        out.push_str(
+            "- Mode: Chat — personal-agent conversation. Use tools directly on the user's behalf; the workspace above is the visible Chat workspace for files you create. Use send_file to show images or deliver files in chat. Durable memory is automatic: use the memory tool to save facts, preferences, and notes, and rely on the recall block when it appears.\n",
+        );
+    }
     let mut agents_added = false;
     let mut catalog = String::new();
     for skill in skills {
@@ -335,8 +358,13 @@ pub fn build_runtime_context(skills: &[Skill], project_dir: &str, date: &str) ->
     out
 }
 
+#[allow(dead_code)]
 pub fn runtime_context_for(skills: &[Skill], project_dir: &str) -> String {
     build_runtime_context(skills, project_dir, &today_utc_ymd())
+}
+
+pub fn runtime_context_for_mode(skills: &[Skill], project_dir: &str, chat: bool) -> String {
+    build_runtime_context_for(skills, project_dir, &today_utc_ymd(), chat)
 }
 
 #[cfg(test)]
@@ -424,12 +452,28 @@ mod tests {
     }
 
     #[test]
-    fn runtime_context_injects_agents_md_but_only_skill_catalogs() {
-        let skills = discover_skills(
+    fn chat_runtime_context_identifies_mode_and_keeps_work_snapshot_unchanged() {
+        let work = build_runtime_context_for(&[], "C:\\work", "2026-12-19", false);
+        let chat = build_runtime_context_for(
             &[],
-            "C:\\proj-a",
-            &Path::new("C:\\nonexistent-managed-dir"),
+            "C:\\Users\\me\\Documents\\Blackwall",
+            "2026-12-19",
+            true,
         );
+        assert!(!work.contains("Mode: Chat"));
+        assert!(chat.contains("Workspace: C:\\Users\\me\\Documents\\Blackwall"));
+        assert!(chat.contains("Mode: Chat"));
+        assert!(chat.contains("send_file"));
+        assert_eq!(
+            build_runtime_context_for(&[], "C:\\work", "2026-12-19", false),
+            work,
+            "Work snapshot must remain byte-identical"
+        );
+    }
+
+    #[test]
+    fn runtime_context_injects_agents_md_but_only_skill_catalogs() {
+        let skills = discover_skills(&[], "C:\\proj-a", &Path::new("C:\\nonexistent-managed-dir"));
         let mut skills = skills;
         skills.push(Skill {
             name: "project/AGENTS.md".into(),
@@ -447,9 +491,15 @@ mod tests {
         assert!(ctx.contains("AGENTS_BODY_ALWAYS_ACTIVE"));
         assert!(ctx.contains("`example`"));
         assert!(ctx.contains("Example skill."));
-        assert!(!ctx.contains("SECRET_BODY_NOT_INJECTED"), "skill body must load on demand");
+        assert!(
+            !ctx.contains("SECRET_BODY_NOT_INJECTED"),
+            "skill body must load on demand"
+        );
         assert!(ctx.contains("builtin/mcp-servers"));
         assert!(ctx.contains("builtin/skill-manager"));
-        assert!(!ctx.contains("Never tell the user to restart Blackwall"), "builtin skill bodies are lazy too");
+        assert!(
+            !ctx.contains("Never tell the user to restart Blackwall"),
+            "builtin skill bodies are lazy too"
+        );
     }
 }

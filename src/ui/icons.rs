@@ -1,5 +1,5 @@
 use dream::gfx::GpuContext;
-use dream::texture::{decode_rgba8, GpuTexture, SamplerDesc, TextureFormat, TextureOptions};
+use dream::texture::{GpuTexture, SamplerDesc, TextureFormat, TextureOptions, decode_rgba8};
 use dream::ui::draw::DrawList;
 use dream::ui::{Color, Rect};
 use std::sync::Arc;
@@ -388,10 +388,162 @@ fn read_media_bytes(path: &str) -> Option<Vec<u8>> {
         .extension()
         .and_then(|e| e.to_str())
         .map(|e| e.to_ascii_lowercase())?;
-    if !matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp") {
+    if !matches!(
+        ext.as_str(),
+        "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp"
+    ) {
         return None;
     }
     std::fs::read(path).ok()
+}
+
+/// Cheap header-only intrinsic dimensions for common image encodings (PNG,
+/// JPEG, GIF, WebP, BMP). Inline chat media uses this to reserve the exact
+/// aspect-ratio box before (and without) decoding pixels, so off-screen images
+/// keep a stable layout and are never decoded just to be measured.
+pub fn probe_image_size(path: &str) -> Option<(u32, u32)> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(path).ok()?;
+    // JPEG headers (EXIF/ICC) can be sizable; 512 KiB covers normal camera
+    // files without reading whole images into memory.
+    let mut buf = vec![0u8; 512 * 1024];
+    let mut n = 0usize;
+    loop {
+        match file.read(&mut buf[n..]) {
+            Ok(0) => break,
+            Ok(k) => {
+                n += k;
+                if n == buf.len() {
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    probe_image_size_bytes(&buf[..n])
+}
+
+fn probe_image_size_bytes(data: &[u8]) -> Option<(u32, u32)> {
+    // PNG: 8-byte signature, then IHDR length + fourcc, width/height big-endian.
+    if data.len() >= 24
+        && data[..8] == [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]
+        && &data[12..16] == b"IHDR"
+    {
+        let w = u32::from_be_bytes([data[16], data[17], data[18], data[19]]);
+        let h = u32::from_be_bytes([data[20], data[21], data[22], data[23]]);
+        return (w > 0 && h > 0).then_some((w, h));
+    }
+    // GIF: logical screen descriptor holds little-endian width/height.
+    if data.len() >= 10 && (&data[..6] == b"GIF87a" || &data[..6] == b"GIF89a") {
+        let w = u16::from_le_bytes([data[6], data[7]]) as u32;
+        let h = u16::from_le_bytes([data[8], data[9]]) as u32;
+        return (w > 0 && h > 0).then_some((w, h));
+    }
+    // BMP: BITMAPINFOHEADER width/height are signed 32-bit LE (height may be negative).
+    if data.len() >= 26 && &data[..2] == b"BM" {
+        let w = i32::from_le_bytes([data[18], data[19], data[20], data[21]]);
+        let h = i32::from_le_bytes([data[22], data[23], data[24], data[25]]);
+        let (w, h) = (w.unsigned_abs(), h.unsigned_abs());
+        return (w > 0 && h > 0).then_some((w, h));
+    }
+    // WebP: RIFF container; dimensions live in the first chunk.
+    if data.len() >= 16 && &data[..4] == b"RIFF" && &data[8..12] == b"WEBP" {
+        return probe_webp_size(data);
+    }
+    // JPEG: walk segments until a Start-Of-Frame marker.
+    if data.len() >= 4 && data[0] == 0xff && data[1] == 0xd8 {
+        return probe_jpeg_size(data);
+    }
+    None
+}
+
+fn probe_jpeg_size(data: &[u8]) -> Option<(u32, u32)> {
+    let mut i = 2usize;
+    while i + 2 <= data.len() {
+        if data[i] != 0xff {
+            i += 1;
+            continue;
+        }
+        while i < data.len() && data[i] == 0xff {
+            i += 1;
+        }
+        if i >= data.len() {
+            break;
+        }
+        let marker = data[i];
+        i += 1;
+        match marker {
+            // Standalone markers without a payload length.
+            0xd8 | 0x01 | 0xd0..=0xd7 => continue,
+            // End of image / start of scan: no frame header ahead.
+            0xd9 | 0xda => break,
+            _ => {}
+        }
+        if i + 2 > data.len() {
+            break;
+        }
+        let seg_len = u16::from_be_bytes([data[i], data[i + 1]]) as usize;
+        if seg_len < 2 {
+            break;
+        }
+        let is_sof = matches!(
+            marker,
+            0xc0..=0xc3 | 0xc5..=0xc7 | 0xc9..=0xcb | 0xcd..=0xcf
+        );
+        if is_sof {
+            // Length (2), precision (1), height (2), width (2).
+            if i + 7 <= data.len() {
+                let h = u16::from_be_bytes([data[i + 3], data[i + 4]]) as u32;
+                let w = u16::from_be_bytes([data[i + 5], data[i + 6]]) as u32;
+                return (w > 0 && h > 0).then_some((w, h));
+            }
+            return None;
+        }
+        i += seg_len;
+    }
+    None
+}
+
+fn probe_webp_size(data: &[u8]) -> Option<(u32, u32)> {
+    if data.len() < 20 {
+        return None;
+    }
+    match &data[12..16] {
+        // Lossy: frame tag (3) + start code (3), then 14-bit width/height.
+        b"VP8 " => {
+            if data.len() >= 30 {
+                let w = u16::from_le_bytes([data[26], data[27]]) as u32 & 0x3fff;
+                let h = u16::from_le_bytes([data[28], data[29]]) as u32 & 0x3fff;
+                return (w > 0 && h > 0).then_some((w, h));
+            }
+            None
+        }
+        // Lossless: signature byte 0x2f then packed 14-bit width-1/height-1.
+        b"VP8L" => {
+            if data.len() >= 25 && data[20] == 0x2f {
+                let b0 = data[21] as u32;
+                let b1 = data[22] as u32;
+                let b2 = data[23] as u32;
+                let b3 = data[24] as u32;
+                let w = (b0 | ((b1 & 0x3f) << 8)) + 1;
+                let h = ((b1 >> 6) | (b2 << 2) | ((b3 & 0x0f) << 10)) + 1;
+                return (w > 0 && h > 0).then_some((w, h));
+            }
+            None
+        }
+        // Extended: canvas width-1 / height-1 as 24-bit little-endian.
+        b"VP8X" => {
+            if data.len() >= 30 {
+                let w =
+                    (data[24] as u32 | ((data[25] as u32) << 8) | ((data[26] as u32) << 16)) + 1;
+                let h =
+                    (data[27] as u32 | ((data[28] as u32) << 8) | ((data[29] as u32) << 16)) + 1;
+                return (w > 0 && h > 0).then_some((w, h));
+            }
+            None
+        }
+        _ => None,
+    }
 }
 
 /// Decode an image or video still-frame attachment into a square center-cropped rounded-corner thumbnail texture.
@@ -509,7 +661,14 @@ pub fn load_preview_tex(ctx: &Arc<GpuContext>, path: &str) -> Option<(Arc<GpuTex
         sampler: SamplerDesc::default(),
         mip_levels: Some(1),
     };
-    let tex = Arc::new(GpuTexture::from_rgba8(ctx, "att/preview", &pixels, dw, dh, opts));
+    let tex = Arc::new(GpuTexture::from_rgba8(
+        ctx,
+        "att/preview",
+        &pixels,
+        dw,
+        dh,
+        opts,
+    ));
     Some((tex, dw, dh))
 }
 
@@ -547,7 +706,13 @@ fn load_png_tex(ctx: &Arc<GpuContext>, label: &str, bytes: &[u8]) -> Arc<GpuText
     ))
 }
 
-fn draw_tex_centered(dl: &mut DrawList, tex: &Arc<GpuTexture>, container: Rect, size: f32, color: Color) {
+fn draw_tex_centered(
+    dl: &mut DrawList,
+    tex: &Arc<GpuTexture>,
+    container: Rect,
+    size: f32,
+    color: Color,
+) {
     let x = (container.x + (container.w - size) * 0.5).floor();
     let y = (container.y + (container.h - size) * 0.5).floor();
     dl.image(Rect::new(x, y, size, size), tex, color);
@@ -582,28 +747,116 @@ pub struct BrandIcons {
 impl BrandIcons {
     pub fn load(ctx: &Arc<GpuContext>) -> Self {
         Self {
-            qwen: load_png_tex(ctx, "brand/qwen", include_bytes!("../../assets/brands/png/qwen.png")),
-            meta: load_png_tex(ctx, "brand/meta", include_bytes!("../../assets/brands/png/meta.png")),
-            gemini: load_png_tex(ctx, "brand/gemini", include_bytes!("../../assets/brands/png/gemini.png")),
-            claude: load_png_tex(ctx, "brand/claude", include_bytes!("../../assets/brands/png/claude.png")),
-            openai: load_png_tex(ctx, "brand/openai", include_bytes!("../../assets/brands/png/openai.png")),
-            deepseek: load_png_tex(ctx, "brand/deepseek", include_bytes!("../../assets/brands/png/deepseek.png")),
-            mistral: load_png_tex(ctx, "brand/mistral", include_bytes!("../../assets/brands/png/mistral.png")),
-            grok: load_png_tex(ctx, "brand/grok", include_bytes!("../../assets/brands/png/grok.png")),
-            openrouter: load_png_tex(ctx, "brand/openrouter", include_bytes!("../../assets/brands/png/openrouter.png")),
-            nvidia: load_png_tex(ctx, "brand/nvidia", include_bytes!("../../assets/brands/png/nvidia.png")),
-            ollama: load_png_tex(ctx, "brand/ollama", include_bytes!("../../assets/brands/png/ollama.png")),
-            huggingface: load_png_tex(ctx, "brand/huggingface", include_bytes!("../../assets/brands/png/huggingface.png")),
-            opencode: load_png_tex(ctx, "brand/opencode", include_bytes!("../../assets/brands/png/opencode.png")),
-            commandcode: load_png_tex(ctx, "brand/commandcode", include_bytes!("../../assets/brands/png/commandcode.png")),
-            blackwall: load_srgb_png_tex(ctx, "brand/blackwall", include_bytes!("../../assets/brands/png/blackwall.png")),
-            brain: load_png_tex(ctx, "ui/brain", include_bytes!("../../assets/icons/png/brain.png")),
-            globe: load_png_tex(ctx, "ui/globe", include_bytes!("../../assets/icons/png/globe.png")),
-            cpu: load_png_tex(ctx, "ui/cpu", include_bytes!("../../assets/icons/png/cpu.png")),
-            search: load_png_tex(ctx, "ui/search", include_bytes!("../../assets/icons/png/search.png")),
-            pin: load_png_tex(ctx, "ui/pin", include_bytes!("../../assets/icons/png/pin.png")),
-            pin_filled: load_png_tex(ctx, "ui/pin-filled", include_bytes!("../../assets/icons/png/pin_filled.png")),
-            trash: load_png_tex(ctx, "ui/trash", include_bytes!("../../assets/icons/png/trash.png")),
+            qwen: load_png_tex(
+                ctx,
+                "brand/qwen",
+                include_bytes!("../../assets/brands/png/qwen.png"),
+            ),
+            meta: load_png_tex(
+                ctx,
+                "brand/meta",
+                include_bytes!("../../assets/brands/png/meta.png"),
+            ),
+            gemini: load_png_tex(
+                ctx,
+                "brand/gemini",
+                include_bytes!("../../assets/brands/png/gemini.png"),
+            ),
+            claude: load_png_tex(
+                ctx,
+                "brand/claude",
+                include_bytes!("../../assets/brands/png/claude.png"),
+            ),
+            openai: load_png_tex(
+                ctx,
+                "brand/openai",
+                include_bytes!("../../assets/brands/png/openai.png"),
+            ),
+            deepseek: load_png_tex(
+                ctx,
+                "brand/deepseek",
+                include_bytes!("../../assets/brands/png/deepseek.png"),
+            ),
+            mistral: load_png_tex(
+                ctx,
+                "brand/mistral",
+                include_bytes!("../../assets/brands/png/mistral.png"),
+            ),
+            grok: load_png_tex(
+                ctx,
+                "brand/grok",
+                include_bytes!("../../assets/brands/png/grok.png"),
+            ),
+            openrouter: load_png_tex(
+                ctx,
+                "brand/openrouter",
+                include_bytes!("../../assets/brands/png/openrouter.png"),
+            ),
+            nvidia: load_png_tex(
+                ctx,
+                "brand/nvidia",
+                include_bytes!("../../assets/brands/png/nvidia.png"),
+            ),
+            ollama: load_png_tex(
+                ctx,
+                "brand/ollama",
+                include_bytes!("../../assets/brands/png/ollama.png"),
+            ),
+            huggingface: load_png_tex(
+                ctx,
+                "brand/huggingface",
+                include_bytes!("../../assets/brands/png/huggingface.png"),
+            ),
+            opencode: load_png_tex(
+                ctx,
+                "brand/opencode",
+                include_bytes!("../../assets/brands/png/opencode.png"),
+            ),
+            commandcode: load_png_tex(
+                ctx,
+                "brand/commandcode",
+                include_bytes!("../../assets/brands/png/commandcode.png"),
+            ),
+            blackwall: load_srgb_png_tex(
+                ctx,
+                "brand/blackwall",
+                include_bytes!("../../assets/brands/png/blackwall.png"),
+            ),
+            brain: load_png_tex(
+                ctx,
+                "ui/brain",
+                include_bytes!("../../assets/icons/png/brain.png"),
+            ),
+            globe: load_png_tex(
+                ctx,
+                "ui/globe",
+                include_bytes!("../../assets/icons/png/globe.png"),
+            ),
+            cpu: load_png_tex(
+                ctx,
+                "ui/cpu",
+                include_bytes!("../../assets/icons/png/cpu.png"),
+            ),
+            search: load_png_tex(
+                ctx,
+                "ui/search",
+                include_bytes!("../../assets/icons/png/search.png"),
+            ),
+            pin: load_png_tex(
+                ctx,
+                "ui/pin",
+                include_bytes!("../../assets/icons/png/pin.png"),
+            ),
+            pin_filled: load_png_tex(
+                ctx,
+                "ui/pin-filled",
+                include_bytes!("../../assets/icons/png/pin_filled.png"),
+            ),
+            trash: load_png_tex(
+                ctx,
+                "ui/trash",
+                include_bytes!("../../assets/icons/png/trash.png"),
+            ),
         }
     }
 
@@ -630,11 +883,22 @@ impl BrandIcons {
         } else {
             color
         };
-        let size = if brand == ModelBrand::Blackwall { 22.0 } else { 16.0 };
+        let size = if brand == ModelBrand::Blackwall {
+            22.0
+        } else {
+            16.0
+        };
         draw_tex_centered(dl, tex, container, size, draw_color);
     }
 
-    pub fn draw_ui(&self, dl: &mut DrawList, tex: &Arc<GpuTexture>, container: Rect, size: f32, color: Color) {
+    pub fn draw_ui(
+        &self,
+        dl: &mut DrawList,
+        tex: &Arc<GpuTexture>,
+        container: Rect,
+        size: f32,
+        color: Color,
+    ) {
         draw_tex_centered(dl, tex, container, size, color);
     }
 }
@@ -648,7 +912,10 @@ mod tests {
         // The built-in Blackwall provider serves an NVIDIA model: the model
         // icon must be NVIDIA, regardless of who serves it.
         assert_eq!(
-            ModelBrand::detect("nvidia/nemotron-3.5-bolt-e2b", Some("Nemotron 3.5 Bolt E2B")),
+            ModelBrand::detect(
+                "nvidia/nemotron-3.5-bolt-e2b",
+                Some("Nemotron 3.5 Bolt E2B")
+            ),
             Some(ModelBrand::Nvidia)
         );
         assert_eq!(
@@ -661,7 +928,10 @@ mod tests {
             ModelBrand::detect("openai/gpt-4o", None),
             ModelBrand::detect("gpt-4o-mini", None)
         );
-        assert_eq!(ModelBrand::detect("openai/gpt-4o", None), Some(ModelBrand::OpenAI));
+        assert_eq!(
+            ModelBrand::detect("openai/gpt-4o", None),
+            Some(ModelBrand::OpenAI)
+        );
         assert_eq!(
             ModelBrand::detect("meta-llama/llama-3.3-70b-instruct", None),
             Some(ModelBrand::Meta)
@@ -690,15 +960,24 @@ mod tests {
             ModelBrand::detect("mistralai/pixtral-12b", None),
             Some(ModelBrand::Mistral)
         );
-        assert_eq!(ModelBrand::detect("x-ai/grok-4", None), Some(ModelBrand::Grok));
-        assert_eq!(ModelBrand::detect("o3-mini", None), Some(ModelBrand::OpenAI));
+        assert_eq!(
+            ModelBrand::detect("x-ai/grok-4", None),
+            Some(ModelBrand::Grok)
+        );
+        assert_eq!(
+            ModelBrand::detect("o3-mini", None),
+            Some(ModelBrand::OpenAI)
+        );
     }
 
     #[test]
     fn unknown_origin_is_none_not_a_provider_guess() {
         // No curated icon for these labs: callers must not substitute the
         // serving provider's brand (detect() never sees the provider).
-        assert_eq!(ModelBrand::detect("moonshotai/kimi-k2-instruct", None), None);
+        assert_eq!(
+            ModelBrand::detect("moonshotai/kimi-k2-instruct", None),
+            None
+        );
         assert_eq!(ModelBrand::detect("microsoft/phi-4", None), None);
         assert_eq!(ModelBrand::detect("some-random-finetune-q8", None), None);
     }
@@ -713,5 +992,54 @@ mod tests {
             ModelBrand::detect_provider("OpenRouter", "https://openrouter.ai/api/v1"),
             Some(ModelBrand::OpenRouter)
         );
+    }
+
+    #[test]
+    fn image_headers_probe_exact_dimensions_without_decoding() {
+        // PNG: signature + IHDR chunk with big-endian width/height.
+        let mut png = vec![0u8; 24];
+        png[..8].copy_from_slice(&[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]);
+        png[12..16].copy_from_slice(b"IHDR");
+        png[16..20].copy_from_slice(&320u32.to_be_bytes());
+        png[20..24].copy_from_slice(&180u32.to_be_bytes());
+        assert_eq!(probe_image_size_bytes(&png), Some((320, 180)));
+
+        // GIF: logical screen descriptor little-endian width/height.
+        let mut gif = b"GIF89a".to_vec();
+        gif.extend_from_slice(&640u16.to_le_bytes());
+        gif.extend_from_slice(&480u16.to_le_bytes());
+        gif.extend_from_slice(&[0, 0, 0]);
+        assert_eq!(probe_image_size_bytes(&gif), Some((640, 480)));
+
+        // JPEG: SOF0 marker with segment length, precision, height, width.
+        let jpeg = [
+            0xff, 0xd8, 0xff, 0xc0, 0x00, 0x11, 0x08, 0x01, 0x2c, 0x02, 0x00,
+        ];
+        assert_eq!(probe_image_size_bytes(&jpeg), Some((512, 300)));
+
+        // WebP lossless: packed 14-bit (width - 1) / (height - 1).
+        let mut webp_l = vec![0u8; 25];
+        webp_l[..4].copy_from_slice(b"RIFF");
+        webp_l[8..12].copy_from_slice(b"WEBP");
+        webp_l[12..16].copy_from_slice(b"VP8L");
+        webp_l[20] = 0x2f;
+        webp_l[21] = 0xf3;
+        webp_l[22] = 0xc1;
+        webp_l[23] = 0x4a;
+        webp_l[24] = 0x00;
+        assert_eq!(probe_image_size_bytes(&webp_l), Some((500, 300)));
+
+        // WebP extended: 24-bit little-endian canvas width-1 / height-1.
+        let mut webp_x = vec![0u8; 30];
+        webp_x[..4].copy_from_slice(b"RIFF");
+        webp_x[8..12].copy_from_slice(b"WEBP");
+        webp_x[12..16].copy_from_slice(b"VP8X");
+        webp_x[24..27].copy_from_slice(&[0x1f, 0x03, 0x00]);
+        webp_x[27..30].copy_from_slice(&[0x57, 0x02, 0x00]);
+        assert_eq!(probe_image_size_bytes(&webp_x), Some((800, 600)));
+
+        // Unknown/truncated data must fail closed, not guess.
+        assert_eq!(probe_image_size_bytes(b"not an image"), None);
+        assert_eq!(probe_image_size_bytes(&png[..20]), None);
     }
 }

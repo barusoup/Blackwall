@@ -9,10 +9,10 @@ use crate::mcp::McpManager;
 use crate::media;
 use crate::skill_manager::SkillsManager;
 use crate::skills::{
-    RUNTIME_CONTEXT_MARKER, RUNTIME_UPDATE_MARKER, build_system_prompt, runtime_context_for,
+    RUNTIME_CONTEXT_MARKER, RUNTIME_UPDATE_MARKER, build_system_prompt, runtime_context_for_mode,
     truncate_utf8,
 };
-use crate::store::StoredMessage;
+use crate::store::{SidebarTab, StoredMessage};
 use crate::tools::{self, ExecOutcome, ToolSession};
 use serde_json::{Value, json};
 use std::collections::HashSet;
@@ -28,6 +28,12 @@ pub enum StreamEvent {
     ReasoningDelta(String),
     ContentDelta(String),
     ToolEvent(String),
+    /// The assistant shared a file or image into the chat. The stored copy
+    /// lives in the thread's attachment directory; `caption` is optional.
+    ChatAttachment {
+        path: String,
+        caption: Option<String>,
+    },
     /// The model produced a rolling checkpoint covering the first
     /// `covered_history` API-history messages; persist it on the thread.
     ContextCompacted {
@@ -56,6 +62,11 @@ pub struct RunRequest {
     /// reasoning levels). Re-derived from the provider spec when present.
     pub modalities: ModelModalities,
     pub reasoning_level: Option<String>,
+    /// Which Blackwall surface started this turn. Chat gets the personal-agent
+    /// prompt, Chat tools (memory, send_file, computer), automatic memory
+    /// recall/capture, and a visible Chat workspace; Work keeps its existing
+    /// workhorse prompt/tool prefix.
+    pub mode: SidebarTab,
     pub project_dir: String,
     pub history: Vec<StoredMessage>,
     pub skills_dirs: Vec<String>,
@@ -500,6 +511,8 @@ fn prepare_calls(step: usize, raw_calls: Vec<(String, String, String)>) -> Vec<P
 fn execute_calls(
     calls: &[PreparedCall],
     project_dir: &str,
+    thread_id: &str,
+    mode: SidebarTab,
     cancel: &AtomicBool,
     mcp_manager: &McpManager,
     skill_manager: &SkillsManager,
@@ -583,6 +596,26 @@ fn execute_calls(
                             .unwrap_or_else(|e| format!("error: {e}"))
                     } else {
                         format!("error: invalid mcp tool name: {}", call.name)
+                    }
+                } else if mode == SidebarTab::Chat && crate::chat::is_chat_tool(&call.name) {
+                    match crate::chat::execute_tool(
+                        thread_id,
+                        project_dir,
+                        &call.name,
+                        parsed_args,
+                        cancel,
+                    ) {
+                        Ok(execution) => {
+                            images.extend(execution.images);
+                            for shared in execution.shared {
+                                on_event(StreamEvent::ChatAttachment {
+                                    path: shared.path.to_string_lossy().into_owned(),
+                                    caption: shared.caption,
+                                });
+                            }
+                            execution.output
+                        }
+                        Err(e) => format!("error: {e}"),
                     }
                 } else {
                     let mut outcome =
@@ -709,6 +742,28 @@ fn native_media_part(
             }))
         }
         _ => None,
+    }
+}
+
+/// Prepend the automatic memory recall block to the current user message.
+/// Keeping it inside that message means the API transcript stays a strict
+/// extension of the prior turn and the UI's visible history never changes.
+fn inject_memory_recall(user_api: &mut Value, recall: Option<&str>) {
+    let Some(recall) = recall.map(str::trim).filter(|s| !s.is_empty()) else {
+        return;
+    };
+    match user_api.get_mut("content") {
+        Some(Value::String(text)) => {
+            if text.is_empty() {
+                *text = recall.to_string();
+            } else {
+                *text = format!("{recall}\n\n{text}");
+            }
+        }
+        Some(Value::Array(parts)) => {
+            parts.insert(0, json!({ "type": "text", "text": recall }));
+        }
+        _ => {}
     }
 }
 
@@ -932,11 +987,8 @@ fn build_main_body(
                 // reasoning_effort consistent: a downgrade turns thinking off,
                 // not "on with low effort", which the template rejects.
                 if is_builtin && req.model_id == builtin::PACK_OF_PUPS_MODEL_ID {
-                    body["reasoning_effort"] = json!(if downgrade_reasoning {
-                        "off"
-                    } else {
-                        level
-                    });
+                    body["reasoning_effort"] =
+                        json!(if downgrade_reasoning { "off" } else { level });
                 } else if !is_builtin && !level.eq_ignore_ascii_case("off") {
                     body["reasoning_effort"] =
                         json!(if downgrade_reasoning { "low" } else { level });
@@ -2087,7 +2139,33 @@ fn emergency_trim_context(
     (note, retain_from.saturating_sub(conv_start))
 }
 pub fn run_turn_with_metrics(req: RunRequest, on_event: impl FnMut(StreamEvent)) -> TurnMetrics {
-    run_turn_inner(req, on_event)
+    // Capture what this Chat turn actually produced only after the final reply
+    // is known, so working narration and tool-only steps never pollute durable
+    // memory. Capture runs after the Done event has already been delivered.
+    let capture = if req.mode == SidebarTab::Chat && !req.thread_id.is_empty() {
+        let user_text = req
+            .history
+            .iter()
+            .rev()
+            .find(|m| m.role == "user")
+            .map(|m| m.content.clone())
+            .unwrap_or_default();
+        Some((req.thread_id.clone(), user_text))
+    } else {
+        None
+    };
+    let metrics = run_turn_inner(req, on_event);
+    if let Some((thread_id, user_text)) = capture
+        && !metrics.final_content.trim().is_empty()
+    {
+        crate::memory::capture_turn(
+            &thread_id,
+            &user_text,
+            &metrics.final_content,
+            &metrics.tool_names,
+        );
+    }
+    metrics
 }
 
 fn run_turn_inner(req: RunRequest, mut on_event: impl FnMut(StreamEvent)) -> TurnMetrics {
@@ -2127,7 +2205,13 @@ fn run_turn_inner(req: RunRequest, mut on_event: impl FnMut(StreamEvent)) -> Tur
     let skill_manager = SkillsManager::new(req.skills_dirs.clone(), req.project_dir.clone());
     let mcp_manager = Arc::clone(&req.mcp_manager);
     mcp_manager.sync_from_disk();
+    let is_chat = req.mode == SidebarTab::Chat;
     let mut tool_defs = tools::builtin_tools();
+    if is_chat {
+        // Chat-only first-class agent tools appended after the stable built-in
+        // prefix: durable memory, direct file/image delivery, desktop actions.
+        tool_defs.extend(crate::chat::tool_definitions());
+    }
     // Image-capable models without native video get the frames tool so they
     // can still view videos/GIFs efficiently, frame by frame.
     if modalities.image && !modalities.video {
@@ -2149,7 +2233,11 @@ fn run_turn_inner(req: RunRequest, mut on_event: impl FnMut(StreamEvent)) -> Tur
     // Static system prompt first, then volatile environment/skills as a user
     // role snapshot. Nothing in the system prompt changes per step, project,
     // day, or skill installation, so it is a durable cache prefix.
-    let mut system_prompt = build_system_prompt(&[], &req.project_dir);
+    let mut system_prompt = if is_chat {
+        crate::chat::system_prompt()
+    } else {
+        build_system_prompt(&[], &req.project_dir)
+    };
     if req.provider.inline_tools {
         // Native tool definitions are still sent for gateways that understand
         // them; this text manifest is the fallback for wrappers that drop them.
@@ -2157,9 +2245,34 @@ fn run_turn_inner(req: RunRequest, mut on_event: impl FnMut(StreamEvent)) -> Tur
         manifest_defs.extend(mcp_manager.tool_definitions());
         system_prompt.push_str(&inline_tool_manifest(&manifest_defs));
     }
-    let mut runtime_snapshot = runtime_context_for(&skill_manager.active(), &req.project_dir);
+    let mut runtime_snapshot =
+        runtime_context_for_mode(&skill_manager.active(), &req.project_dir, is_chat);
     let mut messages = vec![json!({ "role": "system", "content": system_prompt })];
     messages.push(json!({ "role": "user", "content": runtime_snapshot.clone() }));
+
+    // Chat memory: automatic recall is attached to the current user message
+    // (not as a separate instruction), so it travels with the exact turn and
+    // stays inside the cacheable transcript prefix for replay. The visible
+    // store message is never rewritten.
+    let latest_user_text = req
+        .history
+        .iter()
+        .rev()
+        .find(|m| m.role == "user")
+        .map(|m| m.content.clone())
+        .unwrap_or_default();
+    let recent_context = req
+        .history
+        .iter()
+        .rev()
+        .find(|m| m.role == "assistant" && !m.content.trim().is_empty())
+        .map(|m| truncate_utf8(m.content.trim(), 2000).to_string())
+        .unwrap_or_default();
+    let recall = if is_chat && !req.thread_id.is_empty() {
+        crate::memory::recall_for_turn(&req.thread_id, &latest_user_text, &recent_context, 900)
+    } else {
+        None
+    };
 
     let mut loaded_sidecar = false;
     if sidecar_enabled
@@ -2172,7 +2285,7 @@ fn run_turn_inner(req: RunRequest, mut on_event: impl FnMut(StreamEvent)) -> Tur
         // only that trailing new user message so the request is a strict prefix
         // extension of the previous turn.
         if let Some(last_user) = req.history.iter().rev().find(|m| m.role == "user")
-            && let Some(user_api) =
+            && let Some(mut user_api) =
                 build_history_messages(std::slice::from_ref(last_user), &modalities)
                     .into_iter()
                     .next()
@@ -2182,6 +2295,7 @@ fn run_turn_inner(req: RunRequest, mut on_event: impl FnMut(StreamEvent)) -> Tur
                     && m.get("content") == user_api.get("content")
             });
             if !already_last {
+                inject_memory_recall(&mut user_api, recall.as_deref());
                 messages.push(user_api);
             }
         }
@@ -2196,7 +2310,15 @@ fn run_turn_inner(req: RunRequest, mut on_event: impl FnMut(StreamEvent)) -> Tur
         {
             messages.push(compaction::checkpoint_message(summary));
         }
-        messages.extend(build_history_messages(&req.history, &modalities));
+        let mut rebuilt = build_history_messages(&req.history, &modalities);
+        if let Some(last) = rebuilt
+            .iter_mut()
+            .rev()
+            .find(|m| m.get("role").and_then(Value::as_str) == Some("user"))
+        {
+            inject_memory_recall(last, recall.as_deref());
+        }
+        messages.extend(rebuilt);
     }
 
     let endpoint = format!(
@@ -2254,7 +2376,8 @@ fn run_turn_inner(req: RunRequest, mut on_event: impl FnMut(StreamEvent)) -> Tur
         tool_defs.truncate(base_tool_count);
         tool_defs.extend(mcp_manager.tool_definitions());
         let tool_names = tool_tag_names(&tool_defs);
-        let fresh_runtime = runtime_context_for(&skill_manager.active(), &req.project_dir);
+        let fresh_runtime =
+            runtime_context_for_mode(&skill_manager.active(), &req.project_dir, is_chat);
         if step > 0 && fresh_runtime != runtime_snapshot {
             // Skill installs/edits and a date rollover append an update at the
             // tail instead of rewriting the earlier snapshot. Existing prefix
@@ -2364,9 +2487,7 @@ fn run_turn_inner(req: RunRequest, mut on_event: impl FnMut(StreamEvent)) -> Tur
                             cancel: &req.cancel,
                         }) {
                             Ok(out) => Ok(out),
-                            Err(err)
-                                if err == "cancelled" || req.cancel.load(Ordering::SeqCst) =>
-                            {
+                            Err(err) if err == "cancelled" || req.cancel.load(Ordering::SeqCst) => {
                                 Err(err)
                             }
                             Err(warm_err) => isolated(summary_effort).map_err(|iso_err| {
@@ -2376,7 +2497,8 @@ fn run_turn_inner(req: RunRequest, mut on_event: impl FnMut(StreamEvent)) -> Tur
                     } else {
                         isolated(summary_effort)
                     }
-                };                match summary_res {
+                };
+                match summary_res {
                     Ok(outcome) => {
                         let aux = StepUsage {
                             prompt_tokens: outcome.usage.prompt_tokens,
@@ -2434,8 +2556,7 @@ fn run_turn_inner(req: RunRequest, mut on_event: impl FnMut(StreamEvent)) -> Tur
                             return metrics;
                         }
                         let force = pending_force_compact.is_some();
-                        let near_limit =
-                            current_tokens >= context_window.saturating_mul(9) / 10;
+                        let near_limit = current_tokens >= context_window.saturating_mul(9) / 10;
                         if force || near_limit {
                             // The provider already refused this prompt (or is
                             // about to). Never keep resending an oversized
@@ -2490,7 +2611,9 @@ fn run_turn_inner(req: RunRequest, mut on_event: impl FnMut(StreamEvent)) -> Tur
                 compaction::fit_tail_to_budget(&mut tail, 0, keep_recent.max(2048));
                 let note = format!(
                     "{} \n\n[Harness emergency context trim — the provider rejected the previous prompt and no older units were available to summarize. Recent content was bounded to fit the window.]",
-                    context_summary.as_deref().unwrap_or("(no previous checkpoint)")
+                    context_summary
+                        .as_deref()
+                        .unwrap_or("(no previous checkpoint)")
                 );
                 let mut rebuilt = Vec::with_capacity(3 + tail.len());
                 rebuilt.push(messages[0].clone());
@@ -3188,6 +3311,8 @@ fn run_turn_inner(req: RunRequest, mut on_event: impl FnMut(StreamEvent)) -> Tur
         let outputs = execute_calls(
             &prepared,
             &req.project_dir,
+            &req.thread_id,
+            req.mode,
             &req.cancel,
             &mcp_manager,
             &skill_manager,
@@ -3403,6 +3528,7 @@ mod tests {
             modalities: ModelModalities::text_only(),
             model_id: "mock-reasoner".into(),
             reasoning_level: reasoning_level.map(str::to_string),
+            mode: SidebarTab::Work,
             project_dir: dir.to_string_lossy().into_owned(),
             history,
             skills_dirs: Vec::new(),
@@ -3653,6 +3779,8 @@ line two
         let outputs = execute_calls(
             &prepared,
             &dir.to_string_lossy(),
+            "",
+            SidebarTab::Work,
             &cancel,
             &McpManager::in_memory(Vec::new()),
             &skill_manager,
@@ -3690,6 +3818,247 @@ line two
         };
         assert!(validate_last_user_attachments(&[msg], &image_model).is_none());
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn memory_recall_prepends_to_string_and_multimodal_user_messages() {
+        let mut plain = json!({"role":"user","content":"actual request"});
+        inject_memory_recall(&mut plain, Some("RECALLED_FACT"));
+        assert_eq!(
+            plain["content"], "RECALLED_FACT\n\nactual request",
+            "recall precedes the real request"
+        );
+
+        let mut multimodal = json!({
+            "role": "user",
+            "content": [
+                {"type":"text","text":"describe this"},
+                {"type":"image_url","image_url":{"url":"data:image/png;base64,AAAA"}}
+            ]
+        });
+        inject_memory_recall(&mut multimodal, Some("RECALLED_FACT"));
+        assert_eq!(multimodal["content"][0]["type"], "text");
+        assert_eq!(multimodal["content"][0]["text"], "RECALLED_FACT");
+        assert_eq!(multimodal["content"][1]["text"], "describe this");
+        assert_eq!(multimodal["content"][2]["type"], "image_url");
+
+        let mut unchanged = json!({"role":"user","content":"plain"});
+        inject_memory_recall(&mut unchanged, None);
+        assert_eq!(unchanged["content"], "plain");
+    }
+
+    #[test]
+    fn chat_mode_uses_personal_agent_prompt_and_tools() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let (_headers, body) = mock_read_http(&mut stream);
+            mock_sse_reply(
+                &mut stream,
+                &[
+                    json!({"choices":[{"index":0,"delta":{"role":"assistant","content":"Chat reply."},"finish_reason":null}]}),
+                    json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}),
+                ],
+            );
+            body
+        });
+        let dir = make_live_temp_dir("chat_prompt");
+        let provider = ProviderConfig {
+            display_name: "Mock".into(),
+            base_url: format!("http://{addr}/v1"),
+            api_key: Some("mock-key".into()),
+            models: vec![ModelSpec {
+                id: "mock-chat".into(),
+                display_name: None,
+                reasoning_levels: vec![],
+                enabled: true,
+                modalities: Some(ModelModalities::text_only()),
+                context_window: Some(64_000),
+                max_output_tokens: Some(4096),
+            }],
+            lifecycle: None,
+            inline_tools: false,
+        };
+        let req = RunRequest {
+            thread_id: String::new(),
+            provider,
+            modalities: ModelModalities::text_only(),
+            model_id: "mock-chat".into(),
+            reasoning_level: None,
+            mode: SidebarTab::Chat,
+            project_dir: dir.to_string_lossy().into_owned(),
+            history: vec![user_msg("hello")],
+            skills_dirs: Vec::new(),
+            mcp_manager: Arc::new(McpManager::in_memory(Vec::new())),
+            context_summary: None,
+            context_summary_covers: 0,
+            cancel: Arc::new(AtomicBool::new(false)),
+        };
+        let metrics = run_turn_with_metrics(req, |_| {});
+        assert_eq!(metrics.error, None);
+        assert_eq!(metrics.final_content, "Chat reply.");
+        let body = server.join().unwrap();
+        assert_eq!(
+            body["messages"][0]["content"],
+            crate::chat::system_prompt(),
+            "Chat must use the dedicated personal-agent system prompt"
+        );
+        let runtime = body["messages"][1]["content"].as_str().unwrap();
+        assert!(
+            runtime.contains("Mode: Chat"),
+            "runtime snapshot was {runtime}"
+        );
+        let tools: Vec<&str> = body["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|tool| tool.pointer("/function/name").and_then(Value::as_str))
+            .collect();
+        for expected in [
+            "memory",
+            "send_file",
+            "computer",
+            "run_command",
+            "read_file",
+        ] {
+            assert!(
+                tools.contains(&expected),
+                "missing Chat tool {expected}: {tools:?}"
+            );
+        }
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn chat_turn_captures_and_recalls_memory_end_to_end() {
+        // Isolate the process-wide memory/data directories in a child test
+        // process so this never races other tests or touches real Chat data.
+        if std::env::var_os("BW_CHAT_MEMORY_TEST_CHILD").is_none() {
+            let root = make_live_temp_dir("chat_memory_e2e");
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .arg("--exact")
+                .arg("harness::tests::chat_turn_captures_and_recalls_memory_end_to_end")
+                .arg("--test-threads=1")
+                .env("BW_CHAT_MEMORY_TEST_CHILD", "1")
+                .env("BLACKWALL_MEMORY_DIR", root.join("memory"))
+                .env("APPDATA", root.join("appdata"))
+                .env("USERPROFILE", root.join("home"))
+                .env("HOME", root.join("home"))
+                .status()
+                .unwrap();
+            assert!(status.success(), "isolated Chat memory child test failed");
+            let _ = fs::remove_dir_all(root);
+            return;
+        }
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let mut bodies = Vec::new();
+            for reply in ["Noted — teal it is.", "Your favorite color is teal."] {
+                let (mut stream, _) = listener.accept().unwrap();
+                let (_headers, body) = mock_read_http(&mut stream);
+                bodies.push(body);
+                mock_sse_reply(
+                    &mut stream,
+                    &[
+                        json!({"choices":[{"index":0,"delta":{"role":"assistant","content":reply},"finish_reason":null}]}),
+                        json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}),
+                    ],
+                );
+            }
+            bodies
+        });
+
+        let provider = ProviderConfig {
+            display_name: "Mock".into(),
+            base_url: format!("http://{addr}/v1"),
+            api_key: Some("mock-key".into()),
+            models: vec![ModelSpec {
+                id: "mock-chat".into(),
+                display_name: None,
+                reasoning_levels: vec![],
+                enabled: true,
+                modalities: Some(ModelModalities::text_only()),
+                context_window: Some(128_000),
+                max_output_tokens: Some(8192),
+            }],
+            lifecycle: None,
+            inline_tools: false,
+        };
+        let thread_id = "chat-memory-e2e";
+        let make_req = |history: Vec<StoredMessage>| RunRequest {
+            thread_id: thread_id.to_string(),
+            provider: provider.clone(),
+            modalities: ModelModalities::text_only(),
+            model_id: "mock-chat".into(),
+            reasoning_level: None,
+            mode: SidebarTab::Chat,
+            project_dir: ".".into(),
+            history,
+            skills_dirs: Vec::new(),
+            mcp_manager: Arc::new(McpManager::in_memory(Vec::new())),
+            context_summary: None,
+            context_summary_covers: 0,
+            cancel: Arc::new(AtomicBool::new(false)),
+        };
+
+        let first = run_turn_with_metrics(
+            make_req(vec![user_msg(
+                "Remember that my favorite color is teal for future projects.",
+            )]),
+            |_| {},
+        );
+        assert_eq!(first.error, None);
+        assert_eq!(first.final_content, "Noted — teal it is.");
+
+        let second = run_turn_with_metrics(
+            make_req(vec![
+                user_msg("Remember that my favorite color is teal for future projects."),
+                asst_msg("Noted — teal it is."),
+                user_msg("What is my favorite color?"),
+            ]),
+            |_| {},
+        );
+        assert_eq!(second.error, None);
+        assert_eq!(second.final_content, "Your favorite color is teal.");
+        let bodies = server.join().unwrap();
+
+        // Second request: the current user message must carry the automatic
+        // recall block with the just-captured durable fact, while the visible
+        // question remains intact after it.
+        let messages = bodies[1]["messages"].as_array().unwrap();
+        let current_user = messages.iter().rev().find(|m| m["role"] == "user").unwrap()["content"]
+            .as_str()
+            .unwrap();
+        assert!(
+            current_user.starts_with("<memory_context"),
+            "recall should lead the current user message: {current_user}"
+        );
+        assert!(
+            current_user.contains("teal"),
+            "recall missing fact: {current_user}"
+        );
+        assert!(
+            current_user.ends_with("What is my favorite color?"),
+            "actual question must remain the request: {current_user}"
+        );
+        // Prompt-cache prefix: previous turn's messages (minus regenerated
+        // runtime) are replayed; the recall only rides the new user message.
+        let prev = bodies[0]["messages"].as_array().unwrap();
+        assert!(messages.len() > prev.len());
+        assert_eq!(&messages[..prev.len()], prev.as_slice());
+
+        let root = std::path::PathBuf::from(
+            std::env::var("BLACKWALL_MEMORY_DIR").expect("memory dir env"),
+        );
+        let archive = root.join("archive").join("chat-memory-e2e.jsonl");
+        let archived = fs::read_to_string(&archive).unwrap();
+        assert!(archived.contains("favorite color is teal"));
+        assert!(archived.contains("Your favorite color is teal."));
+        let journal = fs::read_to_string(root.join("entries.jsonl")).unwrap();
+        assert!(journal.contains("teal"));
     }
 
     #[test]
@@ -3837,6 +4206,7 @@ line two
             modalities: ModelModalities::text_only(),
             model_id: builtin::BUILTIN_MODEL_ID.to_string(),
             reasoning_level: Some("high".to_string()),
+            mode: SidebarTab::Work,
             project_dir: dir.to_string_lossy().into_owned(),
             history,
             skills_dirs: Vec::new(),
@@ -3855,6 +4225,7 @@ line two
             reasoning: String::new(),
             attachments: Vec::new(),
             tool_events: Vec::new(),
+            chat_attachments: Vec::new(),
         }
     }
 
@@ -3865,6 +4236,7 @@ line two
             reasoning: String::new(),
             attachments: Vec::new(),
             tool_events: Vec::new(),
+            chat_attachments: Vec::new(),
         }
     }
 
@@ -4254,6 +4626,7 @@ line two
             modalities: ModelModalities::text_only(),
             model_id: "mock-14k".into(),
             reasoning_level: None,
+            mode: SidebarTab::Work,
             project_dir: dir.to_string_lossy().into_owned(),
             history,
             skills_dirs: Vec::new(),
@@ -5739,6 +6112,7 @@ line two
             modalities: ModelModalities::text_only(),
             model_id: "mock-small".into(),
             reasoning_level: None,
+            mode: SidebarTab::Work,
             project_dir: dir.to_string_lossy().into_owned(),
             history,
             skills_dirs: Vec::new(),
@@ -5861,6 +6235,7 @@ line two
             modalities: ModelModalities::text_only(),
             model_id: "mock".into(),
             reasoning_level: Some("high".into()),
+            mode: SidebarTab::Work,
             project_dir: dir.to_string_lossy().into_owned(),
             history,
             skills_dirs: Vec::new(),
@@ -6217,28 +6592,12 @@ line three</parameter></invoke>
         );
         assert_eq!(pack["enable_thinking"], true);
         assert_eq!(pack["reasoning_effort"], "xhigh");
-        let pack_off = build_main_body(
-            &pack_req,
-            &[],
-            &[],
-            true,
-            &tuning,
-            Some("off"),
-            false,
-            true,
-        );
+        let pack_off =
+            build_main_body(&pack_req, &[], &[], true, &tuning, Some("off"), false, true);
         assert_eq!(pack_off["enable_thinking"], false);
         assert_eq!(pack_off["reasoning_effort"], "off");
-        let pack_down = build_main_body(
-            &pack_req,
-            &[],
-            &[],
-            true,
-            &tuning,
-            Some("high"),
-            true,
-            true,
-        );
+        let pack_down =
+            build_main_body(&pack_req, &[], &[], true, &tuning, Some("high"), true, true);
         assert_eq!(pack_down["enable_thinking"], false);
         assert_eq!(
             pack_down["reasoning_effort"], "off",
@@ -6364,19 +6723,19 @@ line three</parameter></invoke>
             json!({"role":"tool","tool_call_id":"c1","content": "HEAD ".to_string() + &"Z".repeat(400_000) + " TAIL"}),
             json!({"role":"user","content":"CURRENT_TASK"}),
         ];
-        let (note, removed) = emergency_trim_context(
-            &mut messages,
-            2,
-            4_000,
-            "mock summary failure",
-            None,
-        );
+        let (note, removed) =
+            emergency_trim_context(&mut messages, 2, 4_000, "mock summary failure", None);
         assert!(removed >= 1);
         assert!(note.contains("emergency context trim"));
         assert_eq!(messages[0]["content"], "STATIC_SYSTEM");
         assert_eq!(messages[1]["content"], "STATIC_RUNTIME");
         assert_eq!(messages[2]["role"], "user");
-        assert!(messages[2]["content"].as_str().unwrap().contains("emergency context trim"));
+        assert!(
+            messages[2]["content"]
+                .as_str()
+                .unwrap()
+                .contains("emergency context trim")
+        );
         assert!(
             compaction::estimate_messages_tokens(&messages[2..]) <= 5_000,
             "emergency trim must bound the post-checkpoint context"
@@ -6509,6 +6868,7 @@ line three</parameter></invoke>
             modalities: ModelModalities::text_only(),
             model_id: "mock-large".into(),
             reasoning_level: None,
+            mode: SidebarTab::Work,
             project_dir: dir.to_string_lossy().into_owned(),
             history: vec![user_msg("read the huge file")],
             skills_dirs: Vec::new(),

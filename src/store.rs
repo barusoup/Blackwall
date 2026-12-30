@@ -86,6 +86,19 @@ pub struct StoredMessage {
     pub attachments: Vec<String>,
     #[serde(default)]
     pub tool_events: Vec<String>,
+    /// Files or images the assistant explicitly shared into chat (or a user's
+    /// displayed media). Kept separate from `attachments` so chat-shared output
+    /// is never re-sent to the model as user input on later turns.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub chat_attachments: Vec<ChatAttachment>,
+}
+
+/// A media/file card shown inline in a conversation message.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ChatAttachment {
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caption: Option<String>,
 }
 
 fn default_true() -> bool {
@@ -341,6 +354,9 @@ impl Store {
 
     pub fn delete_chat(&mut self, chat_id: &str) {
         crate::media::delete_thread_storage(chat_id);
+        // Chat-local memory banks and archived turns die with the chat; the
+        // global "user" bank and agent notes survive for future conversations.
+        crate::memory::delete_chat_memory(chat_id);
         self.chats.retain(|t| t.id != chat_id);
         self.ensure_has_chat();
     }
@@ -495,7 +511,10 @@ impl Store {
 
     pub fn active_project_path(&self) -> String {
         if self.is_chat_mode() {
-            let dir = data_dir().join("chats");
+            // A visible, user-friendly Chat workspace (Documents\\Blackwall)
+            // rather than an app-internal folder, so files the agent makes are
+            // easy for non-technical users to find.
+            let dir = crate::chat::workspace_dir();
             let _ = fs::create_dir_all(&dir);
             return dir.to_string_lossy().into_owned();
         }
@@ -598,6 +617,7 @@ mod tests {
                 reasoning: String::new(),
                 attachments: Vec::new(),
                 tool_events: Vec::new(),
+                chat_attachments: Vec::new(),
             });
         assert_eq!(store.projects[0].threads[0].messages.len(), 1);
         assert!(
@@ -646,6 +666,7 @@ mod tests {
                 reasoning: String::new(),
                 attachments: Vec::new(),
                 tool_events: Vec::new(),
+                chat_attachments: Vec::new(),
             });
         assert!(store.projects[0].threads[0].messages.is_empty());
         assert_eq!(store.chats[0].messages.len(), 1);
